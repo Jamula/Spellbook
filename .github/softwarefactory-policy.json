@@ -1,0 +1,105 @@
+{
+  "version": 1,
+  "repository": "Jamula/Spellbook",
+  "defaultBranch": "main",
+  "mergeMethod": "squash",
+  "mode": "disabled",
+  "killSwitch": true,
+  "checks": [
+    {
+      "name": "build",
+      "appId": 15368
+    },
+    {
+      "name": "Test coverage",
+      "appId": 15368
+    },
+    {
+      "name": "CodeQL",
+      "appId": 57789
+    }
+  ],
+  "reviewers": [
+    "cyrusjamula"
+  ],
+  "coverage": {
+    "line": 97,
+    "branch": 90
+  },
+  "owners": [
+    {
+      "prefix": ".agents/",
+      "owner": "cyrusjamula"
+    },
+    {
+      "prefix": ".github/",
+      "owner": "cyrusjamula"
+    },
+    {
+      "prefix": "Spellbook/",
+      "owner": "cyrusjamula"
+    },
+    {
+      "prefix": "Spellbook.Tests/",
+      "owner": "cyrusjamula"
+    },
+    {
+      "prefix": "docs/",
+      "owner": "cyrusjamula"
+    },
+    {
+      "prefix": "functions/",
+      "owner": "cyrusjamula"
+    },
+    {
+      "prefix": "samples/",
+      "owner": "cyrusjamula"
+    },
+    {
+      "prefix": "scripts/",
+      "owner": "cyrusjamula"
+    },
+    {
+      "prefix": "shortlinks/",
+      "owner": "cyrusjamula"
+    },
+    {
+      "prefix": "tests/",
+      "owner": "cyrusjamula"
+    },
+    {
+      "prefix": "AGENTS.md",
+      "owner": "cyrusjamula"
+    },
+    {
+      "prefix": "CONTRIBUTING.md",
+      "owner": "cyrusjamula"
+    },
+    {
+      "prefix": "Directory.Build.props",
+      "owner": "cyrusjamula"
+    },
+    {
+      "prefix": "README.md",
+      "owner": "cyrusjamula"
+    },
+    {
+      "prefix": "SECURITY.md",
+      "owner": "cyrusjamula"
+    },
+    {
+      "prefix": "coverage.runsettings",
+      "owner": "cyrusjamula"
+    },
+    {
+      "prefix": "global.json",
+      "owner": "cyrusjamula"
+    }
+  ],
+  "maxActive": 2,
+  "creditLimit": 100,
+  "riskClasses": [
+    "low",
+    "high"
+  ]
+}
