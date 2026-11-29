@@ -784,6 +784,16 @@ public sealed class DeckEditorTests
     }
 
     [TestMethod]
+    public void OcrTitleExtractorSkipsInvalidLinesAndHandlesEmptyInput()
+    {
+        TestChecks.AreEqual("", CardTitleExtractor.FromOcr(null));
+        TestChecks.AreEqual("", CardTitleExtractor.FromOcr(" \n "));
+        TestChecks.AreEqual("", CardTitleExtractor.FromOcr("A\n" + new string('x', 201)));
+        TestChecks.AreEqual("Island", CardTitleExtractor.FromOcr("A\n" + new string('x', 201) + "\nIsland"));
+        TestChecks.AreEqual(new string('x', 200), CardTitleExtractor.FromOcr(new string('x', 200)));
+    }
+
+    [TestMethod]
     public void ScanIsDistinctAndVerifiedCardLinksToCanonicalScryfall()
     {
         using var context = CreateContext();

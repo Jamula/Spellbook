@@ -31,6 +31,60 @@ public sealed class DeckNavigationTests
     }
 
     [TestMethod]
+    [DataRow("")]
+    [DataRow("   ")]
+    public void DeckCollectionRejectsBlankNamesWithoutSaving(string name)
+    {
+        using var context = new BunitContext();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult("[]");
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
+        context.Services.AddScoped<DeckStore>();
+        var page = context.Render<Decks>();
+        page.WaitForAssertion(() => TestChecks.Contains("No decks yet", page.Markup));
+        page.Find("input[aria-label='New deck name']").Change(name);
+        page.Find("button").Click();
+
+        TestChecks.Contains("Deck name must be", page.Markup);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
+        TestChecks.AreEqual("/", new Uri(context.Services.GetRequiredService<NavigationManager>().Uri).AbsolutePath);
+    }
+
+    [TestMethod]
+    public void DeckCollectionRestoresEmptyListWhenCreatingDeckFails()
+    {
+        using var context = new BunitContext();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult("[]");
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetException(new JSException("Quota exceeded"));
+        context.Services.AddScoped<DeckStore>();
+        var page = context.Render<Decks>();
+        page.WaitForAssertion(() => TestChecks.Contains("No decks yet", page.Markup));
+        page.Find("input[aria-label='New deck name']").Change("Alpha");
+        page.Find("button").Click();
+
+        TestChecks.Contains("Could not save this deck", page.Markup);
+        TestChecks.Contains("No decks yet", page.Markup);
+        TestChecks.AreEqual("/", new Uri(context.Services.GetRequiredService<NavigationManager>().Uri).AbsolutePath);
+    }
+
+    [TestMethod]
+    public void DeckCollectionRejectsOverlongRenameWithoutSaving()
+    {
+        using var context = new BunitContext();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult("[{\"name\":\"Alpha\",\"cards\":[]}]");
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
+        context.Services.AddScoped<DeckStore>();
+        var page = context.Render<Decks>();
+        page.WaitForAssertion(() => TestChecks.Contains("Alpha", page.Markup));
+
+        page.Find("input[aria-label='Deck name for Alpha']").Change(new string('x', 161));
+
+        TestChecks.Contains("Deck name must be", page.Markup);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
+        TestChecks.Single(page.FindAll("input[aria-label='Deck name for Alpha']"));
+    }
+
+    [TestMethod]
     public void DeckCollectionKeepsSettingsRecoveryLinkWhenSavedDataIsDamaged()
     {
         using var context = new BunitContext();
@@ -242,6 +296,28 @@ public sealed class DeckNavigationTests
         page.Find("button[aria-label='Delete deck']").Click();
         page.FindAll("button").Single(button => button.TextContent == "Confirm delete").Click();
         TestChecks.AreEqual("/", new Uri(context.Services.GetRequiredService<NavigationManager>().Uri).AbsolutePath);
+    }
+
+    [TestMethod]
+    public void DeckEditorSwitchesRoutesAndReportsMissingDeckWithoutChangingData()
+    {
+        var first = new Deck { Name = "First", Cards = [new DeckCard { Name = "Island" }] };
+        var second = new Deck { Name = "Second", Cards = [new DeckCard { Name = "Forest" }] };
+        using var context = new BunitContext();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(new[] { first, second }));
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
+        context.Services.AddScoped<DeckStore>();
+        var page = context.Render<Home>(parameters => parameters.Add(component => component.DeckId, first.Id));
+        page.WaitForAssertion(() => TestChecks.Contains("Island", page.Markup));
+
+        page.Render(parameters => parameters.Add(component => component.DeckId, second.Id));
+        TestChecks.Contains("Forest", page.Markup);
+        TestChecks.DoesNotContain("Island", page.Markup);
+
+        page.Render(parameters => parameters.Add(component => component.DeckId, Guid.NewGuid()));
+        TestChecks.Contains("This deck could not be found", page.Markup);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
     }
 
     [TestMethod]

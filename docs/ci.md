@@ -1,7 +1,7 @@
 # CI checks
 
-`Build Spellbook` runs once per pull request update and on pushes to `main`, and
-supports an explicit main-branch dispatch for recovery.
+`Build Spellbook` runs once per pull request update, on merge-group checks and
+on pushes to `main`, and supports an explicit main-branch dispatch for recovery.
 Feature-branch pushes do not run a second copy of the same workflow. Pushes to
 `main` still publish the deployable site artifact and establish the default-branch
 coverage baseline. Superseded runs for the same PR or ref are cancelled.
@@ -20,12 +20,16 @@ main validation. Recovery validates latest main rather than building every
 historical SHA skipped by bot events. Scheduled workflows may be disabled by
 GitHub after 60 days of repository inactivity; explicit dispatch remains available.
 
-The required check names are unchanged:
+The workflow emits these separate checks; the active branch rules determine
+which checks are required:
 
 | Check | Purpose |
 | --- | --- |
 | `build` | Restore, Release build/publish, validate and retain static assets |
-| `Test coverage` | Run .NET tests, enforce coverage, retain and upload Cobertura |
+| `webkit-smoke` | Run iPhone WebKit smoke tests against the verified build artifact |
+| `ios-safari-compat` | Check PWA metadata, icons and local video readiness |
+| `release-readiness` | Verify release contracts and artifact integrity |
+| `Test coverage` | Run .NET tests, enforce 97% line and 90% branch coverage, retain and upload Cobertura |
 | `CodeQL` | GitHub's security-scanning summary required by branch rules |
 
 GitHub also manages two distinct analysis workflows outside this repository's
@@ -67,10 +71,12 @@ SDK when setting up a development or hosting build environment. Update the SDK
 pin and regenerate/review lockfiles together for SDK upgrades; a moving
 `10.0.x` SDK selection could otherwise invalidate an unchanged package graph.
 
-Build and test jobs run independently. The build job compiles once, treats
+Build and coverage jobs run independently. The build job compiles once, treats
 compiler warnings as errors, and publishes that Release build with `--no-build`.
 The coverage job builds its instrumented test target separately; it does not
-depend on downloaded build outputs or a serialized job chain.
+depend on downloaded build outputs or a serialized job chain. The WebKit,
+iOS compatibility and release-readiness jobs depend on the build and verify
+the same commit's packaged artifact before inspecting or serving it.
 
 The application suite uses MSTest with Microsoft.Testing.Platform and bUnit.
 Measure actual test concurrency and configure isolation explicitly before increasing it.
@@ -94,4 +100,8 @@ The existing coverage threshold and GitHub coverage upload remain enforced.
 
 ## Velocity and quality follow-up
 
-See [#103](https://github.com/Jamula/Spellbook/issues/103). Preserve the 97% line gate; measure branch coverage and adopt a 90% gate after baseline remediation. Record real phase timings and failures, including review wait and merge eligibility. Keep WebKit and CodeQL as independent required evidence. A 30-second focused validation target does not authorize removing full checks.
+See [#103](https://github.com/Jamula/Spellbook/issues/103). Preserve the 97%
+line and 90% branch gates and fail closed on invalid measurements. Record real
+phase timings and failures, including review wait and merge eligibility. Keep
+WebKit and CodeQL as independent required evidence. A 30-second focused validation
+target does not authorize removing full checks.
