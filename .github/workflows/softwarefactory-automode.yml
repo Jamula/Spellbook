@@ -1,0 +1,53 @@
+name: SoftwareFactory shadow evaluation
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the proposed consumer tree
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: consumer
+          persist-credentials: false
+      - name: Check out the pinned factory policy validator
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Jamula/SoftwareFactory
+          ref: a9e7ff583b3cacaf7b6000cb5e9fc440fec1238a
+          path: softwarefactory
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26.13.1'
+          package-manager-cache: false
+      - name: Validate the proposed policy and caller safety contracts
+        working-directory: consumer
+        env:
+          SOFTWAREFACTORY_DIR: ${{ github.workspace }}/softwarefactory
+        run: node --test tests/softwarefactory-wiring.test.mjs
+
+  evaluate:
+    needs: validate-policy
+    uses: Jamula/SoftwareFactory/.github/workflows/reusable-automode-enqueue.yml@a9e7ff583b3cacaf7b6000cb5e9fc440fec1238a
+    with:
+      factory_ref: a9e7ff583b3cacaf7b6000cb5e9fc440fec1238a
+      enabled: false

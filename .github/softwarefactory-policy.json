@@ -1,10 +1,39 @@
 {
   "version": 1,
   "repository": "Jamula/Spellbook",
+  "repositoryId": 1448979947,
   "defaultBranch": "main",
   "mergeMethod": "squash",
   "mode": "disabled",
   "killSwitch": true,
+  "requireFormalApproval": true,
+  "telemetry": {
+    "enabled": false,
+    "shareSanitizedMetadataWithFactory": false
+  },
+  "telemetryLearning": {
+    "schemaVersion": 1,
+    "enabled": false,
+    "consentVersion": 1,
+    "scope": "sanitized-stage-and-gate-receipts",
+    "targetFactoryRepository": "Jamula/SoftwareFactory",
+    "targetFactoryRepositoryId": 1471342715,
+    "retentionDays": 30,
+    "allowedCategories": [
+      "stage-latency",
+      "gate-outcomes",
+      "coverage-counts",
+      "rework-counts",
+      "onboarding-usability"
+    ]
+  },
+  "billingAttribution": {
+    "usageAttributedToRepository": true,
+    "billedAccountIsolated": false,
+    "perRepoQuotaVerified": true,
+    "zeroOverageHardStopVerified": true,
+    "quotaEvidenceRef": "docs/softwarefactory.md"
+  },
   "checks": [
     {
       "name": "build",
@@ -12,6 +41,18 @@
     },
     {
       "name": "Test coverage",
+      "appId": 15368
+    },
+    {
+      "name": "webkit-smoke",
+      "appId": 15368
+    },
+    {
+      "name": "ios-safari-compat",
+      "appId": 15368
+    },
+    {
+      "name": "release-readiness",
       "appId": 15368
     },
     {
@@ -95,6 +136,24 @@
       "prefix": "global.json",
       "owner": "cyrusjamula"
     }
+  ],
+  "protectedPaths": [
+    ".github/softwarefactory-policy.json",
+    ".github/dependabot.yml",
+    ".github/workflows",
+    ".github/scripts",
+    ".github/release-tools",
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "coverage.runsettings",
+    "Directory.Build.props",
+    "global.json",
+    "docs/ai-usage.md",
+    "docs/releases.md",
+    "docs/softwarefactory.md",
+    "functions",
+    "shortlinks"
   ],
   "maxActive": 2,
   "creditLimit": 100,

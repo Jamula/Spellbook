@@ -1,0 +1,60 @@
+name: SoftwareFactory Live Board
+
+on:
+  pull_request:
+    paths:
+      - .github/softwarefactory-policy.json
+      - .github/workflows/softwarefactory-live-board.yml
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  checks: read
+  statuses: read
+
+jobs:
+  board:
+    uses: Jamula/SoftwareFactory/.github/workflows/reusable-board-pages.yml@a9e7ff583b3cacaf7b6000cb5e9fc440fec1238a
+    with:
+      factory_ref: a9e7ff583b3cacaf7b6000cb5e9fc440fec1238a
+      target_repo: Jamula/Spellbook
+      enabled: false
+
+  deploy:
+    needs: board
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'Jamula/Spellbook' &&
+      github.repository_id == '1448979947' &&
+      needs.board.outputs.status == 'BUNDLE_READY' &&
+      needs.board.outputs.bundle_ready == 'true' &&
+      needs.board.outputs.target_repo == 'Jamula/Spellbook'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: softwarefactory-pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Download the verified board bundle
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: softwarefactory-board-pages-bundle
+          path: board-pages
+      - name: Upload the GitHub Pages artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: board-pages
+      - name: Deploy the Live Board
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
