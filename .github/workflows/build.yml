@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 # One active validation per PR/ref; an updated commit supersedes older work.
@@ -21,6 +22,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Install .NET 10
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
@@ -31,8 +34,6 @@ jobs:
         run: dotnet restore Spellbook/Spellbook.csproj --locked-mode
       - name: Verify main-CI recovery contracts
         run: python3 -m unittest discover -s .github/scripts -p 'test_reconcile.py' -v
-      - name: Verify release safety contracts
-        run: python3 -m unittest discover -s .github/release-tools -p 'test_release.py' -v
       - name: Build
         run: dotnet build Spellbook/Spellbook.csproj --configuration Release --no-restore --warnaserror
       - name: Publish static site
@@ -43,30 +44,9 @@ jobs:
           test -d publish/wwwroot/_framework
           test -s publish/wwwroot/_framework/blazor.webassembly.js
           test -n "$(find publish/wwwroot/_framework -maxdepth 1 -type f -print -quit)"
-          test -s publish/wwwroot/manifest.webmanifest
-          test -s publish/wwwroot/icons/spellbook.svg
-          test -s publish/wwwroot/icons/spellbook-192.png
-          test -s publish/wwwroot/icons/spellbook-512.png
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-          manifest = json.loads(Path("publish/wwwroot/manifest.webmanifest").read_text())
-          assert manifest["display"] == "standalone"
-          assert manifest["start_url"] == "/" and manifest["scope"] == "/"
-          assert manifest["icons"] and all(
-              Path("publish/wwwroot", icon["src"].lstrip("/")).is_file()
-              for icon in manifest["icons"]
-          )
-          index = Path("publish/wwwroot/index.html").read_text()
-          assert 'rel="manifest"' in index
-          assert 'apple-mobile-web-app-title' in index
-          assert 'rel="apple-touch-icon"' in index
-          assert any(i['sizes'] == '192x192' for i in manifest['icons'])
-          assert any(i['sizes'] == '512x512' for i in manifest['icons'])
-          PY
       - name: Package exact build with integrity metadata
         env:
-          COMMIT: ${{ github.sha }}
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
           RUN_ID: ${{ github.run_id }}
         run: |
           app_version=$(dotnet msbuild Spellbook/Spellbook.csproj -nologo -getProperty:Version -p:Configuration=Release)
@@ -78,6 +58,27 @@ jobs:
           path: release-bundle
           if-no-files-found: error
           retention-days: 14
+
+  webkit-smoke:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out tested source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Download exact build
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: spellbook-site
+          path: release-bundle
+      - name: Verify and extract build
+        env:
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          (cd release-bundle && sha256sum --check SHA256SUMS)
+          python3 .github/release-tools/release.py verify release-bundle/spellbook-site.zip "$COMMIT" --destination site
       - name: Install iPhone WebKit smoke test browser
         run: |
           npm install --prefix tests/browser --no-save --no-package-lock --no-audit --no-fund playwright@1.56.1
@@ -85,7 +86,7 @@ jobs:
       - name: Run iPhone WebKit smoke against published static output
         id: webkit-smoke
         run: |
-          python3 -m http.server 4173 --bind 127.0.0.1 --directory publish/wwwroot >/tmp/spellbook-http.log 2>&1 &
+          python3 -m http.server 4173 --bind 127.0.0.1 --directory site >/tmp/spellbook-http.log 2>&1 &
           set +e
           node --test tests/browser/webkit-smoke.test.mjs >webkit-smoke.log 2>&1
           status=$?
@@ -108,6 +109,74 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  ios-safari-compat:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out tested source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Download exact build
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: spellbook-site
+          path: release-bundle
+      - name: Verify and extract build
+        env:
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          (cd release-bundle && sha256sum --check SHA256SUMS)
+          python3 .github/release-tools/release.py verify release-bundle/spellbook-site.zip "$COMMIT" --destination site
+      - name: Verify iPhone PWA metadata
+        run: |
+          test -s site/manifest.webmanifest
+          test -s site/icons/spellbook.svg
+          test -s site/icons/spellbook-192.png
+          test -s site/icons/spellbook-512.png
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          manifest = json.loads(Path("site/manifest.webmanifest").read_text())
+          assert manifest["display"] == "standalone"
+          assert manifest["start_url"] == "/" and manifest["scope"] == "/"
+          assert manifest["icons"] and all(
+              Path("site", icon["src"].lstrip("/")).is_file()
+              for icon in manifest["icons"]
+          )
+          index = Path("site/index.html").read_text()
+          assert 'rel="manifest"' in index
+          assert 'apple-mobile-web-app-title' in index
+          assert 'rel="apple-touch-icon"' in index
+          assert any(i['sizes'] == '192x192' for i in manifest['icons'])
+          assert any(i['sizes'] == '512x512' for i in manifest['icons'])
+          PY
+      - name: Verify local video readiness
+        run: node --test tests/media-video.test.mjs
+
+  release-readiness:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out tested source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify release safety contracts
+        run: python3 -m unittest discover -s .github/release-tools -p 'test_release.py' -v
+      - name: Download exact build
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: spellbook-site
+          path: release-bundle
+      - name: Verify packaged release integrity and provenance
+        env:
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          (cd release-bundle && sha256sum --check SHA256SUMS)
+          python3 .github/release-tools/release.py verify release-bundle/spellbook-site.zip "$COMMIT"
 
   coverage:
     name: Test coverage
@@ -139,8 +208,6 @@ jobs:
         run: node --test tests/feedback-worker.test.mjs
       - name: Test Scryfall substring search
         run: node --test tests/scryfall-search.test.mjs
-      - name: Test local video metadata readiness
-        run: node --test tests/media-video.test.mjs
       - name: Test with Cobertura coverage
         id: tests
         run: >-
@@ -153,10 +220,10 @@ jobs:
         run: python3 .github/scripts/check-test-results.py coverage/tests.trx
       - name: Verify coverage gate boundary cases
         run: bash .github/scripts/test-coverage-checker.sh
-      - name: Check application coverage is at least 97%
+      - name: Check application coverage is at least 97% lines and 90% branches
         run: |
           cp coverage/coverage.cobertura.xml coverage.cobertura.xml
-          dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj --configuration Release -- coverage.cobertura.xml
+          dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj --configuration Release -- coverage.cobertura.xml --require-branch
       - name: Report uncovered application decision paths
         if: ${{ !cancelled() && hashFiles('coverage.cobertura.xml') != '' }}
         run: |
