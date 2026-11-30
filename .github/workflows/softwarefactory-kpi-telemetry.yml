@@ -1,0 +1,25 @@
+name: SoftwareFactory KPI telemetry
+
+on:
+  pull_request:
+    paths:
+      - .github/softwarefactory-policy.json
+      - .github/workflows/softwarefactory-kpi-telemetry.yml
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  checks: read
+
+jobs:
+  telemetry:
+    uses: Jamula/SoftwareFactory/.github/workflows/reusable-kpi-telemetry.yml@a9e7ff583b3cacaf7b6000cb5e9fc440fec1238a
+    with:
+      factory_ref: a9e7ff583b3cacaf7b6000cb5e9fc440fec1238a
+      milestone_bucket: consumer-custom
+      enabled: false
+      share_with_software_factory: false

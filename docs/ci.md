@@ -52,6 +52,11 @@ not run the application test suite. **Cloudflare Pages** validates/deploys the
 static site through the existing hosting integration. Neither duplicates the
 .NET build/test checks above.
 
+The disabled-at-rest SoftwareFactory callers validate their proposed policy
+separately from the reusable workflows' default-branch policy reads. Their
+status receipts are not evidence of activation or a deployed board. See
+[SoftwareFactory onboarding](softwarefactory.md).
+
 To verify a PR, inspect its Actions runs: there should be one `Build Spellbook`
 run with event `pull_request` per update, not a second `push` run for the feature
 branch. A merge into `main` intentionally starts a new baseline/deployment build.
