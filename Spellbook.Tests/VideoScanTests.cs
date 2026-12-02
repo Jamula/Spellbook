@@ -43,6 +43,28 @@ public sealed class VideoScanTests
     }
 
     [TestMethod]
+    public void InvalidOcrAndEstimatesAreIgnoredAndSeparatedSightingsRemainDistinct()
+    {
+        var candidates = VideoCardCandidateBuilder.Build([
+            new(0, "", 3),
+            new(1, "Island", 1, 0),
+            new(4, "island", 251, 2),
+            new(7, "Forest", 2),
+            new(8, "Forest", 250)
+        ]);
+
+        Assert.AreEqual(3, candidates.Count);
+        Assert.AreEqual("Island", candidates[0].Name);
+        Assert.AreEqual(1, candidates[0].Quantity);
+        Assert.IsFalse(candidates[0].HasStackEstimate);
+        Assert.AreEqual("island", candidates[1].Name);
+        Assert.IsFalse(candidates[1].HasStackEstimate);
+        Assert.AreEqual("Forest", candidates[2].Name);
+        Assert.AreEqual(250, candidates[2].Quantity);
+        Assert.IsTrue(candidates[2].HasStackEstimate);
+    }
+
+    [TestMethod]
     public void VideoReviewShowsEstimateAndRequiresExplicitAdd()
     {
         using var context = new BunitContext();
@@ -92,5 +114,42 @@ public sealed class VideoScanTests
         page.WaitForAssertion(() => Assert.IsTrue(page.Markup.Contains("card-video-preview")));
         page.FindAll("button").Single(button => button.TextContent == "Scan video for cards").Click();
         page.WaitForAssertion(() => Assert.IsTrue(page.Markup.Contains("Local video scanning failed. You can still capture a frame manually.")));
+    }
+
+    [TestMethod]
+    public void CancelledScanOnlyAddsValidReviewedCandidates()
+    {
+        using var context = new BunitContext();
+        context.Services.AddScoped<DeckStore>();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(new[] { new Deck { Name = "Video deck" } }));
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
+        context.JSInterop.Setup<string>("spellbookMedia.prepareVideo", _ => true).SetResult("blob:video");
+        using var scan = JsonDocument.Parse("""
+            {"frames":[
+              {"time":0,"text":"Island","stackCountEstimate":2,"sampleIndex":0},
+              {"time":3,"text":"Forest","stackCountEstimate":null,"sampleIndex":2},
+              {"time":6,"text":"Mountain","stackCountEstimate":"unknown","sampleIndex":3}],
+             "cancelled":true}
+            """);
+        context.JSInterop.Setup<JsonElement>("spellbookMedia.scanVideo", _ => true).SetResult(scan.RootElement);
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => Assert.IsTrue(page.Markup.Contains("Add a card")));
+        page.FindComponents<InputFile>()[0].UploadFiles(
+            InputFileContent.CreateFromBinary([1], "scan.mp4", contentType: "video/mp4"));
+        page.FindAll("button").Single(button => button.TextContent == "Scan video for cards").Click();
+        page.WaitForAssertion(() => Assert.AreEqual(3, page.FindAll(".video-candidate").Count));
+        StringAssert.Contains(page.Markup, "Scan cancelled; review the cards found so far");
+
+        page.FindAll(".video-candidate input[type=number]")[1].Change("0");
+        page.FindAll(".video-candidate input[type=number]")[2].Change("251");
+        page.FindAll("button").Single(button => button.TextContent == "Add reviewed cards").Click();
+
+        var saved = JsonSerializer.Deserialize<List<Deck>>(
+            (string)context.JSInterop.Invocations["spellbookStorage.set"].Last().Arguments[1]!,
+            new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        Assert.AreEqual("Island", saved.Single().Cards.Single().Name);
+        Assert.AreEqual(2, saved.Single().Cards.Single().Quantity);
+        Assert.AreEqual(0, page.FindAll(".video-candidate").Count);
     }
 }
