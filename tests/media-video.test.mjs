@@ -7,10 +7,15 @@ const mediaScript = await readFile(new URL('../Spellbook/wwwroot/js/media.js', i
 
 function createVideo() {
   const listeners = new Map();
+  let currentTime = 0;
   return {
     duration: Number.NaN,
     readyState: 0,
-    currentTime: 0,
+    get currentTime() { return currentTime; },
+    set currentTime(value) {
+      currentTime = value;
+      this.dispatch('seeked');
+    },
     seeking: false,
     videoWidth: 640,
     videoHeight: 480,
@@ -49,6 +54,9 @@ function createMedia(video, recognize = async () => ({ data: { text: '' } })) {
     document: {
       getElementById: id => id === 'video-preview' ? video : null,
       createElement: name => name === 'canvas' ? canvas : null
+    },
+    Image: class {
+      set src(_) { this.onerror?.(); }
     },
     URL,
     AbortController,
@@ -124,4 +132,43 @@ test('cancelling during OCR discards the in-flight frame and emits no progress',
   assert.equal(result.cancelled, true);
   assert.equal(result.frames.length, 0);
   assert.equal(updates, 0);
+});
+
+test('cancelling after a prior sample preserves frames when in-flight OCR rejects', async () => {
+  const video = createVideo();
+  video.duration = 1.6;
+  video.readyState = 2;
+  let entered, rejectOcr;
+  const started = new Promise(resolve => { entered = resolve; });
+  let calls = 0;
+  const media = createMedia(video, async () => {
+    calls++;
+    if (calls === 1) return { data: { text: 'Avacyn' } };
+    entered();
+    return new Promise((_, reject) => { rejectOcr = reject; });
+  });
+  const updates = [];
+  const scan = media.scanVideo('video-preview', {
+    invokeMethodAsync: async (_, __, completed) => { updates.push(completed); }
+  }, 1);
+  await started;
+  media.cancelVideoScan();
+  rejectOcr(new Error('OCR worker stopped'));
+  const result = await scan;
+
+  assert.equal(result.cancelled, true);
+  assert.equal(result.sampledFrames, 3);
+  assert.equal(result.frames.length, 1);
+  assert.equal(result.frames[0].text, 'Avacyn');
+  assert.deepEqual(updates, [1]);
+});
+
+test('active video scan still reports OCR failures', async () => {
+  const video = createVideo();
+  video.duration = 0.05;
+  video.readyState = 2;
+  const failure = new Error('OCR worker failed');
+  const media = createMedia(video, async () => { throw failure; });
+
+  await assert.rejects(media.scanVideo('video-preview'), error => error === failure);
 });
