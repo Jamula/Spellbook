@@ -43,7 +43,7 @@ GitHub Actions runs the tests, enforces a 97% minimum application line coverage,
 
 ## Cost & privacy safeguards
 - No Azure resources, paid APIs, or external services are required.
-- Manual entry remains available offline; optional Scryfall card search sends search text, not saved decks or media.
+- Typing at least two characters in the new-card field can automatically send search text to Scryfall after a 350 ms pause. New cards can still be entered manually offline. Saving a changed existing card name requires an exact Scryfall lookup; scanned names are looked up when you choose verification. Lookups send the name or search text, not saved decks or media.
 - Data exists **only in the current browser** unless exported. Clearing browser data can erase it. **Export backups regularly.**
 - JSON imports are merged as new decks; duplicate names are allowed.
 - Card media remains on your device; the picker does not send files anywhere.
