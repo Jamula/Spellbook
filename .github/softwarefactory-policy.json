@@ -4,16 +4,16 @@
   "repositoryId": 1448979947,
   "defaultBranch": "main",
   "mergeMethod": "squash",
-  "mode": "disabled",
-  "killSwitch": true,
+  "mode": "shadow",
+  "killSwitch": false,
   "requireFormalApproval": true,
   "telemetry": {
-    "enabled": false,
+    "enabled": true,
     "shareSanitizedMetadataWithFactory": false
   },
   "telemetryLearning": {
     "schemaVersion": 1,
-    "enabled": false,
+    "enabled": true,
     "consentVersion": 1,
     "scope": "sanitized-stage-and-gate-receipts",
     "targetFactoryRepository": "Jamula/SoftwareFactory",
@@ -58,6 +58,10 @@
     {
       "name": "CodeQL",
       "appId": 57789
+    },
+    {
+      "name": "validate-policy",
+      "appId": 15368
     }
   ],
   "reviewers": [

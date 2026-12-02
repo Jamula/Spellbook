@@ -3,6 +3,7 @@ name: SoftwareFactory shadow evaluation
 on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
+  merge_group:
   push:
     branches: [main]
   workflow_dispatch:
@@ -31,7 +32,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Jamula/SoftwareFactory
-          ref: a9e7ff583b3cacaf7b6000cb5e9fc440fec1238a
+          ref: 19b0e24f80fc2231bb6ee17b09e268c455a8d41d
           path: softwarefactory
           persist-credentials: false
       - name: Set up Node.js
@@ -46,8 +47,9 @@ jobs:
         run: node --test tests/softwarefactory-wiring.test.mjs
 
   evaluate:
+    if: github.event_name != 'merge_group'
     needs: validate-policy
-    uses: Jamula/SoftwareFactory/.github/workflows/reusable-automode-enqueue.yml@a9e7ff583b3cacaf7b6000cb5e9fc440fec1238a
+    uses: Jamula/SoftwareFactory/.github/workflows/reusable-automode-enqueue.yml@19b0e24f80fc2231bb6ee17b09e268c455a8d41d
     with:
-      factory_ref: a9e7ff583b3cacaf7b6000cb5e9fc440fec1238a
-      enabled: false
+      factory_ref: 19b0e24f80fc2231bb6ee17b09e268c455a8d41d
+      enabled: true

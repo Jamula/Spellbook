@@ -18,11 +18,11 @@ permissions:
 
 jobs:
   board:
-    uses: Jamula/SoftwareFactory/.github/workflows/reusable-board-pages.yml@a9e7ff583b3cacaf7b6000cb5e9fc440fec1238a
+    uses: Jamula/SoftwareFactory/.github/workflows/reusable-board-pages.yml@19b0e24f80fc2231bb6ee17b09e268c455a8d41d
     with:
-      factory_ref: a9e7ff583b3cacaf7b6000cb5e9fc440fec1238a
+      factory_ref: 19b0e24f80fc2231bb6ee17b09e268c455a8d41d
       target_repo: Jamula/Spellbook
-      enabled: false
+      enabled: true
 
   deploy:
     needs: board

@@ -1,7 +1,7 @@
 name: Reconcile main CI
 on:
   workflow_run:
-    workflows: [Build Spellbook, Enable auto-merge]
+    workflows: [Build Spellbook]
     types: [completed]
   schedule:
     - cron: '7,22,37,52 * * * *'

@@ -15,11 +15,11 @@ const workflowPaths = {
   'reusable-kpi-telemetry.yml': '.github/workflows/softwarefactory-kpi-telemetry.yml'
 };
 
-test('consumer policy keeps the requested disabled-at-rest safeguards', () => {
+test('consumer policy keeps the requested shadow safeguards', () => {
   assert.equal(policy.repository, 'Jamula/Spellbook');
   assert.equal(policy.repositoryId, 1448979947);
-  assert.equal(policy.mode, 'disabled');
-  assert.equal(policy.killSwitch, true);
+  assert.equal(policy.mode, 'shadow');
+  assert.equal(policy.killSwitch, false);
   assert.equal(policy.requireFormalApproval, true);
   assert.equal(policy.maxActive, 2);
   assert.deepEqual(policy.coverage, {line: 97, branch: 90});
@@ -29,10 +29,11 @@ test('consumer policy keeps the requested disabled-at-rest safeguards', () => {
     {name: 'webkit-smoke', appId: 15368},
     {name: 'ios-safari-compat', appId: 15368},
     {name: 'release-readiness', appId: 15368},
-    {name: 'CodeQL', appId: 57789}
+    {name: 'CodeQL', appId: 57789},
+    {name: 'validate-policy', appId: 15368}
   ]);
-  assert.deepEqual(policy.telemetry, {enabled: false, shareSanitizedMetadataWithFactory: false});
-  assert.equal(policy.telemetryLearning.enabled, false);
+  assert.deepEqual(policy.telemetry, {enabled: true, shareSanitizedMetadataWithFactory: false});
+  assert.equal(policy.telemetryLearning.enabled, true);
   assert.deepEqual(policy.billingAttribution, {
     usageAttributedToRepository: true,
     billedAccountIsolated: false,
@@ -45,7 +46,7 @@ test('consumer policy keeps the requested disabled-at-rest safeguards', () => {
   }
 });
 
-test('all factory callers use one immutable matching pin and remain disabled', () => {
+test('all factory callers use one immutable matching pin and are enabled', () => {
   const pins = [];
   for (const [workflow, path] of Object.entries(workflowPaths)) {
     const text = read(path);
@@ -54,11 +55,17 @@ test('all factory callers use one immutable matching pin and remain disabled', (
     assert.ok(use && ref, `${path} must pin the reusable workflow and factory_ref`);
     assert.equal(use[1], ref[1], `${path} has mismatched factory pins`);
     const enabled = [...text.matchAll(/^\s*enabled: (\S+)$/gm)].map(match => match[1]);
-    assert.deepEqual(enabled, ['false'], `${path} must remain disabled`);
+    assert.deepEqual(enabled, ['true'], `${path} must be enabled`);
     pins.push(use[1]);
   }
   assert.equal(new Set(pins).size, 1, 'Factory callers must use the same reviewed revision');
-  assert.match(read(workflowPaths['reusable-kpi-telemetry.yml']), /^\s*share_with_software_factory: false$/m);
+  assert.match(read(workflowPaths['reusable-kpi-telemetry.yml']), /^\s*share_with_software_factory: true$/m);
+});
+
+test('policy validation runs for merge queue candidates without shadow evaluation', () => {
+  const automode = read(workflowPaths['reusable-automode-enqueue.yml']);
+  assert.match(automode, /^  merge_group:$/m);
+  assert.match(automode, /^  evaluate:\n    if: github\.event_name != 'merge_group'$/m);
 });
 
 test('Pages deployment requires the verified main-branch bundle', () => {
@@ -88,10 +95,12 @@ test('the pinned factory validator accepts the proposed policy', {
   const factorySha = execFileSync('git', ['-C', factoryDir, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim();
   const automode = read(workflowPaths['reusable-automode-enqueue.yml']);
   assert.match(automode, new RegExp(`^\\s*factory_ref: ${factorySha}$`, 'm'));
+  assert.match(automode, new RegExp(`^\\s*ref: ${factorySha}$`, 'm'));
   const validatorUrl = pathToFileURL(join(factoryDir, 'tools/engineering-factory/anti-rogue-audit.mjs'));
   const {parseRepositoryGatePolicyJson} = await import(validatorUrl.href);
   const result = parseRepositoryGatePolicyJson(policyJson, {expectedRepositoryId: 1448979947});
   assert.equal(result.valid, true, result.reason);
-  assert.equal(result.policy.effectivelyDisabled, true);
+  assert.equal(result.policy.effectivelyDisabled, false);
+  assert.equal(result.policy.mode, 'shadow');
   assert.deepEqual(result.policy.mainRequiredChecks, policy.checks);
 });
