@@ -69,20 +69,46 @@ test('short and overlong queries do not call Scryfall', async () => {
 });
 
 test('keyboard-active suggestion scrolls within its nearest container', () => {
-  let scrolled = null;
+  const container = {
+    scrollTop: 0,
+    getBoundingClientRect: () => ({ top: 100, bottom: 200 })
+  };
+  let scrolledIntoView = false;
   let lookedUpId = null;
   const api = client(async () => ({ ok: true, json: async () => ({ data: [] }) }), {
     getElementById: id => {
       lookedUpId = id;
-      return { scrollIntoView: options => { scrolled = options; } };
+      return {
+        closest: selector => selector === '.card-suggestions' ? container : null,
+        getBoundingClientRect: () => ({ top: 180, bottom: 220 }),
+        scrollIntoView: () => { scrolledIntoView = true; }
+      };
     }
   });
 
   api.scrollSuggestionIntoView(4);
 
   assert.equal(lookedUpId, 'card-suggestion-4');
-  assert.equal(scrolled.block, 'nearest');
-  assert.equal(scrolled.inline, 'nearest');
+  assert.equal(container.scrollTop, 20);
+  assert.equal(scrolledIntoView, false);
+});
+
+test('keyboard-active suggestion scrolls up within its list without moving the page', () => {
+  const container = {
+    scrollTop: 50,
+    getBoundingClientRect: () => ({ top: 100, bottom: 200 })
+  };
+  const api = client(async () => ({ ok: true, json: async () => ({ data: [] }) }), {
+    getElementById: () => ({
+      closest: () => container,
+      getBoundingClientRect: () => ({ top: 80, bottom: 120 }),
+      scrollIntoView: () => assert.fail('must not scroll ancestor containers')
+    })
+  });
+
+  api.scrollSuggestionIntoView(2);
+
+  assert.equal(container.scrollTop, 30);
 });
 
 test('suggestion panel has a viewport-bounded vertical scroll area', async () => {
