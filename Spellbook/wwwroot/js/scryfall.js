@@ -83,7 +83,15 @@ window.spellbookScryfall = (() => {
   }
   function scrollSuggestionIntoView(index) {
     const option = document.getElementById("card-suggestion-" + Number(index));
-    option?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const container = option?.closest(".card-suggestions");
+    if (!option || !container) return;
+    const optionBounds = option.getBoundingClientRect();
+    const containerBounds = container.getBoundingClientRect();
+    if (optionBounds.top < containerBounds.top) {
+      container.scrollTop -= containerBounds.top - optionBounds.top;
+    } else if (optionBounds.bottom > containerBounds.bottom) {
+      container.scrollTop += optionBounds.bottom - containerBounds.bottom;
+    }
   }
   return { autocomplete, exact, scrollSuggestionIntoView };
 })();
