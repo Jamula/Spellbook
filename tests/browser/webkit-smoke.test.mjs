@@ -238,19 +238,24 @@ test('iPhone WebKit scrolls a long autocomplete list and selects the last result
     await list.getByRole('option', { name: 'Test Angel 10', exact: true }).waitFor();
     assert.equal(await list.getByRole('option').count(), 10);
     assert.ok(await list.evaluate(el => el.scrollHeight > el.clientHeight));
+    const pageScroll = () => page.evaluate(() => [window.scrollX, window.scrollY]);
+    const startScroll = await pageScroll();
     for (let i = 1; i < 10; i++) {
       await input.press('ArrowDown');
       await page.waitForFunction(index =>
         document.querySelector('[role="combobox"]')?.getAttribute('aria-activedescendant') === 'card-suggestion-' + index, i);
+      assert.deepEqual(await pageScroll(), startScroll);
     }
     assert.ok(await list.evaluate(el => el.scrollTop > 0));
     const visible = await list.evaluate(el => {
       const option = el.querySelector('#card-suggestion-9').getBoundingClientRect();
       const bounds = el.getBoundingClientRect();
-      return option.top >= bounds.top - 1 && option.bottom <= bounds.bottom + 1;
+      return option.top >= bounds.top - 1 && option.bottom <= bounds.bottom + 1
+        && option.top >= 0 && option.bottom <= window.innerHeight;
     });
     assert.equal(visible, true);
     await input.press('Enter');
+    assert.deepEqual(await pageScroll(), startScroll);
     await list.waitFor({ state: 'detached' });
     assert.equal(await input.inputValue(), 'Test Angel 10');
     await page.getByRole('button', { name: 'Add', exact: true }).click();
