@@ -17,9 +17,9 @@ permissions:
 
 jobs:
   telemetry:
-    uses: Jamula/SoftwareFactory/.github/workflows/reusable-kpi-telemetry.yml@a9e7ff583b3cacaf7b6000cb5e9fc440fec1238a
+    uses: Jamula/SoftwareFactory/.github/workflows/reusable-kpi-telemetry.yml@19b0e24f80fc2231bb6ee17b09e268c455a8d41d
     with:
-      factory_ref: a9e7ff583b3cacaf7b6000cb5e9fc440fec1238a
+      factory_ref: 19b0e24f80fc2231bb6ee17b09e268c455a8d41d
       milestone_bucket: consumer-custom
-      enabled: false
-      share_with_software_factory: false
+      enabled: true
+      share_with_software_factory: true

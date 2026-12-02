@@ -31,6 +31,7 @@ which checks are required:
 | `release-readiness` | Verify release contracts and artifact integrity |
 | `Test coverage` | Run .NET tests, enforce 97% line and 90% branch coverage, retain and upload Cobertura |
 | `CodeQL` | GitHub's security-scanning summary required by branch rules |
+| `validate-policy` | Validate the proposed SoftwareFactory policy and caller wiring |
 
 GitHub also manages two distinct analysis workflows outside this repository's
 workflow files:
@@ -47,14 +48,12 @@ analysis run. Keep these protections unless replacing them with an explicitly
 equivalent configuration. They are managed through repository security/quality
 settings, not duplicate YAML files.
 
-**Enable auto-merge** manages PR metadata and native merge enrollment; it does
-not run the application test suite. **Cloudflare Pages** validates/deploys the
-static site through the existing hosting integration. Neither duplicates the
-.NET build/test checks above.
+**Cloudflare Pages** validates/deploys the static site through the existing
+hosting integration; it does not duplicate the .NET build/test checks above.
 
-The disabled-at-rest SoftwareFactory callers validate their proposed policy
-separately from the reusable workflows' default-branch policy reads. Their
-status receipts are not evidence of activation or a deployed board. See
+The SoftwareFactory caller validates its proposed policy separately from the
+reusable workflows' default-branch policy reads. Its status receipts are not
+evidence of a deployed board or enforced ruleset. See
 [SoftwareFactory onboarding](softwarefactory.md).
 
 To verify a PR, inspect its Actions runs: there should be one `Build Spellbook`
