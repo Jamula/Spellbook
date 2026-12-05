@@ -12,7 +12,7 @@
 
 ## Autonomous delivery standard (#103)
 
-Follow [CONTRIBUTING.md](CONTRIBUTING.md). Keep the existing 97% measured C# application line coverage gate; adopt 90% measured branch coverage after baseline/remediation and verification. Test meaningful success, invalid input, exception, authorization, cancellation, recovery and relevant concurrency paths. Do not weaken gates or fabricate results. Use synthetic data and mocked providers.
+Follow [CONTRIBUTING.md](CONTRIBUTING.md). Keep the existing 97% measured C# application line coverage and 90% measured branch coverage gates enforced fail-closed in CI (`CoverageChecker --require-branch`). Test meaningful success, invalid input, exception, authorization, cancellation, recovery and relevant concurrency paths. Do not weaken gates or fabricate results. Use synthetic data and mocked providers.
 
 Use one approved, non-overlapping issue scope per branch/PR; inspect current main and open PRs before working. Keep incomplete work draft. Batch fixes, run focused checks locally and complete pinned CI before merge. Require independent approval of the exact final head, resolved review conversations and all required current checks before enrollment in native auto-merge. A review job completing is not itself approval. Verify actual ruleset enforcement; never bypass missing review or checks. Preserve production, privacy, cost and rollout controls.
 
