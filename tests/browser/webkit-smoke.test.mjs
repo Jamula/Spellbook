@@ -119,17 +119,79 @@ test('iPhone WebKit can find deck-list interchange under Settings Import', async
   const page = await context.newPage();
   try {
     await openAppReady(page);
+    await page.getByRole('textbox', { name: 'New deck name' }).fill('Existing mobile deck');
+    await page.getByRole('button', { name: 'Create deck' }).click();
+    await page.getByRole('heading', { name: 'Existing mobile deck', level: 1 }).waitFor();
+
+    await page.getByRole('button', { name: 'Menu' }).click();
+    await page.getByRole('link', { name: 'Decks', exact: true }).click();
+    await page.getByRole('heading', { name: 'My decks' }).waitFor();
+    assert.equal(await page.locator('.decklist-transfer').count(), 0);
+    assert.equal(await page.getByText('Back up your decks').count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Export JSON backup' }).count(), 0);
+
     await page.getByRole('button', { name: 'Menu' }).click();
     await page.getByRole('link', { name: 'Settings' }).click();
     await page.getByRole('heading', { name: 'Import', level: 2 }).waitFor();
     await page.getByRole('heading', { name: 'Deck-list import and export', level: 3 }).waitFor();
-    await page.getByRole('textbox', { name: 'Imported deck name' }).waitFor();
-    await page.getByRole('textbox', { name: 'Deck list' }).waitFor();
+    await page.getByText('Supported formats:').waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+
+    const deckNameInput = page.getByRole('textbox', { name: 'Imported deck name' });
+    const deckListInput = page.getByRole('textbox', { name: 'Deck list' });
+    await deckListInput.fill('Not a valid card line');
+    await page.getByRole('button', { name: 'Review deck list' }).click();
+    await page.locator('.decklist-transfer [role="alert"]').waitFor();
+    assert.match(await page.locator('.decklist-transfer [role="alert"]').innerText(), /expected a quantity/i);
+    assert.equal(await deckListInput.inputValue(), 'Not a valid card line');
+    const exportSelect = page.getByRole('combobox', { name: 'Deck to export' });
+    assert.deepEqual(await exportSelect.locator('option').allInnerTexts(), ['Existing mobile deck']);
+
+    await deckNameInput.fill('Mobile Imported Deck');
+    await deckListInput.fill('4 Lightning Bolt\nSideboard\n2 Negate');
+    await page.getByRole('button', { name: 'Review deck list' }).click();
+    await page.getByText('4 × Lightning Bolt · Main').waitFor();
+    await page.getByText('2 × Negate · Sideboard').waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Import reviewed deck' }).isDisabled(), true);
+    await page.getByRole('checkbox', { name: /I reviewed the card names/ }).check();
+    await page.getByRole('button', { name: 'Import reviewed deck' }).click();
+    await page.locator('.decklist-transfer [role="status"]').getByText('Deck list imported as a new deck.').waitFor();
+    assert.deepEqual(await exportSelect.locator('option').allInnerTexts(), ['Existing mobile deck', 'Mobile Imported Deck']);
+
+    await page.evaluate(() => {
+      window.__spellbookExportCapture = [];
+      const original = window.spellbookStorage.download;
+      window.spellbookStorage.download = (filename, content, contentType) => {
+        window.__spellbookExportCapture.push({ filename, content, contentType });
+        return original(filename, content, contentType);
+      };
+    });
+    await exportSelect.selectOption({ label: 'Mobile Imported Deck' });
+    await page.getByRole('button', { name: 'Export deck TXT' }).click();
+    await page.locator('.decklist-transfer [role="status"]').getByText(/Deck list exported/).waitFor();
+    await page.getByRole('button', { name: 'Export deck CSV' }).click();
+    const exports = await page.evaluate(() => window.__spellbookExportCapture);
+    assert.equal(exports.length, 2);
+    assert.equal(exports[0].filename, 'spellbook-deck.txt');
+    assert.match(exports[0].content, /4 Lightning Bolt/);
+    assert.match(exports[0].content, /Sideboard[\r\n]+2 Negate/);
+    assert.equal(exports[1].filename, 'spellbook-deck.csv');
+    assert.match(exports[1].content, /4,"Lightning Bolt","Main"/);
+    assert.match(exports[1].content, /2,"Negate","Sideboard"/);
+
+    await deckNameInput.fill('Round Trip Deck');
+    await deckListInput.fill(exports[0].content);
+    await page.getByRole('button', { name: 'Review deck list' }).click();
+    await page.getByText('4 × Lightning Bolt · Main').waitFor();
+    await page.getByText('2 × Negate · Sideboard').waitFor();
+
     await page.getByRole('button', { name: 'Menu' }).click();
-    await page.getByRole('link', { name: 'Decks' }).click();
+    await page.getByRole('link', { name: 'Decks', exact: true }).click();
     await page.getByRole('heading', { name: 'My decks' }).waitFor();
     assert.equal(await page.locator('.decklist-transfer').count(), 0);
     assert.equal(await page.getByText('Back up your decks').count(), 0);
+    await page.getByRole('textbox', { name: 'Deck name for Existing mobile deck' }).waitFor();
+    await page.getByRole('textbox', { name: 'Deck name for Mobile Imported Deck' }).waitFor();
   } finally {
     await context.close();
   }

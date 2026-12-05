@@ -104,6 +104,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .card-row > span { overflow-wrap: anywhere; min-width: 0; flex: 1 1 140px; }
 .row-actions { display: flex; gap: 8px; align-items: center; }
 .note { padding: 10px; background: #e8f0e5; border-left: 3px solid var(--sage); border-radius: 8px; overflow-wrap: anywhere; }
+.error-note { background: #fdf0ef; border: 1px solid #943d38; }
 .upload { position: relative; overflow: hidden; }
 .upload input { position: absolute; opacity: 0; inset: 0; cursor: pointer; }
 details { margin-top: 20px; min-width: 0; }
