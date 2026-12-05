@@ -1,0 +1,205 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  authorizePrivateRequest,
+  assertResourceOwner,
+  deriveOwnerId,
+  verifyAccessToken
+} from '../functions/_lib/auth-boundary.js';
+
+const ISSUER = 'https://auth.example.test/tenant';
+const AUDIENCE = 'https://spellbook-ag4.pages.dev/api';
+const ORIGIN = 'https://spellbook-ag4.pages.dev';
+const NOW_MS = Date.parse('2026-12-05T12:00:00Z');
+const NOW_SEC = Math.floor(NOW_MS / 1000);
+
+function toBase64Url(input) {
+  const bytes = input instanceof Uint8Array ? input : new TextEncoder().encode(input);
+  return Buffer.from(bytes).toString('base64url');
+}
+
+async function createRsaKeyPair(kid = 'rsa-key-1') {
+  const pair = await crypto.subtle.generateKey(
+    {
+      name: 'RSASSA-PKCS1-v1_5',
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-256'
+    },
+    true,
+    ['sign', 'verify']
+  );
+  const publicJwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
+  return {
+    kid,
+    privateKey: pair.privateKey,
+    jwk: { ...publicJwk, kid, use: 'sig', alg: 'RS256' }
+  };
+}
+
+async function createEcKeyPair(kid = 'ec-key-1') {
+  const pair = await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['sign', 'verify']
+  );
+  const publicJwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
+  return {
+    kid,
+    privateKey: pair.privateKey,
+    jwk: { ...publicJwk, kid, use: 'sig', alg: 'ES256' }
+  };
+}
+
+async function signJwt(keyPair, payload, headerOverrides = {}) {
+  const alg = keyPair.jwk.alg;
+  const header = { alg, typ: 'JWT', kid: keyPair.kid, ...headerOverrides };
+  const encodedHeader = toBase64Url(JSON.stringify(header));
+  const encodedPayload = toBase64Url(JSON.stringify(payload));
+  const signingInput = new TextEncoder().encode(`${encodedHeader}.${encodedPayload}`);
+  const algo = alg === 'RS256'
+    ? { name: 'RSASSA-PKCS1-v1_5' }
+    : { name: 'ECDSA', hash: 'SHA-256' };
+  const sig = new Uint8Array(await crypto.subtle.sign(algo, keyPair.privateKey, signingInput));
+  return `${encodedHeader}.${encodedPayload}.${toBase64Url(sig)}`;
+}
+
+const rsaKey = await createRsaKeyPair();
+const ecKey = await createEcKeyPair();
+const jwks = { keys: [rsaKey.jwk, ecKey.jwk] };
+const baseOptions = {
+  issuer: ISSUER,
+  audience: AUDIENCE,
+  allowedOrigin: ORIGIN,
+  nowMs: NOW_MS,
+  getJwks: async () => jwks
+};
+
+test('two independent users authenticate with distinct derived owners and cannot access each other', async () => {
+  const tokenA = await signJwt(rsaKey, {
+    iss: ISSUER, aud: AUDIENCE, sub: 'user-alice', exp: NOW_SEC + 600, token_use: 'access', email: 'shared@example.test'
+  });
+  const tokenB = await signJwt(ecKey, {
+    iss: ISSUER, aud: [AUDIENCE, 'other-aud'], sub: 'user-bob', exp: NOW_SEC + 600, email: 'shared@example.test'
+  });
+
+  // Even when a client supplies another user's ID in headers/query, ownership comes only from the verified token.
+  const reqA = new Request(`${ORIGIN}/api/decks/1?userId=user-bob`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${tokenA}`, 'X-User-Id': 'user-bob' }
+  });
+  const reqB = new Request(`${ORIGIN}/api/decks/1`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${tokenB}`, Origin: ORIGIN }
+  });
+
+  const authA = await authorizePrivateRequest(reqA, baseOptions);
+  const authB = await authorizePrivateRequest(reqB, baseOptions);
+  assert.equal(authA.ok, true);
+  assert.equal(authB.ok, true);
+  assert.notEqual(authA.principal.ownerId, authB.principal.ownerId);
+  assert.equal(authA.principal.ownerId, await deriveOwnerId(ISSUER, 'user-alice'));
+  assert.equal(authB.principal.ownerId, await deriveOwnerId(ISSUER, 'user-bob'));
+
+  // User A owns A's resource and gets 404 (no existence disclosure) for User B's resource.
+  assert.equal(assertResourceOwner(authA.principal, authA.principal.ownerId).ok, true);
+  const denied = assertResourceOwner(authA.principal, authB.principal.ownerId);
+  assert.equal(denied.ok, false);
+  assert.equal(denied.response.status, 404);
+  assert.equal(denied.response.headers.get('cache-control'), 'no-store');
+  const body = await denied.response.text();
+  assert.ok(!body.includes(authB.principal.ownerId));
+  assert.ok(!body.includes('user-bob'));
+});
+
+test('same subject under different issuers maps to distinct owner identities', async () => {
+  const owner1 = await deriveOwnerId('https://issuer-one.example/', 'same-sub');
+  const owner2 = await deriveOwnerId('https://issuer-two.example', 'same-sub');
+  assert.notEqual(owner1, owner2);
+});
+
+test('unauthenticated, expired, tampered, wrong-issuer/audience, and algorithm-confusion tokens fail closed', async () => {
+  const missingAuth = await authorizePrivateRequest(new Request(`${ORIGIN}/api/decks`), baseOptions);
+  assert.equal(missingAuth.ok, false);
+  assert.equal(missingAuth.response.status, 401);
+  assert.equal(missingAuth.response.headers.get('cache-control'), 'no-store');
+
+  const validPayload = { iss: ISSUER, aud: AUDIENCE, sub: 'user-alice', exp: NOW_SEC + 600 };
+  const validToken = await signJwt(rsaKey, validPayload);
+
+  // Tampered payload fails signature verification.
+  const parts = validToken.split('.');
+  const tamperedPayload = toBase64Url(JSON.stringify({ ...validPayload, sub: 'user-bob' }));
+  const tampered = `${parts[0]}.${tamperedPayload}.${parts[2]}`;
+
+  // Unsigned alg=none token and HS256 confusion token fail before verification.
+  const algNone = `${toBase64Url(JSON.stringify({ alg: 'none', kid: rsaKey.kid }))}.${parts[1]}.sig`;
+  const algHs256 = `${toBase64Url(JSON.stringify({ alg: 'HS256', kid: rsaKey.kid }))}.${parts[1]}.${parts[2]}`;
+  const embeddedJwk = await signJwt(rsaKey, validPayload, { jwk: rsaKey.jwk });
+  const logoutToken = await signJwt(rsaKey, validPayload, { typ: 'logout+jwt' });
+
+  const expiredToken = await signJwt(rsaKey, { ...validPayload, exp: NOW_SEC - 120 });
+  const futureNbfToken = await signJwt(rsaKey, { ...validPayload, nbf: NOW_SEC + 120 });
+  const wrongIssuer = await signJwt(rsaKey, { ...validPayload, iss: 'https://evil.example' });
+  const wrongAudience = await signJwt(rsaKey, { ...validPayload, aud: 'https://other-api.example' });
+  const idTokenMisuse = await signJwt(rsaKey, { ...validPayload, token_use: 'id' });
+  const missingSub = await signJwt(rsaKey, { iss: ISSUER, aud: AUDIENCE, exp: NOW_SEC + 600 });
+  const unknownKid = await signJwt(rsaKey, validPayload, { kid: 'rotated-unknown-kid' });
+
+  for (const badToken of [
+    'not-a-jwt',
+    'a.b.c.d',
+    tampered,
+    algNone,
+    algHs256,
+    embeddedJwk,
+    logoutToken,
+    expiredToken,
+    futureNbfToken,
+    wrongIssuer,
+    wrongAudience,
+    idTokenMisuse,
+    missingSub,
+    unknownKid
+  ]) {
+    const result = await verifyAccessToken(badToken, baseOptions);
+    assert.equal(result.ok, false, `Expected failure for token: ${badToken.slice(0, 24)}`);
+    assert.equal(result.status, 401);
+    assert.ok(!result.error.includes(badToken));
+    assert.ok(!result.error.includes('user-alice'));
+  }
+});
+
+test('missing server configuration and JWKS outages fail closed with 503', async () => {
+  const token = await signJwt(rsaKey, { iss: ISSUER, aud: AUDIENCE, sub: 'user-alice', exp: NOW_SEC + 600 });
+
+  const unconfigured = await authorizePrivateRequest(
+    new Request(`${ORIGIN}/api/decks`, { headers: { Authorization: `Bearer ${token}` } }),
+    {}
+  );
+  assert.equal(unconfigured.ok, false);
+  assert.equal(unconfigured.response.status, 503);
+
+  const jwksDown = await authorizePrivateRequest(
+    new Request(`${ORIGIN}/api/decks`, { headers: { Authorization: `Bearer ${token}` } }),
+    { ...baseOptions, getJwks: async () => { throw new Error('network outage'); } }
+  );
+  assert.equal(jwksDown.ok, false);
+  assert.equal(jwksDown.response.status, 503);
+});
+
+test('cross-origin mutating requests are blocked before token verification', async () => {
+  let jwksFetched = 0;
+  const token = await signJwt(rsaKey, { iss: ISSUER, aud: AUDIENCE, sub: 'user-alice', exp: NOW_SEC + 600 });
+  const req = new Request(`${ORIGIN}/api/decks/1`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}`, Origin: 'https://evil.example' }
+  });
+  const res = await authorizePrivateRequest(req, {
+    ...baseOptions,
+    getJwks: async () => { jwksFetched += 1; return jwks; }
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.response.status, 403);
+  assert.equal(jwksFetched, 0);
+});

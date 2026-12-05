@@ -1,0 +1,56 @@
+@inject IServiceProvider Services
+@using Spellbook.Services
+
+<details class="account-controls" data-clarity-mask="true">
+    <summary>Account and sign-in</summary>
+    @if (CurrentSession.Status == AccountSessionStatus.Authenticated && CurrentSession.Identity is { } identity)
+    {
+        <p>Signed in as <strong>@identity.PublicLabel</strong>.</p>
+        <p>Your local guest decks remain in this browser and are never uploaded automatically without your explicit confirmation.</p>
+        <button type="button" class="secondary" @onclick="SignOut">Sign out</button>
+    }
+    else if (CurrentSession.Status == AccountSessionStatus.Expired)
+    {
+        <p role="alert">Your account session expired. Local guest decks remain available in this browser.</p>
+        <button type="button" disabled="@(!Boundary.IsSignInConfigured)" @onclick="StartSignIn">
+            @(Boundary.IsSignInConfigured ? "Sign in again" : "Sign in (unavailable)")
+        </button>
+    }
+    else
+    {
+        <p>Spellbook runs in <strong>guest mode</strong> by default. You do not need an account to create, edit, or export decks.</p>
+        <p>Optional account sign-in uses managed OIDC Authorization Code + PKCE (no client secrets, no custom password store) and is disabled until an identity provider is approved and configured.</p>
+        <button type="button" disabled="@(!Boundary.IsSignInConfigured)" @onclick="StartSignIn">
+            @(Boundary.IsSignInConfigured ? "Sign in" : "Sign in (unavailable)")
+        </button>
+    }
+    <p role="status">@CurrentSession.Message</p>
+</details>
+
+@code {
+    [Parameter] public AccountSessionBoundary? Session { get; set; }
+    [Parameter] public EventCallback<PkceAuthRequest> OnSignInRequested { get; set; }
+    [Parameter] public EventCallback<string> OnSignedOut { get; set; }
+
+    private AccountSessionBoundary? fallbackBoundary;
+    private AccountSessionBoundary Boundary =>
+        Session
+        ?? Services.GetService(typeof(AccountSessionBoundary)) as AccountSessionBoundary
+        ?? (fallbackBoundary ??= new AccountSessionBoundary());
+
+    private AuthSessionState CurrentSession => Boundary.GetSession();
+
+    private async Task StartSignIn()
+    {
+        var request = Boundary.BeginSignIn("/settings");
+        if (request is not null && OnSignInRequested.HasDelegate)
+            await OnSignInRequested.InvokeAsync(request);
+    }
+
+    private async Task SignOut()
+    {
+        var returnPath = Boundary.SignOut("/settings");
+        if (OnSignedOut.HasDelegate)
+            await OnSignedOut.InvokeAsync(returnPath);
+    }
+}

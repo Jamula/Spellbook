@@ -1,0 +1,402 @@
+using Bunit;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.JSInterop;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Spellbook.Layout;
+using Spellbook.Models;
+using Spellbook.Pages;
+using Spellbook.Services;
+
+namespace Spellbook.Tests;
+
+[TestClass]
+public sealed class AccountAuthTests
+{
+    private static readonly DateTimeOffset BaseTime = DateTimeOffset.Parse("2026-12-05T12:00:00Z");
+
+    private static OidcClientConfiguration CreateTestConfig() =>
+        OidcClientConfiguration.Create(
+            "https://auth.example.test/tenant/",
+            "spellbook-public-spa",
+            "https://spellbook-ag4.pages.dev/authentication/login-callback",
+            "https://spellbook-ag4.pages.dev/settings",
+            "openid profile openid");
+
+    [TestMethod]
+    [DataRow("/", "/")]
+    [DataRow("/settings", "/settings")]
+    [DataRow(" /decks/123?view=list#top ", "/decks/123?view=list#top")]
+    public void SafeReturnUrlAcceptsLocalRelativePaths(string input, string expected)
+    {
+        TestChecks.IsTrue(SafeReturnUrl.IsSafe(input));
+        TestChecks.AreEqual(expected, SafeReturnUrl.Normalize(input));
+    }
+
+    [TestMethod]
+    [DataRow(null)]
+    [DataRow("")]
+    [DataRow("   ")]
+    [DataRow("https://evil.example/settings")]
+    [DataRow("http://evil.example/")]
+    [DataRow("//evil.example/settings")]
+    [DataRow("/\\evil.example/settings")]
+    [DataRow("javascript:alert(1)")]
+    [DataRow("settings")]
+    [DataRow("/settings\\..\\secret")]
+    [DataRow("/settings\r\nSet-Cookie: a=b")]
+    [DataRow("/settings\x7f")]
+    [DataRow("/authentication")]
+    [DataRow("/authentication/login-callback")]
+    [DataRow("/auth/callback?code=123")]
+    public void SafeReturnUrlRejectsOpenRedirectsControlCharsAndCallbackLoops(string? unsafeUrl)
+    {
+        TestChecks.IsFalse(SafeReturnUrl.IsSafe(unsafeUrl));
+        TestChecks.AreEqual("/", SafeReturnUrl.Normalize(unsafeUrl));
+        TestChecks.AreEqual("/settings", SafeReturnUrl.Normalize(unsafeUrl, "/settings"));
+        TestChecks.AreEqual("/", SafeReturnUrl.Normalize(unsafeUrl, "https://evil.example"));
+    }
+
+    [TestMethod]
+    public void SafeReturnUrlRejectsOversizedPaths()
+    {
+        var oversized = "/" + new string('a', SafeReturnUrl.MaxLength);
+        TestChecks.IsFalse(SafeReturnUrl.IsSafe(oversized));
+        TestChecks.AreEqual("/", SafeReturnUrl.Normalize(oversized));
+    }
+
+    [TestMethod]
+    public void AccountIdentityDerivesCanonicalKeyFromIssuerAndSubjectOnly()
+    {
+        var userA = AccountIdentity.Create("https://issuer-one.example/", "user-123", "Alice");
+        var userASame = AccountIdentity.Create("https://issuer-one.example", " user-123 ");
+        var userB = AccountIdentity.Create("https://issuer-one.example", "user-456", "Alice");
+        var userOtherIssuer = AccountIdentity.Create("https://issuer-two.example", "user-123", "Alice");
+
+        TestChecks.AreEqual("https://issuer-one.example", userA.Issuer);
+        TestChecks.AreEqual(userA.AccountKey, userASame.AccountKey);
+        TestChecks.AreNotEqual(userA.AccountKey, userB.AccountKey);
+        TestChecks.AreNotEqual(userA.AccountKey, userOtherIssuer.AccountKey);
+        TestChecks.AreEqual("Alice", userA.PublicLabel);
+        TestChecks.Contains("Account ", userASame.PublicLabel);
+        TestChecks.DoesNotContain("user-123", userA.ToString());
+        TestChecks.DoesNotContain("Alice", userA.ToString());
+    }
+
+    [TestMethod]
+    public void AccountIdentityRejectsInvalidIssuersSubjectsAndHandles()
+    {
+        TestChecks.Throws<ArgumentException>(() => AccountIdentity.Create("", "sub"));
+        TestChecks.Throws<ArgumentException>(() => AccountIdentity.Create("http://insecure.example", "sub"));
+        TestChecks.Throws<ArgumentException>(() => AccountIdentity.Create("https://user:pass@issuer.example", "sub"));
+        TestChecks.Throws<ArgumentException>(() => AccountIdentity.Create("https://issuer.example?a=1", "sub"));
+        TestChecks.Throws<ArgumentException>(() => AccountIdentity.Create("https://issuer.example#frag", "sub"));
+        TestChecks.Throws<ArgumentException>(() => AccountIdentity.Create("https://issuer.example", " "));
+        TestChecks.Throws<ArgumentException>(() => AccountIdentity.Create("https://issuer.example", new string('s', 256)));
+        TestChecks.Throws<ArgumentException>(() => AccountIdentity.Create("https://issuer.example", "bad\nsub"));
+        TestChecks.Throws<ArgumentException>(() => AccountIdentity.Create("https://issuer.example", "bad\x7fsub"));
+        TestChecks.Throws<ArgumentException>(() => AccountIdentity.Create("https://issuer.example", "sub", new string('h', 65)));
+        TestChecks.Throws<ArgumentException>(() => AccountIdentity.Create("https://issuer.example", "sub", "bad\thandle"));
+    }
+
+    [TestMethod]
+    public void OidcClientConfigurationEnforcesHttpsExactOriginsOpenIdScopeAndNoSecrets()
+    {
+        var config = CreateTestConfig();
+        TestChecks.AreEqual("https://auth.example.test/tenant", config.Authority);
+        TestChecks.AreEqual("spellbook-public-spa", config.ClientId);
+        TestChecks.AreEqual("openid profile", config.Scope);
+        TestChecks.IsNull(typeof(OidcClientConfiguration).GetProperty("ClientSecret"));
+
+        var localDev = OidcClientConfiguration.Create(
+            "https://auth.example.test",
+            "local-spa",
+            "http://127.0.0.1:5000/authentication/login-callback",
+            "http://127.0.0.1:5000/");
+        TestChecks.AreEqual("127.0.0.1", localDev.RedirectUri.Host);
+
+        var localhostDev = OidcClientConfiguration.Create(
+            "https://auth.example.test",
+            "local-spa",
+            "http://localhost:5000/authentication/login-callback",
+            "http://localhost:5000/");
+        TestChecks.AreEqual("localhost", localhostDev.RedirectUri.Host);
+
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", " ", "https://app.test/cb", "https://app.test/"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "bad id", "https://app.test/cb", "https://app.test/"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", new string('c', 201), "https://app.test/cb", "https://app.test/"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "bad\nid", "https://app.test/cb", "https://app.test/"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "http://insecure.example/cb", "http://insecure.example/"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb*", "https://app.test/"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb?x=1", "https://app.test/"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb#f", "https://app.test/"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://u:p@app.test/cb", "https://app.test/"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "", "https://app.test/"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "not-a-uri", "https://app.test/"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb", "https://other.test/"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb", "https://app.test/", "profile email"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb", "https://app.test/", " "));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb", "https://app.test/", "openid\nprofile"));
+    }
+
+    [TestMethod]
+    public void PkceChallengeMatchesRfc7636VectorAndValidatesBounds()
+    {
+        // RFC 7636 Appendix B test vector.
+        const string verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        TestChecks.AreEqual("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", PkceAuthFlow.CreateChallenge(verifier));
+
+        TestChecks.Throws<ArgumentException>(() => PkceAuthFlow.CreateChallenge("too-short"));
+        TestChecks.Throws<ArgumentException>(() => PkceAuthFlow.CreateChallenge(" "));
+        TestChecks.Throws<ArgumentException>(() => PkceAuthFlow.CreateChallenge(new string('v', 129)));
+    }
+
+    [TestMethod]
+    public void PkceAuthorizationRequestUsesCodeFlowS256SafeReturnUrlAndRedactsSecrets()
+    {
+        var config = CreateTestConfig();
+        var request = PkceAuthFlow.CreateAuthorizationRequest(config, "https://evil.example/steal", BaseTime);
+
+        TestChecks.AreEqual("/", request.ReturnUrl);
+        TestChecks.AreEqual(BaseTime + PkceAuthFlow.DefaultRequestLifetime, request.ExpiresAtUtc);
+        var query = request.AuthorizationUri.Query;
+        TestChecks.Contains("response_type=code", query);
+        TestChecks.Contains("code_challenge_method=S256", query);
+        TestChecks.Contains($"code_challenge={Uri.EscapeDataString(request.CodeChallenge)}", query);
+        TestChecks.Contains($"state={Uri.EscapeDataString(request.State)}", query);
+        TestChecks.Contains($"nonce={Uri.EscapeDataString(request.Nonce)}", query);
+        TestChecks.DoesNotContain("client_secret", query);
+        TestChecks.DoesNotContain(request.CodeVerifier, query);
+        TestChecks.DoesNotContain(request.CodeVerifier, request.ToString());
+        TestChecks.DoesNotContain(request.State, request.ToString());
+        TestChecks.DoesNotContain(request.Nonce, request.ToString());
+
+        TestChecks.Throws<ArgumentNullException>(() => PkceAuthFlow.CreateAuthorizationRequest(null!, "/", BaseTime));
+        TestChecks.Throws<ArgumentOutOfRangeException>(() => PkceAuthFlow.CreateAuthorizationRequest(config, "/", BaseTime, TimeSpan.Zero));
+        TestChecks.Throws<ArgumentOutOfRangeException>(() => PkceAuthFlow.CreateAuthorizationRequest(config, "/", BaseTime, TimeSpan.FromMinutes(16)));
+    }
+
+    [TestMethod]
+    public void PkceCallbackValidationEnforcesSingleUseStateExpiryErrorsAndCode()
+    {
+        var config = CreateTestConfig();
+        var pending = PkceAuthFlow.CreateAuthorizationRequest(config, "/settings", BaseTime);
+
+        var ok = PkceAuthFlow.ValidateCallback(pending, new AuthCallbackParameters("auth-code-1", pending.State), BaseTime.AddMinutes(1));
+        TestChecks.IsTrue(ok.Succeeded);
+        TestChecks.AreEqual("auth-code-1", ok.Code);
+        TestChecks.AreEqual("/settings", ok.ReturnUrl);
+        TestChecks.Contains("Succeeded=True", ok.ToString());
+
+        var missingPending = PkceAuthFlow.ValidateCallback(null, new AuthCallbackParameters("code", pending.State), BaseTime);
+        TestChecks.IsFalse(missingPending.Succeeded);
+        TestChecks.AreEqual("missing_request", missingPending.ErrorCode);
+
+        var expired = PkceAuthFlow.ValidateCallback(pending, new AuthCallbackParameters("code", pending.State), pending.ExpiresAtUtc);
+        TestChecks.IsFalse(expired.Succeeded);
+        TestChecks.AreEqual("expired_request", expired.ErrorCode);
+
+        var badState = PkceAuthFlow.ValidateCallback(pending, new AuthCallbackParameters("code", "wrong-state"), BaseTime.AddMinutes(1));
+        TestChecks.IsFalse(badState.Succeeded);
+        TestChecks.AreEqual("invalid_state", badState.ErrorCode);
+
+        var emptyState = PkceAuthFlow.ValidateCallback(pending, new AuthCallbackParameters("code", null), BaseTime.AddMinutes(1));
+        TestChecks.IsFalse(emptyState.Succeeded);
+        TestChecks.AreEqual("invalid_state", emptyState.ErrorCode);
+
+        var cancelled = PkceAuthFlow.ValidateCallback(pending, new AuthCallbackParameters(null, pending.State, "access_denied", "raw provider text"), BaseTime.AddMinutes(1));
+        TestChecks.IsFalse(cancelled.Succeeded);
+        TestChecks.AreEqual("access_denied", cancelled.ErrorCode);
+        TestChecks.Contains("cancelled", cancelled.Message);
+        TestChecks.DoesNotContain("raw provider text", cancelled.Message);
+
+        var providerError = PkceAuthFlow.ValidateCallback(pending, new AuthCallbackParameters(null, pending.State, "temporarily_unavailable"), BaseTime.AddMinutes(1));
+        TestChecks.IsFalse(providerError.Succeeded);
+        TestChecks.AreEqual("temporarily_unavailable", providerError.ErrorCode);
+        TestChecks.Contains("guest mode", providerError.Message);
+
+        var missingCode = PkceAuthFlow.ValidateCallback(pending, new AuthCallbackParameters("  ", pending.State), BaseTime.AddMinutes(1));
+        TestChecks.IsFalse(missingCode.Succeeded);
+        TestChecks.AreEqual("missing_code", missingCode.ErrorCode);
+    }
+
+    [TestMethod]
+    public void SessionBoundarySupportsTwoIndependentUsersIsolationExpiryAndGuestFallback()
+    {
+        var clock = new FakeTimeProvider(BaseTime);
+        var privateCacheCleared = 0;
+        var boundary = new AccountSessionBoundary(CreateTestConfig(), clock, () => privateCacheCleared++);
+
+        // Guest mode by default: unauthenticated calls fail closed without affecting guest decks.
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        TestChecks.IsNull(boundary.BackupUserIdentifier);
+        TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner());
+
+        // User A completes PKCE sign-in and cannot replay the callback.
+        var reqA = boundary.BeginSignIn("/settings");
+        Assert.IsNotNull(reqA);
+        var callbackA = boundary.ValidateCallback(new AuthCallbackParameters("code-a", reqA.State));
+        TestChecks.IsTrue(callbackA.Succeeded);
+        var replayA = boundary.ValidateCallback(new AuthCallbackParameters("code-a", reqA.State));
+        TestChecks.IsFalse(replayA.Succeeded);
+        TestChecks.AreEqual("missing_request", replayA.ErrorCode);
+
+        var userA = AccountIdentity.Create("https://auth.example.test/tenant", "sub-alice", "Alice");
+        var userB = AccountIdentity.Create("https://auth.example.test/tenant", "sub-bob");
+        boundary.CompleteSignIn(userA, BaseTime.AddMinutes(30));
+
+        var ownerA = boundary.RequireAuthorizedOwner();
+        TestChecks.IsTrue(ownerA.Owns(userA.AccountKey));
+        TestChecks.IsFalse(ownerA.Owns(userB.AccountKey));
+        TestChecks.IsFalse(ownerA.Owns("short-key"));
+        TestChecks.IsFalse(ownerA.Owns(null));
+        TestChecks.DoesNotContain("sub-alice", ownerA.ToString());
+        TestChecks.AreEqual("Alice", boundary.BackupUserIdentifier);
+        TestChecks.AreEqual(userA.AccountKey, boundary.RequireAuthorizedOwner(userA.AccountKey).AccountKey);
+        TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner(userB.AccountKey));
+
+        // Switching to User B clears User A's private cached state before User B becomes active.
+        var clearsBeforeSwitch = privateCacheCleared;
+        boundary.CompleteSignIn(userB, BaseTime.AddMinutes(45));
+        TestChecks.AreEqual(clearsBeforeSwitch + 1, privateCacheCleared);
+        TestChecks.AreEqual(userB.AccountKey[..12], boundary.BackupUserIdentifier);
+        TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner(userA.AccountKey));
+        TestChecks.AreEqual(userB.AccountKey, boundary.RequireAuthorizedOwner(userB.AccountKey).AccountKey);
+
+        // Re-signing in as the same user does not unnecessarily purge state, while expired token is rejected.
+        boundary.CompleteSignIn(userB, BaseTime.AddMinutes(60));
+        TestChecks.AreEqual(clearsBeforeSwitch + 1, privateCacheCleared);
+        TestChecks.Throws<InvalidOperationException>(() => boundary.CompleteSignIn(userB, BaseTime));
+
+        // Advancing past expiry transitions to Expired, clears private state, and fails closed.
+        clock.Advance(TimeSpan.FromMinutes(61));
+        var expiredState = boundary.GetSession();
+        TestChecks.AreEqual(AccountSessionStatus.Expired, expiredState.Status);
+        TestChecks.IsFalse(expiredState.IsAuthenticatedAt(clock.GetUtcNow()));
+        TestChecks.AreEqual(clearsBeforeSwitch + 2, privateCacheCleared);
+        TestChecks.IsNull(boundary.BackupUserIdentifier);
+        TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner());
+
+        // Sign out returns safely to Guest mode and sanitizes post-logout return path.
+        var returnPath = boundary.SignOut("https://evil.example/phish");
+        TestChecks.AreEqual("/", returnPath);
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        TestChecks.AreEqual(clearsBeforeSwitch + 3, privateCacheCleared);
+    }
+
+    [TestMethod]
+    public void UnconfiguredBoundaryStaysInGuestModeSafely()
+    {
+        var boundary = new AccountSessionBoundary();
+        TestChecks.IsFalse(boundary.IsSignInConfigured);
+        TestChecks.IsNull(boundary.BeginSignIn("/settings"));
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        TestChecks.Contains("unavailable", boundary.GetSession().Message);
+    }
+
+    [TestMethod]
+    public void AccountControlsRendersGuestUnconfiguredConfiguredAuthenticatedAndExpiredStates()
+    {
+        using var context = new BunitContext();
+
+        // Default unconfigured guest view makes zero JS calls and disables sign-in.
+        var guestPanel = context.Render<AccountControls>();
+        TestChecks.Empty(context.JSInterop.Invocations);
+        TestChecks.IsTrue(guestPanel.Find("button").HasAttribute("disabled"));
+        TestChecks.Contains("guest mode", guestPanel.Markup);
+        TestChecks.Contains("Sign in (unavailable)", guestPanel.Markup);
+
+        // Configured guest view starts a PKCE request and supports sign-in -> sign-out -> expired states.
+        var clock = new FakeTimeProvider(BaseTime);
+        var boundary = new AccountSessionBoundary(CreateTestConfig(), clock);
+        PkceAuthRequest? startedRequest = null;
+        string? signedOutPath = null;
+
+        var panel = context.Render<AccountControls>(p => p
+            .Add(x => x.Session, boundary)
+            .Add(x => x.OnSignInRequested, req => startedRequest = req)
+            .Add(x => x.OnSignedOut, path => signedOutPath = path));
+
+        TestChecks.IsFalse(panel.Find("button").HasAttribute("disabled"));
+        panel.Find("button").Click();
+        Assert.IsNotNull(startedRequest);
+        TestChecks.AreEqual("/settings", startedRequest.ReturnUrl);
+
+        var alice = AccountIdentity.Create("https://auth.example.test/tenant", "sub-alice", "Alice");
+        boundary.CompleteSignIn(alice, BaseTime.AddMinutes(10));
+        panel.Render();
+        TestChecks.Contains("Signed in as", panel.Markup);
+        TestChecks.Contains("Alice", panel.Markup);
+
+        // Session expiry shows alert and Sign in again button.
+        clock.Advance(TimeSpan.FromMinutes(11));
+        panel.Render();
+        TestChecks.Contains("session expired", panel.Find("[role=alert]").TextContent);
+        TestChecks.Contains("Sign in again", panel.Find("button").TextContent);
+
+        // Re-authenticate and sign out cleanly.
+        boundary.CompleteSignIn(alice, clock.GetUtcNow().AddMinutes(10));
+        panel.Render();
+        panel.Find("button").Click();
+        TestChecks.AreEqual("/settings", signedOutPath);
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+
+        // Expired state when provider is unconfigured still disables sign-in safely.
+        var unconfiguredExpired = new AccountSessionBoundary(null, clock);
+        unconfiguredExpired.CompleteSignIn(alice, clock.GetUtcNow().AddMinutes(5));
+        clock.Advance(TimeSpan.FromMinutes(6));
+        var expiredUnconfiguredPanel = context.Render<AccountControls>(p => p.Add(x => x.Session, unconfiguredExpired));
+        TestChecks.IsTrue(expiredUnconfiguredPanel.Find("button").HasAttribute("disabled"));
+        TestChecks.Contains("Sign in (unavailable)", expiredUnconfiguredPanel.Find("button").TextContent);
+    }
+
+    [TestMethod]
+    public void SettingsBackupUsesAuthenticatedHandleAndFallsBackToLocalForGuests()
+    {
+        using var context = new BunitContext();
+        var storage = new FakeSettingsStorage();
+        var clock = new FakeTimeProvider(BaseTime);
+        var boundary = new AccountSessionBoundary(CreateTestConfig(), clock);
+        boundary.CompleteSignIn(
+            AccountIdentity.Create("https://auth.example.test/tenant", "sub-alice", "Alice_7"),
+            BaseTime.AddMinutes(30));
+
+        context.Services.AddSingleton<IJSRuntime>(storage);
+        context.Services.AddScoped<DeckStore>();
+        context.Services.AddSingleton(boundary);
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+
+        var page = context.Render<Settings>();
+        page.FindAll("button").Single(b => b.TextContent.Contains("Export JSON backup")).Click();
+        TestChecks.Contains("-Alice_7-decks-", storage.LastDownloadFileName!);
+
+        // Signing out returns export naming to local without deleting local decks.
+        boundary.SignOut();
+        page.Render();
+        page.FindAll("button").Single(b => b.TextContent.Contains("Export JSON backup")).Click();
+        TestChecks.Contains("-local-decks-", storage.LastDownloadFileName!);
+    }
+
+    private sealed class FakeTimeProvider(DateTimeOffset initialUtc) : TimeProvider
+    {
+        private DateTimeOffset currentUtc = initialUtc;
+        public override DateTimeOffset GetUtcNow() => currentUtc;
+        public void Advance(TimeSpan delta) => currentUtc += delta;
+    }
+
+    private sealed class FakeSettingsStorage : IJSRuntime
+    {
+        public string? LastDownloadFileName { get; private set; }
+
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) =>
+            InvokeAsync<TValue>(identifier, CancellationToken.None, args);
+
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
+        {
+            if (identifier == "spellbookStorage.get")
+                return ValueTask.FromResult((TValue)(object?)"[]"!)!;
+            if (identifier == "spellbookStorage.download")
+                LastDownloadFileName = args?[0]?.ToString();
+            return ValueTask.FromResult(default(TValue)!);
+        }
+    }
+}
