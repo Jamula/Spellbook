@@ -116,6 +116,32 @@ test('same subject under different issuers maps to distinct owner identities', a
   const owner1 = await deriveOwnerId('https://issuer-one.example/', 'same-sub');
   const owner2 = await deriveOwnerId('https://issuer-two.example', 'same-sub');
   assert.notEqual(owner1, owner2);
+  assert.notEqual(owner1, await deriveOwnerId('https://issuer-one.example', 'same-sub'));
+  assert.notEqual(
+    await deriveOwnerId(ISSUER, 'alice'),
+    await deriveOwnerId(ISSUER, ' alice ')
+  );
+});
+
+test('issuer and subject identity claims remain exact and are not normalized', async () => {
+  const exactSubject = await signJwt(rsaKey, {
+    iss: ISSUER, aud: AUDIENCE, sub: ' alice ', exp: NOW_SEC + 600
+  });
+  const exactIssuer = await signJwt(rsaKey, {
+    iss: `${ISSUER}/`, aud: AUDIENCE, sub: 'alice', exp: NOW_SEC + 600
+  });
+
+  const verified = await verifyAccessToken(exactSubject, baseOptions);
+  assert.equal(verified.ok, true);
+  assert.equal(verified.principal.subject, ' alice ');
+  assert.equal(
+    verified.principal.ownerId,
+    await deriveOwnerId(ISSUER, ' alice ')
+  );
+
+  const issuerMismatch = await verifyAccessToken(exactIssuer, baseOptions);
+  assert.equal(issuerMismatch.ok, false);
+  assert.equal(issuerMismatch.status, 401);
 });
 
 test('unauthenticated, expired, tampered, wrong-issuer/audience, and algorithm-confusion tokens fail closed', async () => {
@@ -186,6 +212,23 @@ test('missing server configuration and JWKS outages fail closed with 503', async
   );
   assert.equal(jwksDown.ok, false);
   assert.equal(jwksDown.response.status, 503);
+});
+
+test('nonnumeric time settings fail closed before token verification', async () => {
+  const token = await signJwt(rsaKey, {
+    iss: ISSUER, aud: AUDIENCE, sub: 'user-alice', exp: NOW_SEC + 600
+  });
+
+  for (const options of [
+    { ...baseOptions, clockSkewSeconds: 'not-a-number' },
+    { ...baseOptions, nowMs: 'not-a-number' },
+    { ...baseOptions, clockSkewSeconds: Number.NaN },
+    { ...baseOptions, nowMs: Number.POSITIVE_INFINITY }
+  ]) {
+    const result = await verifyAccessToken(token, options);
+    assert.equal(result.ok, false);
+    assert.equal(result.status, 503);
+  }
 });
 
 test('cross-origin mutating requests are blocked before token verification', async () => {

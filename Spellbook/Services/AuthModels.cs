@@ -27,12 +27,11 @@ public sealed record AccountIdentity
 
     public static AccountIdentity Create(string issuer, string subject, string? displayHandle = null)
     {
-        var normalizedIssuer = NormalizeIssuer(issuer);
+        var exactIssuer = ValidateIssuer(issuer);
         if (string.IsNullOrWhiteSpace(subject))
             throw new ArgumentException("Subject is required.", nameof(subject));
 
-        var trimmedSubject = subject.Trim();
-        if (trimmedSubject.Length > 255 || ContainsControlCharacters(trimmedSubject))
+        if (subject.Length > 255 || ContainsControlCharacters(subject))
             throw new ArgumentException("Subject must be at most 255 printable characters.", nameof(subject));
 
         string? normalizedHandle = null;
@@ -46,9 +45,9 @@ public sealed record AccountIdentity
 
         // Canonical owner identity is derived strictly from verified (issuer, subject),
         // never from mutable email addresses or client-supplied user IDs.
-        var keyBytes = SHA256.HashData(Encoding.UTF8.GetBytes($"{normalizedIssuer}\n{trimmedSubject}"));
+        var keyBytes = SHA256.HashData(Encoding.UTF8.GetBytes($"{exactIssuer}\n{subject}"));
         var accountKey = Convert.ToHexStringLower(keyBytes);
-        return new AccountIdentity(normalizedIssuer, trimmedSubject, normalizedHandle, accountKey);
+        return new AccountIdentity(exactIssuer, subject, normalizedHandle, accountKey);
     }
 
     public string PublicLabel => DisplayHandle ?? $"Account {AccountKey[..8]}";
@@ -68,6 +67,20 @@ public sealed record AccountIdentity
             throw new ArgumentException("Issuer must be an HTTPS URL without credentials, query, or fragment.", nameof(issuer));
 
         return uri.GetLeftPart(UriPartial.Path).TrimEnd('/');
+    }
+
+    private static string ValidateIssuer(string issuer)
+    {
+        if (string.IsNullOrWhiteSpace(issuer) ||
+            issuer != issuer.Trim() ||
+            !Uri.TryCreate(issuer, UriKind.Absolute, out var uri) ||
+            uri.Scheme != Uri.UriSchemeHttps ||
+            !string.IsNullOrEmpty(uri.UserInfo) ||
+            !string.IsNullOrEmpty(uri.Query) ||
+            !string.IsNullOrEmpty(uri.Fragment))
+            throw new ArgumentException("Issuer must be an HTTPS URL without credentials, query, or fragment.", nameof(issuer));
+
+        return issuer;
     }
 
     internal static bool ContainsControlCharacters(string value)
@@ -193,7 +206,10 @@ public sealed record AuthCallbackParameters(
     string? Code,
     string? State,
     string? Error = null,
-    string? ErrorDescription = null);
+    string? ErrorDescription = null)
+{
+    public override string ToString() => "AuthCallbackParameters([REDACTED])";
+}
 
 public sealed record AuthCallbackResult(
     bool Succeeded,

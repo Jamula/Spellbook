@@ -41,15 +41,16 @@ Evaluated on 2026-12-05 against official provider documentation for compatibilit
   - Enforces HTTPS OIDC authority, exact redirect/post-logout origins (no wildcards, credentials, queries, or fragments), `openid` scope, and **omits any client secret** (public SPA model).
   - Generates RFC 7636 S256 `code_challenge` from 32-byte cryptographically random `code_verifier`, plus cryptographically random single-use `state` and `nonce`.
   - Redacts `code_verifier`, `state`, and `nonce` in `ToString()` so secrets cannot leak into logs.
-  - Validates callback `state` in constant time, enforces flow expiry, consumes pending requests immediately (preventing replay), and fails safely back to guest mode on provider errors (`access_denied`, outages).
+  - Persists the redirect transaction in tab-scoped `sessionStorage` before navigation and atomically removes it when restoring the callback; validates callback `state` in constant time, enforces flow expiry, and prevents replay.
+  - Redacts callback code, state, and provider error details in `ToString()`; provider errors (`access_denied`, outages) fail safely back to guest mode.
 - **Safe Return-URL Guard (`SafeReturnUrl`):**
   - Allows only relative in-app paths starting with `/`.
   - Rejects absolute URLs, protocol-relative (`//`), backslashes, control characters, oversized paths (> 2048 chars), and auth callback paths (`/authentication/...`, `/auth/callback`) to prevent open redirects and redirect loops.
 - **Session Expiry, Account Switching & Per-User Owner Derivation (`AccountSessionBoundary` & `AccountIdentity`):**
-  - Canonical owner key is `SHA-256(normalizedIssuer + "\n" + subject)` — derived strictly from verified `(issuer, subject)`, never email or client-supplied user ID.
-  - Expired sessions automatically transition to `Expired`, clear private in-memory state, and fail closed (`UnauthorizedAccessException`) without touching guest decks.
+  - Owner key is `SHA-256(exactIssuer + "\n" + exactSubject)` — derived strictly from verified `(issuer, subject)` without identity-claim normalization, never email or client-supplied user ID.
+  - Expiry is scheduled at `ExpiresAtUtc`; the transition notifies Settings, clears private in-memory state, and fails closed (`UnauthorizedAccessException`) without touching guest decks. Failed cleanup revokes the session and blocks a new sign-in until cleanup succeeds.
   - Switching from User A to User B clears User A's private state before User B's session activates.
-  - Sign-out clears session, pending PKCE state, and private cache while leaving local guest decks untouched.
+  - Sign-out clears session, tab-scoped pending PKCE state, and private cache while leaving local guest decks untouched.
   - `AccountControls.razor` in Settings surfaces honest guest/unconfigured status today (disabled Sign in button, zero JS calls) and supports authenticated/expired recovery UI when a provider is configured.
 
 ### Server-Side Authorization Boundary (`functions/_lib/auth-boundary.js`)
@@ -75,7 +76,7 @@ Evaluated on 2026-12-05 against official provider documentation for compatibilit
 | Optional display handle (if user opts in / provider supplies) | Only after sign-in | Shown in Settings UI & sanitized backup filename (`YYYY-MM-DD-<handle>-decks-<ver>.json`) | In-memory client session; never used as authorization key |
 | Local decks & card details | Local guest use (no account required) | Core deck builder | Browser `localStorage` only; never uploaded automatically |
 | Card photos / videos | Local scanner use | On-device OCR / frame inspection | Never uploaded to auth or storage servers |
-| Tokens (`access_token`, `id_token`, PKCE `code_verifier`) | During active authenticated session | Session authentication | In-memory or same-origin `HttpOnly; Secure` cookie if BFF chosen; **never** in `localStorage`, URLs, logs, telemetry, or issue templates |
+| Tokens (`access_token`, `id_token`) and PKCE `code_verifier` | During active authenticated session or redirect transaction | Session authentication | Tokens remain in memory or a same-origin `HttpOnly; Secure` cookie if BFF chosen; verifier is short-lived in tab-scoped `sessionStorage`; **never** in `localStorage`, URLs, logs, telemetry, or issue templates |
 
 ### Lifecycle Flows
 1. **Guest / Local-Only (Default):** Full deck editing, card search, scanner, and lossless JSON export/import work without an account. Backup filenames use `local`.

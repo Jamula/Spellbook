@@ -68,14 +68,18 @@ public sealed class AccountAuthTests
     public void AccountIdentityDerivesCanonicalKeyFromIssuerAndSubjectOnly()
     {
         var userA = AccountIdentity.Create("https://issuer-one.example/", "user-123", "Alice");
-        var userASame = AccountIdentity.Create("https://issuer-one.example", " user-123 ");
+        var userASame = AccountIdentity.Create("https://issuer-one.example/", "user-123");
         var userB = AccountIdentity.Create("https://issuer-one.example", "user-456", "Alice");
         var userOtherIssuer = AccountIdentity.Create("https://issuer-two.example", "user-123", "Alice");
+        var userPaddedSubject = AccountIdentity.Create("https://issuer-one.example/", " user-123 ");
+        var userDistinctIssuer = AccountIdentity.Create("https://issuer-one.example", "user-123");
 
-        TestChecks.AreEqual("https://issuer-one.example", userA.Issuer);
+        TestChecks.AreEqual("https://issuer-one.example/", userA.Issuer);
         TestChecks.AreEqual(userA.AccountKey, userASame.AccountKey);
         TestChecks.AreNotEqual(userA.AccountKey, userB.AccountKey);
         TestChecks.AreNotEqual(userA.AccountKey, userOtherIssuer.AccountKey);
+        TestChecks.AreNotEqual(userA.AccountKey, userPaddedSubject.AccountKey);
+        TestChecks.AreNotEqual(userA.AccountKey, userDistinctIssuer.AccountKey);
         TestChecks.AreEqual("Alice", userA.PublicLabel);
         TestChecks.Contains("Account ", userASame.PublicLabel);
         TestChecks.DoesNotContain("user-123", userA.ToString());
@@ -94,6 +98,7 @@ public sealed class AccountAuthTests
         TestChecks.Throws<ArgumentException>(() => AccountIdentity.Create("https://issuer.example", new string('s', 256)));
         TestChecks.Throws<ArgumentException>(() => AccountIdentity.Create("https://issuer.example", "bad\nsub"));
         TestChecks.Throws<ArgumentException>(() => AccountIdentity.Create("https://issuer.example", "bad\x7fsub"));
+        TestChecks.Throws<ArgumentException>(() => AccountIdentity.Create(" https://issuer.example", "sub"));
         TestChecks.Throws<ArgumentException>(() => AccountIdentity.Create("https://issuer.example", "sub", new string('h', 65)));
         TestChecks.Throws<ArgumentException>(() => AccountIdentity.Create("https://issuer.example", "sub", "bad\thandle"));
     }
@@ -208,6 +213,9 @@ public sealed class AccountAuthTests
         TestChecks.AreEqual("access_denied", cancelled.ErrorCode);
         TestChecks.Contains("cancelled", cancelled.Message);
         TestChecks.DoesNotContain("raw provider text", cancelled.Message);
+        TestChecks.DoesNotContain("auth-code-1", new AuthCallbackParameters("auth-code-1", pending.State, null, "raw provider text").ToString());
+        TestChecks.DoesNotContain(pending.State, new AuthCallbackParameters("auth-code-1", pending.State).ToString());
+        TestChecks.DoesNotContain("raw provider text", new AuthCallbackParameters("auth-code-1", pending.State, null, "raw provider text").ToString());
 
         var providerError = PkceAuthFlow.ValidateCallback(pending, new AuthCallbackParameters(null, pending.State, "temporarily_unavailable"), BaseTime.AddMinutes(1));
         TestChecks.IsFalse(providerError.Succeeded);
@@ -220,11 +228,29 @@ public sealed class AccountAuthTests
     }
 
     [TestMethod]
-    public void SessionBoundarySupportsTwoIndependentUsersIsolationExpiryAndGuestFallback()
+    public async Task BrowserPkceRequestStoreRestoresAndConsumesTheTabTransactionOnce()
+    {
+        var storage = new FakeBrowserSessionStorage();
+        var store = new BrowserPkceAuthRequestStore(storage);
+        var request = PkceAuthFlow.CreateAuthorizationRequest(CreateTestConfig(), "/settings", BaseTime);
+
+        await store.SaveAsync(request);
+        var restored = await new BrowserPkceAuthRequestStore(storage).TakeAsync();
+        Assert.IsNotNull(restored);
+        TestChecks.AreEqual(request.AuthorizationUri, restored.AuthorizationUri);
+        TestChecks.AreEqual(request.CodeVerifier, restored.CodeVerifier);
+        TestChecks.AreEqual(request.State, restored.State);
+        TestChecks.AreEqual(request.Nonce, restored.Nonce);
+        TestChecks.IsNull(await store.TakeAsync());
+    }
+
+    [TestMethod]
+    public async Task SessionBoundarySupportsTwoIndependentUsersIsolationExpiryAndGuestFallback()
     {
         var clock = new FakeTimeProvider(BaseTime);
         var privateCacheCleared = 0;
-        var boundary = new AccountSessionBoundary(CreateTestConfig(), clock, () => privateCacheCleared++);
+        var transactionStore = new MemoryPkceAuthRequestStore();
+        var boundary = new AccountSessionBoundary(CreateTestConfig(), clock, () => privateCacheCleared++, transactionStore);
 
         // Guest mode by default: unauthenticated calls fail closed without affecting guest decks.
         TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
@@ -232,11 +258,12 @@ public sealed class AccountAuthTests
         TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner());
 
         // User A completes PKCE sign-in and cannot replay the callback.
-        var reqA = boundary.BeginSignIn("/settings");
+        var reqA = await boundary.BeginSignInAsync("/settings");
         Assert.IsNotNull(reqA);
-        var callbackA = boundary.ValidateCallback(new AuthCallbackParameters("code-a", reqA.State));
+        var reloadedBoundary = new AccountSessionBoundary(CreateTestConfig(), clock, transactionStore: transactionStore);
+        var callbackA = await reloadedBoundary.ValidateCallbackAsync(new AuthCallbackParameters("code-a", reqA.State));
         TestChecks.IsTrue(callbackA.Succeeded);
-        var replayA = boundary.ValidateCallback(new AuthCallbackParameters("code-a", reqA.State));
+        var replayA = await reloadedBoundary.ValidateCallbackAsync(new AuthCallbackParameters("code-a", reqA.State));
         TestChecks.IsFalse(replayA.Succeeded);
         TestChecks.AreEqual("missing_request", replayA.ErrorCode);
 
@@ -277,20 +304,63 @@ public sealed class AccountAuthTests
         TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner());
 
         // Sign out returns safely to Guest mode and sanitizes post-logout return path.
-        var returnPath = boundary.SignOut("https://evil.example/phish");
+        var returnPath = await boundary.SignOutAsync("https://evil.example/phish");
         TestChecks.AreEqual("/", returnPath);
         TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
         TestChecks.AreEqual(clearsBeforeSwitch + 3, privateCacheCleared);
     }
 
     [TestMethod]
-    public void UnconfiguredBoundaryStaysInGuestModeSafely()
+    public async Task UnconfiguredBoundaryStaysInGuestModeSafely()
     {
         var boundary = new AccountSessionBoundary();
         TestChecks.IsFalse(boundary.IsSignInConfigured);
-        TestChecks.IsNull(boundary.BeginSignIn("/settings"));
+        TestChecks.IsNull(await boundary.BeginSignInAsync("/settings"));
         TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
         TestChecks.Contains("unavailable", boundary.GetSession().Message);
+    }
+
+    [TestMethod]
+    public void ExpiryIsProcessedBeforeSameUserRenewalAndCleanupFailureRevokesAccess()
+    {
+        var clock = new FakeTimeProvider(BaseTime);
+        var failCleanup = false;
+        var cleanupCalls = 0;
+        var boundary = new AccountSessionBoundary(
+            CreateTestConfig(),
+            clock,
+            () =>
+            {
+                cleanupCalls++;
+                if (failCleanup)
+                    throw new InvalidOperationException("private cache unavailable");
+            });
+        var alice = AccountIdentity.Create("https://auth.example.test/tenant", "sub-alice");
+        boundary.CompleteSignIn(alice, BaseTime.AddMinutes(5));
+
+        clock.AdvanceWithoutFiringTimers(TimeSpan.FromMinutes(6));
+        boundary.CompleteSignIn(alice, clock.GetUtcNow().AddMinutes(10));
+        TestChecks.AreEqual(1, cleanupCalls);
+        TestChecks.AreEqual(AccountSessionStatus.Authenticated, boundary.GetSession().Status);
+
+        failCleanup = true;
+        clock.Advance(TimeSpan.FromMinutes(11));
+        TestChecks.AreEqual(AccountSessionStatus.Expired, boundary.GetSession().Status);
+        TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner());
+        TestChecks.Throws<InvalidOperationException>(
+            () => boundary.CompleteSignIn(alice, clock.GetUtcNow().AddMinutes(10)));
+
+        var signOut = boundary.SignOutAsync().AsTask().GetAwaiter().GetResult();
+        TestChecks.AreEqual("/", signOut);
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner());
+        TestChecks.Throws<InvalidOperationException>(
+            () => boundary.CompleteSignIn(alice, clock.GetUtcNow().AddMinutes(10)));
+
+        failCleanup = false;
+        TestChecks.AreEqual(
+            AccountSessionStatus.Authenticated,
+            boundary.CompleteSignIn(alice, clock.GetUtcNow().AddMinutes(10)).Status);
     }
 
     [TestMethod]
@@ -329,7 +399,6 @@ public sealed class AccountAuthTests
 
         // Session expiry shows alert and Sign in again button.
         clock.Advance(TimeSpan.FromMinutes(11));
-        panel.Render();
         TestChecks.Contains("session expired", panel.Find("[role=alert]").TextContent);
         TestChecks.Contains("Sign in again", panel.Find("button").TextContent);
 
@@ -350,7 +419,7 @@ public sealed class AccountAuthTests
     }
 
     [TestMethod]
-    public void SettingsBackupUsesAuthenticatedHandleAndFallsBackToLocalForGuests()
+    public async Task SettingsBackupUsesAuthenticatedHandleAndFallsBackToLocalForGuests()
     {
         using var context = new BunitContext();
         var storage = new FakeSettingsStorage();
@@ -370,7 +439,7 @@ public sealed class AccountAuthTests
         TestChecks.Contains("-Alice_7-decks-", storage.LastDownloadFileName!);
 
         // Signing out returns export naming to local without deleting local decks.
-        boundary.SignOut();
+        await boundary.SignOutAsync();
         page.Render();
         page.FindAll("button").Single(b => b.TextContent.Contains("Export JSON backup")).Click();
         TestChecks.Contains("-local-decks-", storage.LastDownloadFileName!);
@@ -379,8 +448,120 @@ public sealed class AccountAuthTests
     private sealed class FakeTimeProvider(DateTimeOffset initialUtc) : TimeProvider
     {
         private DateTimeOffset currentUtc = initialUtc;
+        private readonly List<FakeTimer> timers = [];
         public override DateTimeOffset GetUtcNow() => currentUtc;
-        public void Advance(TimeSpan delta) => currentUtc += delta;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new FakeTimer(this, callback, state, dueTime, period);
+            timers.Add(timer);
+            return timer;
+        }
+
+        public void Advance(TimeSpan delta)
+        {
+            currentUtc += delta;
+            foreach (var timer in timers.ToArray())
+                timer.FireIfDue(currentUtc);
+        }
+
+        public void AdvanceWithoutFiringTimers(TimeSpan delta) => currentUtc += delta;
+
+        private sealed class FakeTimer(
+            FakeTimeProvider provider,
+            TimerCallback callback,
+            object? state,
+            TimeSpan dueTime,
+            TimeSpan period) : ITimer
+        {
+            private DateTimeOffset? dueAt = dueTime == Timeout.InfiniteTimeSpan
+                ? null
+                : provider.GetUtcNow() + dueTime;
+            private TimeSpan repeatPeriod = period;
+            private bool disposed;
+
+            public bool Change(TimeSpan newDueTime, TimeSpan newPeriod)
+            {
+                if (disposed)
+                    return false;
+                dueAt = newDueTime == Timeout.InfiniteTimeSpan ? null : provider.GetUtcNow() + newDueTime;
+                repeatPeriod = newPeriod;
+                return true;
+            }
+
+            public void FireIfDue(DateTimeOffset now)
+            {
+                if (disposed || dueAt is not { } target || target > now)
+                    return;
+                dueAt = repeatPeriod == Timeout.InfiniteTimeSpan || repeatPeriod <= TimeSpan.Zero
+                    ? null
+                    : now + repeatPeriod;
+                callback(state);
+            }
+
+            public void Dispose()
+            {
+                disposed = true;
+                dueAt = null;
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
+    }
+
+    private sealed class MemoryPkceAuthRequestStore : IPkceAuthRequestStore
+    {
+        private PkceAuthRequest? request;
+
+        public ValueTask SaveAsync(PkceAuthRequest value, CancellationToken cancellationToken = default)
+        {
+            request = value;
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask<PkceAuthRequest?> TakeAsync(CancellationToken cancellationToken = default)
+        {
+            var value = request;
+            request = null;
+            return ValueTask.FromResult(value);
+        }
+
+        public ValueTask ClearAsync(CancellationToken cancellationToken = default)
+        {
+            request = null;
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class FakeBrowserSessionStorage : IJSRuntime
+    {
+        private readonly Dictionary<string, string> values = [];
+
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) =>
+            InvokeAsync<TValue>(identifier, CancellationToken.None, args);
+
+        public ValueTask<TValue> InvokeAsync<TValue>(
+            string identifier,
+            CancellationToken cancellationToken,
+            object?[]? args)
+        {
+            var key = args?[0]?.ToString() ?? string.Empty;
+            object? result = null;
+            if (identifier == "spellbookAuthTransaction.save")
+                values[key] = args?[1]?.ToString() ?? string.Empty;
+            else if (identifier == "spellbookAuthTransaction.take")
+            {
+                values.Remove(key, out var stored);
+                result = stored;
+            }
+            else if (identifier == "spellbookAuthTransaction.clear")
+                values.Remove(key);
+
+            return ValueTask.FromResult(result is null ? default! : (TValue)result);
+        }
     }
 
     private sealed class FakeSettingsStorage : IJSRuntime

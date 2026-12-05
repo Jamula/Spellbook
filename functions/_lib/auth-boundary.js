@@ -48,23 +48,23 @@ function decodeJsonSegment(segment) {
   return value;
 }
 
-function normalizeIssuer(issuer) {
-  if (typeof issuer !== 'string' || !issuer.trim()) return null;
+function validateIssuer(issuer) {
+  if (typeof issuer !== 'string' || !issuer.trim() || issuer !== issuer.trim()) return null;
   try {
-    const url = new URL(issuer.trim());
+    const url = new URL(issuer);
     if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return null;
-    return `${url.origin}${url.pathname}`.replace(/\/+$/, '');
+    return issuer;
   } catch {
     return null;
   }
 }
 
 export async function deriveOwnerId(issuer, subject) {
-  const normalizedIssuer = normalizeIssuer(issuer);
-  if (!normalizedIssuer || typeof subject !== 'string' || !subject.trim()) {
+  const exactIssuer = validateIssuer(issuer);
+  if (!exactIssuer || typeof subject !== 'string' || !subject.trim()) {
     throw new Error('Verified issuer and subject are required');
   }
-  const data = new TextEncoder().encode(`${normalizedIssuer}\n${subject.trim()}`);
+  const data = new TextEncoder().encode(`${exactIssuer}\n${subject}`);
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data));
   return Array.from(digest, b => b.toString(16).padStart(2, '0')).join('');
 }
@@ -121,15 +121,18 @@ function constantTimeStringEqual(a, b) {
 }
 
 export async function verifyAccessToken(token, options) {
-  const expectedIssuer = normalizeIssuer(options?.issuer);
+  const expectedIssuer = validateIssuer(options?.issuer);
   const expectedAudience = typeof options?.audience === 'string' ? options.audience.trim() : '';
   const jwksProvider = options?.getJwks;
-  const nowSeconds = Math.floor((options?.nowMs ?? Date.now()) / 1000);
-  const clockSkew = Math.min(Math.max(0, options?.clockSkewSeconds ?? 30), MAX_CLOCK_SKEW_SECONDS);
+  const nowMs = Number(options?.nowMs ?? Date.now());
+  const configuredClockSkew = Number(options?.clockSkewSeconds ?? 30);
 
-  if (!expectedIssuer || !expectedAudience || typeof jwksProvider !== 'function') {
+  if (!expectedIssuer || !expectedAudience || typeof jwksProvider !== 'function' ||
+      !Number.isFinite(nowMs) || !Number.isFinite(configuredClockSkew)) {
     return { ok: false, status: 503, error: 'Authentication is not configured' };
   }
+  const nowSeconds = Math.floor(nowMs / 1000);
+  const clockSkew = Math.min(Math.max(0, configuredClockSkew), MAX_CLOCK_SKEW_SECONDS);
 
   if (typeof token !== 'string' || token.length < 20 || token.length > MAX_TOKEN_LENGTH) {
     return { ok: false, status: 401, error: 'Invalid bearer token' };
@@ -197,7 +200,7 @@ export async function verifyAccessToken(token, options) {
   }
 
   // Validate issuer, audience, expiry, not-before, subject, and intended token use.
-  const tokenIssuer = normalizeIssuer(payload.iss);
+  const tokenIssuer = validateIssuer(payload.iss);
   if (!tokenIssuer || tokenIssuer !== expectedIssuer) {
     return { ok: false, status: 401, error: 'Untrusted token issuer' };
   }
@@ -217,7 +220,7 @@ export async function verifyAccessToken(token, options) {
     return { ok: false, status: 401, error: 'Token subject missing' };
   }
 
-  const subject = payload.sub.trim();
+  const subject = payload.sub;
   const ownerId = await deriveOwnerId(tokenIssuer, subject);
   return {
     ok: true,

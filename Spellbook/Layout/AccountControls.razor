@@ -1,5 +1,6 @@
 @inject IServiceProvider Services
 @using Spellbook.Services
+@implements IDisposable
 
 <details class="account-controls" data-clarity-mask="true">
     <summary>Account and sign-in</summary>
@@ -33,6 +34,7 @@
     [Parameter] public EventCallback<string> OnSignedOut { get; set; }
 
     private AccountSessionBoundary? fallbackBoundary;
+    private AccountSessionBoundary? subscribedBoundary;
     private AccountSessionBoundary Boundary =>
         Session
         ?? Services.GetService(typeof(AccountSessionBoundary)) as AccountSessionBoundary
@@ -40,17 +42,37 @@
 
     private AuthSessionState CurrentSession => Boundary.GetSession();
 
+    protected override void OnParametersSet()
+    {
+        var current = Boundary;
+        if (subscribedBoundary == current)
+            return;
+
+        if (subscribedBoundary is not null)
+            subscribedBoundary.SessionChanged -= OnSessionChanged;
+        subscribedBoundary = current;
+        subscribedBoundary.SessionChanged += OnSessionChanged;
+    }
+
     private async Task StartSignIn()
     {
-        var request = Boundary.BeginSignIn("/settings");
+        var request = await Boundary.BeginSignInAsync("/settings");
         if (request is not null && OnSignInRequested.HasDelegate)
             await OnSignInRequested.InvokeAsync(request);
     }
 
     private async Task SignOut()
     {
-        var returnPath = Boundary.SignOut("/settings");
+        var returnPath = await Boundary.SignOutAsync("/settings");
         if (OnSignedOut.HasDelegate)
             await OnSignedOut.InvokeAsync(returnPath);
+    }
+
+    private void OnSessionChanged() => _ = InvokeAsync(StateHasChanged);
+
+    public void Dispose()
+    {
+        if (subscribedBoundary is not null)
+            subscribedBoundary.SessionChanged -= OnSessionChanged;
     }
 }
