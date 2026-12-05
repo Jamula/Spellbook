@@ -238,6 +238,7 @@ test('iPhone WebKit scrolls a long autocomplete list and selects the last result
     await list.getByRole('option', { name: 'Test Angel 10', exact: true }).waitFor();
     assert.equal(await list.getByRole('option').count(), 10);
     assert.ok(await list.evaluate(el => el.scrollHeight > el.clientHeight));
+    await list.scrollIntoViewIfNeeded();
     const pageScroll = () => page.evaluate(() => [window.scrollX, window.scrollY]);
     const startScroll = await pageScroll();
     for (let i = 1; i < 10; i++) {
