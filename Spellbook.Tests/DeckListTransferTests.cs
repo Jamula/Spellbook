@@ -104,6 +104,29 @@ public sealed class DeckListTransferTests
         TestChecks.Empty(component.FindAll("ul[aria-label='Deck list preview']"));
     }
 
+    [TestMethod]
+    public void DuplicateWarningAppearsBeforeImportAndCanBeCorrected()
+    {
+        using var context = new BunitContext();
+        var imported = new List<Deck>();
+        var component = context.Render<DeckListTransfer>(ps => ps
+            .Add(p => p.Decks, [])
+            .Add(p => p.OnImport, deck => imported.Add(deck)));
+        component.Find("textarea").Change("1 Avacyn, Angel of Hope\n1 avacyn, angel of hope");
+        Button(component, "Review deck list").Click();
+
+        TestChecks.Contains("Duplicate card entries in the same zone were combined", component.Markup);
+        TestChecks.Contains("2 × Avacyn, Angel of Hope", component.Markup);
+        TestChecks.Empty(imported);
+
+        component.Find("textarea").Change("1 Avacyn, Angel of Hope");
+        Button(component, "Review deck list").Click();
+        TestChecks.IsFalse(component.Markup.Contains("Duplicate card entries"));
+        component.Find("input[type=checkbox]").Change(true);
+        Button(component, "Import reviewed deck").Click();
+        TestChecks.AreEqual(1, TestChecks.Single(TestChecks.Single(imported).Cards).Quantity);
+    }
+
     private static AngleSharp.Dom.IElement Button<T>(IRenderedComponent<T> component, string text) where T : Microsoft.AspNetCore.Components.IComponent =>
         component.FindAll("button").Single(b => b.TextContent == text);
 }

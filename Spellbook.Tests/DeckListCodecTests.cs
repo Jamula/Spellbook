@@ -54,6 +54,26 @@ public sealed class DeckListCodecTests
     }
 
     [TestMethod]
+    [DataRow("1 Avacyn, Angel of Hope\n2 avacyn, angel of hope")]
+    [DataRow("Quantity,Name,Board\n1,\"Avacyn, Angel of Hope\",Main\n2,\"avacyn, angel of hope\",Mainboard")]
+    public void DuplicateEntriesAreCombinedWithAReviewWarning(string text)
+    {
+        var result = DeckListCodec.Parse(text, "Duplicates");
+
+        TestChecks.AreEqual(3, TestChecks.Single(result.Deck.Cards).Quantity);
+        TestChecks.Contains(result.Warnings, warning => warning.Contains("Duplicate card entries"));
+    }
+
+    [TestMethod]
+    public void SameCardInDifferentZonesIsNotReportedAsADuplicate()
+    {
+        var result = DeckListCodec.Parse("1 Avacyn, Angel of Hope\nSideboard\n1 Avacyn, Angel of Hope", "Zones");
+
+        TestChecks.AreEqual(2, result.Deck.Cards.Count);
+        TestChecks.Empty(result.Warnings);
+    }
+
+    [TestMethod]
     [DataRow("[Mainboard] [Sideboard]")]
     [DataRow("[Sideboard] [Mainboard]")]
     public void TextRejectsConflictingBoardTagsRegardlessOfOrder(string tags) =>
