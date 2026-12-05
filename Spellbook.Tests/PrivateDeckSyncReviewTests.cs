@@ -1,5 +1,5 @@
 using System.Text;
-using System.Text.Json;
+using Microsoft.JSInterop;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Spellbook.Models;
 using Spellbook.Services;
@@ -82,6 +82,100 @@ public sealed class PrivateDeckSyncReviewTests
         Assert.AreEqual(repo.Keys[0].Key, repo.Keys[1].Key);
         Assert.AreEqual(0, service.RecoveryDrafts.Count);
         Assert.AreEqual(1, (await repo.Inner.ListAsync(Alice)).TotalCount);
+    }
+
+    [TestMethod]
+    public async Task ExpiredOrClockRolledBackDraftCannotRetryOrCreateADuplicate()
+    {
+        var clock = new TestClock { Now = DateTimeOffset.UtcNow };
+        var repo = new TestRepository();
+        var service = new PrivateDeckSyncService(repo, new LocalStore(), 0, clock);
+        await service.SignInAsync(Alice);
+        repo.CreateHook = async (owner, deck, key, ct) =>
+        {
+            await repo.Inner.CreateAsync(owner, deck, key, ct);
+            throw new HttpRequestException("response lost");
+        };
+        await service.CreateCloudDeckAsync(new Deck { Name = "Ambiguous" });
+        var draft = service.RecoveryDrafts.Single();
+        repo.CreateHook = null;
+        clock.Now = draft.CreatedUtc.AddHours(24);
+        Assert.AreEqual(DeckWriteStatus.InvalidInput, (await service.RetryRecoveryDraftAsync(draft.Key)).Status);
+        Assert.AreEqual(DeckWriteStatus.InvalidInput, (await service.CreateCloudDeckAsync(draft.Deck, draft.Key)).Status);
+        clock.Now = draft.CreatedUtc.AddTicks(-1);
+        Assert.AreEqual(DeckWriteStatus.InvalidInput, (await service.RetryRecoveryDraftAsync(draft.Key)).Status);
+        Assert.AreEqual(1, repo.Keys.Count);
+        Assert.AreEqual(1, service.RecoveryDrafts.Count);
+        Assert.AreEqual(1, (await repo.Inner.ListAsync(Alice)).TotalCount);
+    }
+
+    [TestMethod]
+    public async Task BrowserRecoveryDraftSurvivesServiceRecreationAndRemainsOwnerIsolated()
+    {
+        var js = new StorageJs();
+        var repo = new TestRepository();
+        var backing = new DeckStoreLocalBackingStore(new DeckStore(js), js);
+        await backing.SaveDecksAsync([new Deck { Name = "Guest" }]);
+        var first = new PrivateDeckSyncService(repo, backing, 0);
+        await first.SignInAsync(Alice);
+        repo.CreateHook = async (owner, deck, key, ct) =>
+        {
+            await repo.Inner.CreateAsync(owner, deck, key, ct);
+            throw new HttpRequestException("response lost");
+        };
+        Assert.AreEqual(DeckWriteStatus.Offline, (await first.CreateCloudDeckAsync(new Deck { Name = "Recover" })).Status);
+        var key = first.RecoveryDrafts.Single().Key;
+        var second = new PrivateDeckSyncService(repo, new DeckStoreLocalBackingStore(new DeckStore(js), js), 0);
+        await second.SignInAsync(Bob);
+        Assert.AreEqual(0, second.RecoveryDrafts.Count);
+        await second.SignInAsync(Alice);
+        Assert.AreEqual(key, second.RecoveryDrafts.Single().Key);
+        repo.CreateHook = null;
+        Assert.IsTrue((await second.RetryRecoveryDraftAsync(key)).IdempotentReplay);
+        var third = new PrivateDeckSyncService(repo, new DeckStoreLocalBackingStore(new DeckStore(js), js));
+        await third.SignInAsync(Alice);
+        Assert.AreEqual(0, third.RecoveryDrafts.Count);
+        Assert.AreEqual("Guest", (await backing.LoadDecksAsync()).Single().Name);
+        Assert.AreEqual(1, (await repo.Inner.ListAsync(Alice)).TotalCount);
+    }
+
+    [TestMethod]
+    public async Task FailedRecoveryStoragePreventsCloudWrite()
+    {
+        var js = new StorageJs { FailWrites = true };
+        var repo = new TestRepository();
+        var service = new PrivateDeckSyncService(repo, new DeckStoreLocalBackingStore(new DeckStore(js), js));
+        await service.SignInAsync(Alice);
+        var result = await service.CreateCloudDeckAsync(new Deck { Name = "Protected" });
+        Assert.AreEqual(DeckWriteStatus.InvalidInput, result.Status);
+        Assert.AreEqual(0, repo.Keys.Count);
+        Assert.AreEqual("Protected", service.RecoveryDrafts.Single().Deck.Name);
+    }
+
+    [TestMethod]
+    public async Task PersistedDraftExpiresAcrossReloadAndCorruptionBlocksWrites()
+    {
+        var clock = new TestClock { Now = DateTimeOffset.UtcNow };
+        var js = new StorageJs();
+        var repo = new TestRepository();
+        var first = new PrivateDeckSyncService(repo, new DeckStoreLocalBackingStore(new DeckStore(js), js), 0, clock);
+        await first.SignInAsync(Alice);
+        repo.CreateHook = (owner, deck, key, ct) => throw new HttpRequestException("offline");
+        await first.CreateCloudDeckAsync(new Deck { Name = "Draft" });
+        var draft = first.RecoveryDrafts.Single();
+        clock.Now = draft.CreatedUtc.AddHours(24);
+        var second = new PrivateDeckSyncService(repo, new DeckStoreLocalBackingStore(new DeckStore(js), js), 0, clock);
+        await second.SignInAsync(Alice);
+        Assert.AreEqual(DeckWriteStatus.InvalidInput, (await second.RetryRecoveryDraftAsync(draft.Key)).Status);
+        Assert.AreEqual(1, repo.Keys.Count);
+
+        var key = js.Keys.Single(k => k.StartsWith("spellbook.private-draft.", StringComparison.Ordinal));
+        js.Replace(key, "not json");
+        var third = new PrivateDeckSyncService(repo, new DeckStoreLocalBackingStore(new DeckStore(js), js));
+        await Assert.ThrowsExactlyAsync<System.Text.Json.JsonException>(async () => await third.SignInAsync(Alice));
+        Assert.AreEqual(StorageSyncState.ErrorPreservingLocal, third.State);
+        Assert.AreEqual(DeckWriteStatus.InvalidInput, (await third.CreateCloudDeckAsync(new Deck { Name = "Must not upload" })).Status);
+        Assert.AreEqual(1, repo.Keys.Count);
     }
 
     [TestMethod]
@@ -200,8 +294,7 @@ public sealed class PrivateDeckSyncReviewTests
         var export = await service.ExportAccountDataAsync();
         Assert.AreEqual(1, export.Decks.Count);
         Assert.IsTrue(Encoding.UTF8.GetByteCount(local.Export!) <= 2_000_000);
-        using var document = JsonDocument.Parse(local.Export!);
-        Assert.AreEqual(Alice.OwnerId, document.RootElement.GetProperty("ownerId").GetString());
+        Assert.AreEqual(Alice.OwnerId, export.OwnerId);
         Assert.AreEqual("Exported", new DeckStore(null!).ParseImport(local.Export!).Single().Name);
     }
 
@@ -334,17 +427,64 @@ public sealed class PrivateDeckSyncReviewTests
         Assert.AreEqual(0, repo.Keys.Count);
     }
 
-    private sealed class LocalStore : ILocalDeckBackingStore
+    private sealed class LocalStore : ILocalDeckBackingStore, IRecoveryDraftBackingStore
     {
         public List<Deck> Decks { get; set; } = [];
         public string? Export { get; private set; }
         public Func<Task>? ExportHook { get; set; }
+        private readonly Dictionary<(string Owner, string Key), PrivateDeckSyncService.RecoveryDraft> _drafts = [];
+        public Task<IReadOnlyList<PrivateDeckSyncService.RecoveryDraft>> LoadRecoveryDraftsAsync(string ownerId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<PrivateDeckSyncService.RecoveryDraft>>(_drafts.Where(x => x.Key.Owner == ownerId).Select(x => x.Value).ToList());
+        public Task SaveRecoveryDraftAsync(string ownerId, PrivateDeckSyncService.RecoveryDraft draft, CancellationToken cancellationToken = default)
+        {
+            _drafts[(ownerId, draft.Key)] = draft;
+            return Task.CompletedTask;
+        }
+        public Task DeleteRecoveryDraftAsync(string ownerId, PrivateDeckSyncService.RecoveryDraft draft, CancellationToken cancellationToken = default)
+        {
+            _drafts.Remove((ownerId, draft.Key));
+            return Task.CompletedTask;
+        }
         public Task<List<Deck>> LoadDecksAsync(CancellationToken cancellationToken = default) => Task.FromResult(Decks.Select(DeckValidation.CloneDeck).ToList());
         public Task SaveDecksAsync(List<Deck> decks, CancellationToken cancellationToken = default) { Decks = decks; return Task.CompletedTask; }
         public async Task ExportRecoveryBackupAsync(string? ownerHandle, string jsonPayload, CancellationToken cancellationToken = default)
         {
             if (ExportHook is not null) await ExportHook();
             Export = jsonPayload;
+        }
+
+    }
+
+    private sealed class TestClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; }
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    private sealed class StorageJs : IJSRuntime
+    {
+        private readonly Dictionary<string, string> _storage = new(StringComparer.Ordinal);
+        public bool FailWrites { get; set; }
+        public IEnumerable<string> Keys => _storage.Keys;
+        public void Replace(string key, string value) => _storage[key] = value;
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) =>
+            InvokeAsync<TValue>(identifier, CancellationToken.None, args);
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var key = (string)args![0]!;
+            object? result = null;
+            switch (identifier)
+            {
+                case "spellbookStorage.get": _storage.TryGetValue(key, out var value); result = value; break;
+                case "spellbookStorage.set":
+                    if (FailWrites) throw new JSException("Quota exceeded");
+                    _storage[key] = (string)args[1]!;
+                    break;
+                case "spellbookStorage.remove": _storage.Remove(key); break;
+                case "spellbookStorage.keys": result = _storage.Keys.Where(k => k.StartsWith(key, StringComparison.Ordinal)).ToArray(); break;
+            }
+            return ValueTask.FromResult((TValue)result!);
         }
     }
 

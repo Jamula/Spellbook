@@ -577,6 +577,7 @@ public sealed class PrivateStorageTests
 
         // Sign back in as Alice and execute explicit reviewed decisions
         await service.SignInAsync(Alice);
+        preview = await service.PreviewMigrationAsync();
         var decisions = new List<MigrationDeckDecision>
         {
             new(cloudIdConflict.DeckId, MigrationAction.UpdateCloud),
@@ -615,15 +616,14 @@ public sealed class PrivateStorageTests
         TestChecks.AreEqual(StorageSyncState.ErrorPreservingLocal, service.State);
 
         // Mid-migration write failures across UploadNew, UpdateCloud, and KeepBothAsCopy preserve local decks
-        var flakyRepo = new FaultInjectingRepository(repo)
-        {
-            FailuresRemaining = 50,
-            ExceptionFactory = () => new HttpRequestException("Mid-migration outage")
-        };
+        var flakyRepo = new FaultInjectingRepository(repo);
         var flakyService = new PrivateDeckSyncService(flakyRepo, localStore, maxTransientRetries: 0);
         await flakyService.SignInAsync(Alice);
+        var flakyPreview = await flakyService.PreviewMigrationAsync();
+        flakyRepo.FailuresRemaining = 50;
+        flakyRepo.ExceptionFactory = () => new HttpRequestException("Mid-migration outage");
         var failedBatch = await flakyService.ExecuteMigrationAsync(
-            preview,
+            flakyPreview,
             [
                 new(cloudIdConflict.DeckId, MigrationAction.UpdateCloud),
                 new(nameItem.LocalDeck.Id, MigrationAction.KeepBothAsCopy),
@@ -712,11 +712,33 @@ public sealed class PrivateStorageTests
         public void Advance(TimeSpan delta) => _now = _now.Add(delta);
     }
 
-    private sealed class FakeLocalDeckBackingStore(List<Deck>? initial = null) : ILocalDeckBackingStore
+    private sealed class FakeLocalDeckBackingStore(List<Deck>? initial = null) : ILocalDeckBackingStore, IRecoveryDraftBackingStore
     {
+        private readonly Dictionary<(string OwnerId, string Key), PrivateDeckSyncService.RecoveryDraft> _drafts = new();
         public List<Deck> Decks { get; private set; } = initial ?? [];
         public List<(string? Handle, string Payload)> RecoveryExports { get; } = [];
         public bool FailRecoveryExport { get; set; }
+
+        public Task<IReadOnlyList<PrivateDeckSyncService.RecoveryDraft>> LoadRecoveryDraftsAsync(string ownerId, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult<IReadOnlyList<PrivateDeckSyncService.RecoveryDraft>>(
+                _drafts.Where(entry => entry.Key.OwnerId == ownerId).Select(entry => entry.Value).ToList());
+        }
+
+        public Task SaveRecoveryDraftAsync(string ownerId, PrivateDeckSyncService.RecoveryDraft draft, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            _drafts[(ownerId, draft.Key)] = draft;
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteRecoveryDraftAsync(string ownerId, PrivateDeckSyncService.RecoveryDraft draft, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            _drafts.Remove((ownerId, draft.Key));
+            return Task.CompletedTask;
+        }
 
         public Task<List<Deck>> LoadDecksAsync(CancellationToken cancellationToken = default)
         {

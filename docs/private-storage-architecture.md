@@ -133,6 +133,7 @@ Cursor traversal avoids duplicates and omissions caused by updates or deletion b
 Implemented in `Spellbook/Services/PrivateDeckSyncService.cs`:
 
 - **Guest / Offline Default:** Starts in `GuestLocalOnly` with zero network calls. On transient network/5xx errors during cloud operations, performs bounded retries using the **same idempotency key** (preventing duplicate creates/edits), then transitions to `SignedInOfflineFallback` or `ErrorPreservingLocal` while keeping local browser decks intact.
+- **Recovery drafts:** Before a cloud write, the attempted deck, account, expected revision and retry key are stored in browser-local storage. If that storage is unavailable, the write fails closed. Drafts are account-isolated, do not sync across devices, and require manual reconciliation after the 24-hour retry window or a detected clock rollback.
 - **Optimistic Concurrency & Conflict Resolution:** A stale-revision write records a `DeckConflictDetails` entry (`ConflictPending`) without silently overwriting either device. The user explicitly chooses:
   1. `KeepServer` — accept the server's latest revision.
   2. `OverwriteServerWithLocal` — resubmit the local deck with the server's current revision (still protected by CAS against a third concurrent edit).

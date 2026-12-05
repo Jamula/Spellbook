@@ -1,0 +1,54 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+
+const source = await readFile(new URL('../Spellbook/wwwroot/js/storage.js', import.meta.url), 'utf8');
+
+function client(localStorage) {
+  const window = {};
+  vm.runInNewContext(source, { window, localStorage });
+  return window.spellbookStorage;
+}
+
+function storage(initial = {}) {
+  const data = new Map(Object.entries(initial));
+  return {
+    get length() { return data.size; },
+    key(index) { return [...data.keys()][index] ?? null; },
+    getItem(key) { return data.get(key) ?? null; },
+    setItem(key, value) { data.set(key, value); },
+    removeItem(key) { data.delete(key); }
+  };
+}
+
+test('keys filters by exact prefix and remove affects only the specified key', () => {
+  const api = client(storage({
+    'recovery:alice:1': 'alice draft',
+    'recovery:alice:2': 'second draft',
+    'recovery:bob:1': 'bob draft',
+    'unrelated': 'keep'
+  }));
+  assert.deepEqual([...api.keys('recovery:alice:')], ['recovery:alice:1', 'recovery:alice:2']);
+  api.remove('recovery:alice:1');
+  api.remove('missing');
+  assert.deepEqual([...api.keys('recovery:alice:')], ['recovery:alice:2']);
+  assert.deepEqual([...api.keys('missing:')], []);
+  assert.equal(api.get('recovery:bob:1'), 'bob draft');
+  assert.equal(api.get('unrelated'), 'keep');
+  api.set('recovery:alice:3', 'new draft');
+  assert.equal(api.get('recovery:alice:3'), 'new draft');
+});
+
+test('invalid prefixes and unavailable localStorage fail closed', () => {
+  const api = client(storage());
+  for (const prefix of ['', null, undefined, 42]) {
+    assert.throws(() => api.keys(prefix), /nonempty storage prefix/);
+  }
+  const blocked = client({
+    get length() { throw new Error('storage denied'); },
+    removeItem() { throw new Error('storage denied'); }
+  });
+  assert.throws(() => blocked.keys('recovery:'), /storage denied/);
+  assert.throws(() => blocked.remove('recovery:alice:1'), /storage denied/);
+});

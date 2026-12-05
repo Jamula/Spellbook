@@ -11,8 +11,48 @@ namespace Spellbook.Services;
 /// Adapts the existing browser <see cref="DeckStore"/> to <see cref="ILocalDeckBackingStore"/>
 /// without altering guest localStorage semantics or existing backup file naming.
 /// </summary>
-public sealed class DeckStoreLocalBackingStore(DeckStore deckStore, IJSRuntime js) : ILocalDeckBackingStore
+public interface IRecoveryDraftBackingStore
 {
+    Task<IReadOnlyList<PrivateDeckSyncService.RecoveryDraft>> LoadRecoveryDraftsAsync(string ownerId, CancellationToken cancellationToken = default);
+    Task SaveRecoveryDraftAsync(string ownerId, PrivateDeckSyncService.RecoveryDraft draft, CancellationToken cancellationToken = default);
+    Task DeleteRecoveryDraftAsync(string ownerId, PrivateDeckSyncService.RecoveryDraft draft, CancellationToken cancellationToken = default);
+}
+
+public sealed class DeckStoreLocalBackingStore(DeckStore deckStore, IJSRuntime js) : ILocalDeckBackingStore, IRecoveryDraftBackingStore
+{
+    private static readonly JsonSerializerOptions DraftOptions = new(JsonSerializerDefaults.Web);
+    private sealed record StoredDraft(string OwnerId, PrivateDeckSyncService.RecoveryDraft Draft);
+
+    private static string Hash(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+    private static string Prefix(string ownerId) => $"spellbook.private-draft.v1.{Hash(ownerId)}.";
+    private static string DraftKey(string ownerId, PrivateDeckSyncService.RecoveryDraft draft) =>
+        Prefix(ownerId) + Hash(JsonSerializer.Serialize(draft, DraftOptions));
+
+    public async Task<IReadOnlyList<PrivateDeckSyncService.RecoveryDraft>> LoadRecoveryDraftsAsync(string ownerId, CancellationToken cancellationToken = default)
+    {
+        var keys = await js.InvokeAsync<string[]>("spellbookStorage.keys", cancellationToken, Prefix(ownerId));
+        var drafts = new List<PrivateDeckSyncService.RecoveryDraft>(keys.Length);
+        foreach (var key in keys)
+        {
+            var json = await js.InvokeAsync<string?>("spellbookStorage.get", cancellationToken, key);
+            if (json is null) continue;
+            var stored = JsonSerializer.Deserialize<StoredDraft>(json, DraftOptions)
+                ?? throw new InvalidDataException("A recovery draft is invalid.");
+            if (!string.Equals(stored.OwnerId, ownerId, StringComparison.Ordinal) || stored.Draft is null ||
+                !string.Equals(key, DraftKey(ownerId, stored.Draft), StringComparison.Ordinal))
+                throw new InvalidDataException("A recovery draft does not match its owner or storage key.");
+            drafts.Add(stored.Draft);
+        }
+        return drafts;
+    }
+
+    public Task SaveRecoveryDraftAsync(string ownerId, PrivateDeckSyncService.RecoveryDraft draft, CancellationToken cancellationToken = default) =>
+        js.InvokeVoidAsync("spellbookStorage.set", cancellationToken, DraftKey(ownerId, draft),
+            JsonSerializer.Serialize(new StoredDraft(ownerId, draft), DraftOptions)).AsTask();
+
+    public Task DeleteRecoveryDraftAsync(string ownerId, PrivateDeckSyncService.RecoveryDraft draft, CancellationToken cancellationToken = default) =>
+        js.InvokeVoidAsync("spellbookStorage.remove", cancellationToken, DraftKey(ownerId, draft)).AsTask();
+
     public Task<List<Deck>> LoadDecksAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -41,7 +81,8 @@ public sealed class DeckStoreLocalBackingStore(DeckStore deckStore, IJSRuntime j
 public sealed class PrivateDeckSyncService(
     IPrivateDeckRepository repository,
     ILocalDeckBackingStore localStore,
-    int maxTransientRetries = 2)
+    int maxTransientRetries = 2,
+    TimeProvider? timeProvider = null)
 {
     private static readonly JsonSerializerOptions ExportOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
@@ -55,13 +96,16 @@ public sealed class PrivateDeckSyncService(
     private static readonly ConditionalWeakTable<MigrationPreview, PreviewIdentity> PreviewIdentities = new();
     private readonly object _instanceIdentity = new();
     private long _generation;
+    private bool _recoveryReady;
+    private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
 
-    public sealed record RecoveryDraft(string Key, Guid? DeckId, long? ExpectedRevision, Deck Deck);
-    private sealed class PreviewIdentity(object service, long generation)
+    public sealed record RecoveryDraft(string Key, Guid? DeckId, long? ExpectedRevision, Deck Deck, DateTimeOffset CreatedUtc);
+    private sealed class PreviewIdentity(object service, long generation, DateTimeOffset createdUtc)
     {
         public string Id { get; } = Guid.NewGuid().ToString("N");
         public object Service { get; } = service;
         public long Generation { get; } = generation;
+        public DateTimeOffset CreatedUtc { get; } = createdUtc;
     }
 
     public StorageSyncState State { get; private set; } = StorageSyncState.GuestLocalOnly;
@@ -93,6 +137,39 @@ public sealed class PrivateDeckSyncService(
         ClearPrivateState();
         ActiveOwner = owner;
 
+        var generation = _generation;
+        if (localStore is IRecoveryDraftBackingStore recoveryStore)
+        {
+            try
+            {
+                var loaded = await recoveryStore.LoadRecoveryDraftsAsync(owner.OwnerId, cancellationToken);
+                EnsureCurrent(owner, generation);
+                if (!_drafts.TryGetValue(owner.OwnerId, out var drafts))
+                    _drafts[owner.OwnerId] = drafts = new(StringComparer.Ordinal);
+                foreach (var draft in loaded)
+                {
+                    if (draft is null || DeckValidation.ValidateIdempotencyKey(draft.Key) is not null ||
+                        DeckValidation.ValidateDeck(draft.Deck) is not null || draft.CreatedUtc == default ||
+                        (draft.DeckId.HasValue != draft.ExpectedRevision.HasValue) ||
+                        (draft.DeckId.HasValue && (draft.DeckId == Guid.Empty || draft.ExpectedRevision < 1)))
+                        throw new InvalidDataException("A recovery draft is invalid; no data was changed.");
+                    if (drafts.TryGetValue(draft.Key, out var existing) &&
+                        (existing.CreatedUtc != draft.CreatedUtc || existing.DeckId != draft.DeckId ||
+                         existing.ExpectedRevision != draft.ExpectedRevision || PayloadHash(existing.Deck) != PayloadHash(draft.Deck)))
+                        throw new InvalidDataException("Conflicting recovery drafts share a retry key; no data was changed.");
+                    drafts[draft.Key] = CloneDraft(draft);
+                }
+                _recoveryReady = true;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception)
+            {
+                EnsureCurrent(owner, generation);
+                LastError = "Recovery drafts could not be loaded; cloud saves are disabled.";
+                State = StorageSyncState.ErrorPreservingLocal;
+                throw;
+            }
+        }
         return await RefreshFromCloudAsync(cancellationToken);
     }
 
@@ -147,7 +224,7 @@ public sealed class PrivateDeckSyncService(
         }
 
         var effectiveKey = idempotencyKey ?? $"create-{Guid.NewGuid():N}";
-        return await WriteDraftAsync(owner, _generation, new RecoveryDraft(effectiveKey, null, null, DeckValidation.CloneDeck(deck)), cancellationToken);
+        return await WriteDraftAsync(owner, _generation, new RecoveryDraft(effectiveKey, null, null, DeckValidation.CloneDeck(deck), _time.GetUtcNow()), cancellationToken);
     }
 
     public async Task<DeckWriteResult> SaveCloudDeckAsync(
@@ -169,7 +246,7 @@ public sealed class PrivateDeckSyncService(
         }
 
         var effectiveKey = idempotencyKey ?? $"update-{deckId:N}-{expectedRevision}-{Guid.NewGuid():N}";
-        return await WriteDraftAsync(owner, _generation, new RecoveryDraft(effectiveKey, deckId, expectedRevision, DeckValidation.CloneDeck(deck)), cancellationToken);
+        return await WriteDraftAsync(owner, _generation, new RecoveryDraft(effectiveKey, deckId, expectedRevision, DeckValidation.CloneDeck(deck), _time.GetUtcNow()), cancellationToken);
     }
 
     public Task<DeckWriteResult> RetryRecoveryDraftAsync(string key, CancellationToken cancellationToken = default)
@@ -179,22 +256,54 @@ public sealed class PrivateDeckSyncService(
             return Task.FromResult(DeckWriteResult.Unauthorized("Sign in to retry a cloud save."));
         if (!_drafts.TryGetValue(owner.OwnerId, out var drafts) || !drafts.TryGetValue(key, out var draft))
             return Task.FromResult(DeckWriteResult.NotFound("Recovery draft not found."));
+        if (IsRetryExpired(draft.CreatedUtc))
+            return Task.FromResult(DeckWriteResult.Invalid("The retry safety window has expired. Keep this draft and reconcile it with cloud data before saving again."));
         return WriteDraftAsync(owner, _generation, CloneDraft(draft), cancellationToken);
     }
 
     private async Task<DeckWriteResult> WriteDraftAsync(VerifiedOwnerContext owner, long generation, RecoveryDraft draft, CancellationToken cancellationToken)
     {
+        if (!_recoveryReady || localStore is not IRecoveryDraftBackingStore recoveryStore)
+        {
+            var unavailable = DeckWriteResult.Invalid("Durable recovery storage is unavailable; cloud save was not attempted.");
+            ApplyWriteOutcome(unavailable);
+            return unavailable;
+        }
+        var keyError = DeckValidation.ValidateIdempotencyKey(draft.Key);
+        if (keyError is not null)
+            return DeckWriteResult.Invalid(keyError);
         if (!_drafts.TryGetValue(owner.OwnerId, out var drafts))
             _drafts[owner.OwnerId] = drafts = new(StringComparer.Ordinal);
         if (drafts.TryGetValue(draft.Key, out var previous) &&
             (previous.DeckId != draft.DeckId || previous.ExpectedRevision != draft.ExpectedRevision ||
              PayloadHash(previous.Deck) != PayloadHash(draft.Deck)))
             return DeckWriteResult.Invalid("Recovery key is already associated with a different save.");
+        if (previous is not null)
+        {
+            if (IsRetryExpired(previous.CreatedUtc))
+                return DeckWriteResult.Invalid("The retry safety window has expired. Keep this draft and reconcile it with cloud data before saving again.");
+            draft = CloneDraft(previous);
+        }
         drafts[draft.Key] = CloneDraft(draft);
+        try
+        {
+            await recoveryStore.SaveRecoveryDraftAsync(owner.OwnerId, draft, cancellationToken);
+            EnsureCurrent(owner, generation);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception)
+        {
+            EnsureCurrent(owner, generation);
+            var failure = DeckWriteResult.Invalid("Recovery draft could not be saved locally; cloud save was not attempted.");
+            ApplyWriteOutcome(failure);
+            return failure;
+        }
         var result = await ExecuteWriteWithRetryAsync(
             ct =>
             {
                 EnsureCurrent(owner, generation);
+                if (IsRetryExpired(draft.CreatedUtc))
+                    return Task.FromResult(DeckWriteResult.Invalid("The retry safety window has expired. Keep this draft and reconcile it with cloud data before saving again."));
                 return draft.DeckId is Guid id
                     ? repository.UpdateAsync(owner, id, draft.ExpectedRevision!.Value, draft.Deck, draft.Key, ct)
                     : repository.CreateAsync(owner, draft.Deck, draft.Key, ct);
@@ -203,7 +312,22 @@ public sealed class PrivateDeckSyncService(
         result = NormalizeWriteResult(result, owner);
         if (result.Succeeded && drafts.TryGetValue(draft.Key, out var stored) &&
             PayloadHash(stored.Deck) == PayloadHash(draft.Deck))
-            drafts.Remove(draft.Key);
+        {
+            try
+            {
+                await recoveryStore.DeleteRecoveryDraftAsync(owner.OwnerId, draft, cancellationToken);
+                EnsureCurrent(owner, generation);
+                drafts.Remove(draft.Key);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception)
+            {
+                EnsureCurrent(owner, generation);
+                LastError = "Cloud save succeeded, but its local recovery draft could not be removed.";
+                State = StorageSyncState.ErrorPreservingLocal;
+                return result;
+            }
+        }
         ApplyWriteOutcome(result);
         return result;
     }
@@ -365,7 +489,7 @@ public sealed class PrivateDeckSyncService(
         }
 
         var preview = new MigrationPreview(owner.OwnerId, items, newCount, identicalCount, idConflictCount, nameCollisionCount);
-        PreviewIdentities.Add(preview, new PreviewIdentity(_instanceIdentity, generation));
+        PreviewIdentities.Add(preview, new PreviewIdentity(_instanceIdentity, generation, _time.GetUtcNow()));
         return preview;
     }
 
@@ -384,7 +508,8 @@ public sealed class PrivateDeckSyncService(
         var owner = ActiveOwner;
         if (owner is null || !string.Equals(owner.OwnerId, preview.OwnerId, StringComparison.Ordinal) ||
             !PreviewIdentities.TryGetValue(preview, out var previewIdentity) ||
-            !ReferenceEquals(previewIdentity.Service, _instanceIdentity) || previewIdentity.Generation != _generation)
+            !ReferenceEquals(previewIdentity.Service, _instanceIdentity) || previewIdentity.Generation != _generation ||
+            IsRetryExpired(previewIdentity.CreatedUtc))
             return new MigrationResult(false, false, true, 0, 0, 0, 0, ["Active account changed or signed out. Preview migration again before uploading."]);
 
         var generation = _generation;
@@ -496,7 +621,7 @@ public sealed class PrivateDeckSyncService(
             export.SchemaVersion != PrivateStorageLimits.CurrentSchemaVersion)
             throw new InvalidDataException("Invalid account export owner or schema.");
         export = export with { Decks = export.Decks.Select(d => NormalizeOwnedEnvelope(d, owner)).ToList() };
-        var json = JsonSerializer.Serialize(export, ExportOptions);
+        var json = JsonSerializer.Serialize(export.Decks.Select(d => d.Deck).ToList(), ExportOptions);
         EnsureRestorableBackup(json, export.Decks.Count);
         await localStore.ExportRecoveryBackupAsync(owner.DisplayHandle ?? "account", json, cancellationToken);
         EnsureCurrent(owner, generation);
@@ -518,6 +643,7 @@ public sealed class PrivateDeckSyncService(
         {
             _cachedCloudDecks.Clear();
             _pendingConflicts.Clear();
+            _recoveryReady = false;
             LastError = null;
             State = StorageSyncState.SignedInSynced;
         }
@@ -618,6 +744,12 @@ public sealed class PrivateDeckSyncService(
     {
         if (_generation != generation || !ReferenceEquals(ActiveOwner, owner))
             throw new OperationCanceledException("The active account session changed.");
+    }
+
+    private bool IsRetryExpired(DateTimeOffset createdUtc)
+    {
+        var now = _time.GetUtcNow();
+        return now < createdUtc || now - createdUtc >= TimeSpan.FromHours(24);
     }
 
     private static StoredDeckEnvelope NormalizeOwnedEnvelope(StoredDeckEnvelope envelope, VerifiedOwnerContext owner)
