@@ -21,14 +21,30 @@ learning receipts. The pinned telemetry implementation stores sanitized
 artifacts in this repository's Actions storage; it does not export them to
 SoftwareFactory. No schedules are added.
 
-## Billing assumption and activation gates
+## Billing evidence and activation gates
 
-The policy's quota and zero-overage fields record the owner's requested
-onboarding assumptions: an owner-managed $0 incremental-spend hard stop and
-per-repository quota verification. These are not independently verified by the
-repository or this wiring. The billed account is shared, not isolated. Confirm
-the actual account controls, included quota, usage and $0 incremental spend
-before activation; a policy flag or status receipt is not billing evidence.
+On 2026-12-05, GitHub's organization billing page and budget API confirmed
+organization-scoped hard-stop budgets of $0 for all AI-credit SKUs and Sandbox.
+Both budgets are marked "Usage blocked"; the AI-credit budget already showed
+$5.07 used against $0, so that amount is not erased by the new limit. Existing
+organization budgets also set Actions, Codespaces, Packages, and Git LFS to $0
+with hard stops.
+
+These are shared organization limits, not Spellbook-specific quotas. No
+repository-scoped budgets or isolated billing account were verified, and the
+organization's current-month billing report still shows net charges for
+Advanced Security licenses and Code Quality. The account had also exhausted
+its $18 included compute usage and reported billed Sandbox usage before the
+Sandbox limit was added. These controls therefore do not prove a universal
+$0-spend guarantee, cover another payer, or establish that all usage is
+attributable to Spellbook. The policy keeps these verification fields false.
+Budget changes apply prospectively; they do not reverse charges already
+incurred. See [GitHub's budget behavior documentation](https://docs.github.com/en/billing/concepts/budgets-and-alerts)
+and [cloud sandbox billing](https://docs.github.com/en/billing/concepts/product-billing/cloud-and-local-sandboxes).
+
+Do not treat the organization hard stops as authorization to activate the
+factory. Verify payer scope, remaining included capacity, applicable metered
+SKUs, and repository attribution before claiming zero incremental spend.
 
 Do not merge the activation change until GitHub Pages and the active ruleset
 are verified, including all six application/security checks plus

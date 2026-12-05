@@ -6,7 +6,7 @@ import {test} from 'node:test';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const read = path => readFileSync(join(root, path), 'utf8');
+const read = path => readFileSync(join(root, path), 'utf8').replace(/\r\n/g, '\n');
 const policyJson = read('.github/softwarefactory-policy.json');
 const policy = JSON.parse(policyJson);
 const workflowPaths = {
@@ -35,10 +35,10 @@ test('consumer policy keeps the requested shadow safeguards', () => {
   assert.deepEqual(policy.telemetry, {enabled: true, shareSanitizedMetadataWithFactory: false});
   assert.equal(policy.telemetryLearning.enabled, true);
   assert.deepEqual(policy.billingAttribution, {
-    usageAttributedToRepository: true,
+    usageAttributedToRepository: false,
     billedAccountIsolated: false,
-    perRepoQuotaVerified: true,
-    zeroOverageHardStopVerified: true,
+    perRepoQuotaVerified: false,
+    zeroOverageHardStopVerified: false,
     quotaEvidenceRef: 'docs/softwarefactory.md'
   });
   for (const path of ['.github/workflows', '.github/softwarefactory-policy.json', 'docs/softwarefactory.md']) {
