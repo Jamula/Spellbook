@@ -38,6 +38,7 @@ public static partial class DeckListCodec
     private static void ParseText(string text, Deck deck, HashSet<string> warnings)
     {
         var section = "Main";
+        var unsupportedSection = false;
         var number = 0;
         foreach (var raw in text.Split('\n'))
         {
@@ -46,11 +47,16 @@ public static partial class DeckListCodec
             if (line.Length == 0 || line.StartsWith('#')) continue;
             if (line.StartsWith("//"))
             {
-                if (Zones.TryGetValue(line[2..].Trim().TrimEnd(':'), out var commentZone)) section = commentZone;
+                var comment = line[2..].Trim().TrimEnd(':');
+                if (Zones.TryGetValue(comment, out var commentZone)) { section = commentZone; unsupportedSection = false; }
+                else if (comment.Equals("Outside the Game", StringComparison.OrdinalIgnoreCase)) unsupportedSection = true;
                 continue;
             }
             var heading = line.TrimEnd(':').Trim('[', ']');
-            if (Zones.TryGetValue(heading, out var zone)) { section = zone; continue; }
+            if (Zones.TryGetValue(heading, out var zone)) { section = zone; unsupportedSection = false; continue; }
+            if (heading.Equals("Outside the Game", StringComparison.OrdinalIgnoreCase)) { unsupportedSection = true; continue; }
+            if (unsupportedSection)
+                throw new InvalidDataException($"Line {number}: the Outside the Game zone is not supported. Move or remove its cards before importing.");
             var rowSection = section;
             var sideboardPrefix = line.StartsWith("SB:", StringComparison.OrdinalIgnoreCase);
             if (sideboardPrefix) { rowSection = "Sideboard"; line = line[3..].Trim(); }

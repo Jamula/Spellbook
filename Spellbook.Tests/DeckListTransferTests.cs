@@ -127,6 +127,28 @@ public sealed class DeckListTransferTests
         TestChecks.AreEqual(1, TestChecks.Single(TestChecks.Single(imported).Cards).Quantity);
     }
 
+    [TestMethod]
+    public void UnsupportedSectionDoesNotImportAndCanBeCorrected()
+    {
+        using var context = new BunitContext();
+        var decks = new List<Deck> { new() { Name = "Existing" } };
+        var component = context.Render<DeckListTransfer>(ps => ps
+            .Add(p => p.Decks, decks)
+            .Add(p => p.OnImport, deck => decks.Add(deck)));
+        component.Find("textarea").Change("1 Avacyn, Angel of Hope\n// Outside the Game\n1 Negate");
+        Button(component, "Review deck list").Click();
+
+        TestChecks.Contains("Outside the Game zone is not supported", component.Markup);
+        TestChecks.AreEqual("Existing", TestChecks.Single(decks).Name);
+        TestChecks.Empty(component.FindAll("ul[aria-label='Deck list preview']"));
+
+        component.Find("textarea").Change("1 Avacyn, Angel of Hope\n// Sideboard\n1 Negate");
+        Button(component, "Review deck list").Click();
+        component.Find("input[type=checkbox]").Change(true);
+        Button(component, "Import reviewed deck").Click();
+        TestChecks.AreEqual("Sideboard", decks[1].Cards.Single(card => card.Name == "Negate").Section);
+    }
+
     private static AngleSharp.Dom.IElement Button<T>(IRenderedComponent<T> component, string text) where T : Microsoft.AspNetCore.Components.IComponent =>
         component.FindAll("button").Single(b => b.TextContent == text);
 }
