@@ -819,6 +819,10 @@ test('iPhone WebKit Settings JSON backup/restore round-trips dated export, legac
       buffer: Buffer.from(legacyBackup, 'utf8')
     });
     await page.getByText('Imported 1 deck(s).').waitFor();
+    await page.waitForFunction(() => {
+      const decks = JSON.parse(localStorage.getItem('spellbook.decks.v1') ?? '[]');
+      return decks.some(deck => deck.name === 'Legacy Spellbook Deck');
+    });
 
     // Verify both decks persisted in localStorage and survived reload.
     const storedAfterImport = await page.evaluate(() => JSON.parse(localStorage.getItem('spellbook.decks.v1')));
@@ -867,7 +871,7 @@ test('iPhone WebKit Settings preserves decks on negative inputs and storage erro
       mimeType: 'application/json',
       buffer: Buffer.from('[{"name":"Should Not Overwrite","cards":[]}]', 'utf8')
     });
-    await page.getByText(/Import failed:/).waitFor();
+    await page.getByText(/Import failed:.*Quota/i).waitFor();
     await page.evaluate(() => { Storage.prototype.setItem = window.__origSetItem; });
     assert.deepEqual(
       await page.evaluate(() => JSON.parse(localStorage.getItem('spellbook.decks.v1')).map(d => d.name)),

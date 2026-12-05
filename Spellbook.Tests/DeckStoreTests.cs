@@ -115,6 +115,7 @@ public sealed class DeckStoreTests
     [DataRow("Bearer secret-token-123")]
     [DataRow("bearer another-token")]
     [DataRow("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature")]
+    [DataRow("eyAiYWxnIjogIkhTMjU2In0.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl")]
     public void BackupFileNameNeverIncludesEmailsOrTokens(string sensitiveValue)
     {
         var localDate = new DateTime(2026, 2, 3, 12, 0, 0, DateTimeKind.Local);

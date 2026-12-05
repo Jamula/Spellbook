@@ -150,6 +150,12 @@ test('share falls back cleanly to browser download when file sharing is unsuppor
   assert.equal(await noShare.api.share('2026-12-05-local-decks-0.1.1.json', '[]'), 'downloaded');
   assert.equal(noShare.clicks.length, 1);
 
+  const textOnlyShare = createHarness({
+    navigator: { share: async () => { throw new Error('Should not be called'); } }
+  });
+  assert.equal(await textOnlyShare.api.share('2026-12-05-local-decks-0.1.1.json', '[]'), 'downloaded');
+  assert.equal(textOnlyShare.clicks.length, 1);
+
   const cannotShareFiles = createHarness({
     navigator: {
       canShare: () => false,
@@ -158,6 +164,15 @@ test('share falls back cleanly to browser download when file sharing is unsuppor
   });
   assert.equal(await cannotShareFiles.api.share('2026-12-05-local-decks-0.1.1.json', '[]'), 'downloaded');
   assert.equal(cannotShareFiles.clicks.length, 1);
+
+  const failingCapabilityCheck = createHarness({
+    navigator: {
+      canShare: () => { throw new Error('Capability check unavailable'); },
+      share: async () => { throw new Error('Should not be called'); }
+    }
+  });
+  assert.equal(await failingCapabilityCheck.api.share('2026-12-05-local-decks-0.1.1.json', '[]'), 'downloaded');
+  assert.equal(failingCapabilityCheck.clicks.length, 1);
 });
 
 test('clicking an enabled file input resets its value so re-selecting the same file fires change', () => {

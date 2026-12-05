@@ -30,10 +30,19 @@ window.spellbookStorage = {
     }
   },
   share: async (filename, content, contentType = 'application/json') => {
-    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function' && typeof File === 'function') {
+    if (typeof navigator !== 'undefined' &&
+        typeof navigator.share === 'function' &&
+        typeof navigator.canShare === 'function' &&
+        typeof File === 'function') {
       const file = new File([content], filename, { type: contentType });
       const payload = { files: [file], title: filename };
-      if (typeof navigator.canShare !== 'function' || navigator.canShare(payload)) {
+      let supportsFileSharing = false;
+      try {
+        supportsFileSharing = navigator.canShare({ files: payload.files });
+      } catch {
+        supportsFileSharing = false;
+      }
+      if (supportsFileSharing) {
         try {
           await navigator.share(payload);
           return 'shared';
