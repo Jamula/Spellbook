@@ -103,7 +103,7 @@ public sealed class ExternalDeckImportTests
         var payload = DeckProviderNormalizer.ParseJsonPayload("""
             {
               "name": "  Boros Angels  ",
-              "format": "Commander",
+              "format": "cOmMaNdEr",
               "cards": [
                 { "name": "Avacyn, Angel of Hope", "quantity": 1, "section": "Commanders", "categories": ["Finishers"], "hasPrintingDetails": true },
                 { "name": "Lightning Bolt", "quantity": 2, "section": "Mainboard" },
@@ -131,6 +131,12 @@ public sealed class ExternalDeckImportTests
         var overridden = DeckProviderNormalizer.Normalize(payload with { Format = null }, " Custom Title ");
         TestChecks.AreEqual("Custom Title", overridden.Deck.Name);
         TestChecks.AreEqual("Casual 60-card", overridden.Deck.Format);
+
+        var unsupported = DeckProviderNormalizer.Normalize(
+            new ExternalDeckPayload("Deck", [new ExternalDeckEntry("Lutri", 1, "Companion")], "Pioneer"));
+        TestChecks.AreEqual("Other", unsupported.Deck.Format);
+        TestChecks.Contains(unsupported.Warnings, w => w.Contains("Pioneer") && w.Contains("Other"));
+        TestChecks.Contains(unsupported.Warnings, w => w.Contains("Companion") && w.Contains("Main"));
     }
 
     [TestMethod]
@@ -204,6 +210,7 @@ public sealed class ExternalDeckImportTests
                 "/rate-zero" => Task.FromResult(CreateRateLimitedResponse(deltaSeconds: 0)),
                 "/rate-date" => Task.FromResult(CreateRateLimitedResponse(date: clock.GetUtcNow().AddSeconds(45))),
                 "/rate-past-date" => Task.FromResult(CreateRateLimitedResponse(date: clock.GetUtcNow().AddSeconds(-5))),
+                "/rate-stalled" => Task.FromResult(CreateRateLimitedResponseWithUnreadableBody()),
                 "/large" => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent(new string('x', 200), Encoding.UTF8, "application/json")
@@ -221,6 +228,9 @@ public sealed class ExternalDeckImportTests
         TestChecks.IsFalse(ok.Truncated);
         TestChecks.IsNull(captured!.Headers.Authorization);
         TestChecks.Contains(captured.Headers.Accept, h => h.MediaType == "application/json");
+        var fetchOptionsKey = new HttpRequestOptionsKey<Dictionary<string, object>>("WebAssemblyFetchOptions");
+        TestChecks.IsTrue(captured.Options.TryGetValue(fetchOptionsKey, out var fetchOptions)
+            && Equals(fetchOptions["redirect"], "error"));
 
         var redirect = await transport.GetAsync(new Uri("https://api.example.com/redirect"), 1024, TimeSpan.FromSeconds(5), CancellationToken.None);
         TestChecks.AreEqual(302, redirect.StatusCode);
@@ -238,6 +248,11 @@ public sealed class ExternalDeckImportTests
 
         var pastDate = await transport.GetAsync(new Uri("https://api.example.com/rate-past-date"), 1024, TimeSpan.FromSeconds(5), CancellationToken.None);
         TestChecks.AreEqual(TimeSpan.FromSeconds(1), pastDate.RetryAfter);
+
+        var stalled = await transport.GetAsync(new Uri("https://api.example.com/rate-stalled"), 1024, TimeSpan.FromSeconds(5), CancellationToken.None);
+        TestChecks.AreEqual(429, stalled.StatusCode);
+        TestChecks.AreEqual(TimeSpan.FromSeconds(12), stalled.RetryAfter);
+        TestChecks.IsNull(stalled.Body);
 
         var large = await transport.GetAsync(new Uri("https://api.example.com/large"), 100, TimeSpan.FromSeconds(5), CancellationToken.None);
         TestChecks.IsTrue(large.Truncated);
@@ -306,7 +321,7 @@ public sealed class ExternalDeckImportTests
         behavior = (_, _) => Task.FromResult(new DeckProviderHttpResponse(429, null, RetryAfter: TimeSpan.FromSeconds(500)));
         var limited = await service.FetchPreviewAsync(DeckProviderKind.Scryfall, ScryfallUuid);
         TestChecks.AreEqual(ExternalDeckImportErrorKind.RateLimited, limited.ErrorKind);
-        TestChecks.AreEqual(ExternalDeckImportService.MaxRateLimitCooldown, limited.RetryAfter);
+        TestChecks.AreEqual(TimeSpan.FromSeconds(500), limited.RetryAfter);
 
         var callsBeforeCooldownRetry = calls;
         var blockedDuringCooldown = await service.FetchPreviewAsync(DeckProviderKind.Scryfall, ScryfallUuid);
@@ -314,6 +329,9 @@ public sealed class ExternalDeckImportTests
         TestChecks.AreEqual(callsBeforeCooldownRetry, calls);
 
         clock.Advance(TimeSpan.FromSeconds(301));
+        var stillLimited = await service.FetchPreviewAsync(DeckProviderKind.Scryfall, ScryfallUuid);
+        TestChecks.AreEqual(TimeSpan.FromSeconds(199), stillLimited.RetryAfter);
+        clock.Advance(TimeSpan.FromSeconds(199));
 
         // 429 without Retry-After uses the default 30s cooldown; zero Retry-After clamps to 1s.
         behavior = (_, _) => Task.FromResult(new DeckProviderHttpResponse(429, null));
@@ -325,6 +343,22 @@ public sealed class ExternalDeckImportTests
         var minLimited = await service.FetchPreviewAsync(DeckProviderKind.Scryfall, ScryfallUuid);
         TestChecks.AreEqual(TimeSpan.FromSeconds(1), minLimited.RetryAfter);
         clock.Advance(TimeSpan.FromSeconds(2));
+
+        var extremeCalls = 0;
+        var extremeService = new ExternalDeckImportService(
+            new StubTransport((_, _) =>
+            {
+                extremeCalls++;
+                return Task.FromResult(new DeckProviderHttpResponse(429, null, RetryAfter: TimeSpan.MaxValue));
+            }),
+            [new StubProviderAdapter(DeckProviderKind.Scryfall, enabled: true)],
+            clock);
+        var extremeLimit = await extremeService.FetchPreviewAsync(DeckProviderKind.Scryfall, ScryfallUuid);
+        TestChecks.AreEqual(TimeSpan.MaxValue, extremeLimit.RetryAfter);
+        clock.Advance(TimeSpan.FromDays(1));
+        var extremeCooldown = await extremeService.FetchPreviewAsync(DeckProviderKind.Scryfall, ScryfallUuid);
+        TestChecks.AreEqual(TimeSpan.MaxValue - TimeSpan.FromDays(1), extremeCooldown.RetryAfter);
+        TestChecks.AreEqual(1, extremeCalls);
 
         // Redirect blocked.
         behavior = (_, _) => Task.FromResult(new DeckProviderHttpResponse(302, null, new Uri("https://other.example/deck")));
@@ -455,6 +489,39 @@ public sealed class ExternalDeckImportTests
         TestChecks.Empty(component.FindAll("ul[aria-label='Service deck preview']"));
     }
 
+    [TestMethod]
+    public async Task ComponentDiscardsPreviewWhenInputsChangeDuringFetch()
+    {
+        using var context = new BunitContext();
+        var pendingResponse = new TaskCompletionSource<DeckProviderHttpResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ExternalDeckImportService(
+            new StubTransport((_, _) => pendingResponse.Task),
+            [new StubProviderAdapter(DeckProviderKind.Scryfall, enabled: true)]);
+        context.Services.AddSingleton(service);
+
+        var component = context.Render<ExternalDeckImport>();
+        component.Find("[aria-label='Deck service']").Change(nameof(DeckProviderKind.Scryfall));
+        component.Find("[aria-label='Public deck URL or ID']").Change(ScryfallUuid);
+        component.Find("[aria-label='Optional deck name override']").Change("Old name");
+
+        var fetchTask = component.FindAll("button").Single(button => button.TextContent.Contains("Fetch deck preview"))
+            .ClickAsync();
+        component.Find("[aria-label='Public deck URL or ID']").Change($"https://scryfall.com/decks/{ScryfallUuid}");
+        component.Find("[aria-label='Deck service']").Change(nameof(DeckProviderKind.Archidekt));
+        component.Find("[aria-label='Optional deck name override']").Change("New name");
+
+        pendingResponse.SetResult(new DeckProviderHttpResponse(200, """
+            {
+              "name": "Old provider deck",
+              "cards": [{ "name": "Plains", "quantity": 1 }]
+            }
+            """));
+        await fetchTask;
+
+        TestChecks.DoesNotContain("Review:", component.Markup);
+        TestChecks.DoesNotContain("Old name", component.Markup);
+    }
+
     private static AngleSharp.Dom.IElement Button<T>(IRenderedComponent<T> component, string text)
         where T : IComponent =>
         component.FindAll("button").Single(b => b.TextContent == text);
@@ -473,6 +540,19 @@ public sealed class ExternalDeckImportTests
             ? new RetryConditionHeaderValue(TimeSpan.FromSeconds(deltaSeconds.Value))
             : new RetryConditionHeaderValue(date!.Value);
         return response;
+    }
+
+    private static HttpResponseMessage CreateRateLimitedResponseWithUnreadableBody()
+    {
+        var response = CreateRateLimitedResponse(deltaSeconds: 12);
+        response.Content = new StreamContent(new ThrowOnReadStream());
+        return response;
+    }
+
+    private sealed class ThrowOnReadStream : MemoryStream
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            ValueTask.FromException<int>(new InvalidOperationException("The response body must not be read."));
     }
 
     private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)

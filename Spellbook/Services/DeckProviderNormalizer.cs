@@ -21,6 +21,16 @@ public static class DeckProviderNormalizer
         ["considering"] = "Maybeboard"
     };
 
+    private static readonly Dictionary<string, string> Formats = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Casual 60-card"] = "Casual 60-card",
+        ["Two-Headed Giant"] = "Two-Headed Giant",
+        ["Standard"] = "Standard",
+        ["Modern"] = "Modern",
+        ["Commander"] = "Commander",
+        ["Other"] = "Other"
+    };
+
     public static DeckListImport Normalize(ExternalDeckPayload payload, string? deckNameOverride = null)
     {
         var chosenName = string.IsNullOrWhiteSpace(deckNameOverride) ? payload.Name : deckNameOverride;
@@ -30,14 +40,29 @@ public static class DeckProviderNormalizer
             throw new InvalidDataException("Imported deck name must be 1–160 characters without control characters.");
         }
 
-        var format = string.IsNullOrWhiteSpace(payload.Format) ? "Casual 60-card" : payload.Format.Trim();
-        if (format.Length > 80 || format.Any(char.IsControl))
+        var warnings = new HashSet<string>();
+        var providedFormat = string.IsNullOrWhiteSpace(payload.Format) ? null : payload.Format.Trim();
+        if (providedFormat is { Length: > 80 } || providedFormat?.Any(char.IsControl) is true)
         {
             throw new InvalidDataException("Imported deck format must be 1–80 characters without control characters.");
         }
 
+        string format;
+        if (providedFormat is null)
+        {
+            format = "Casual 60-card";
+        }
+        else if (Formats.TryGetValue(providedFormat, out var canonicalFormat))
+        {
+            format = canonicalFormat;
+        }
+        else
+        {
+            format = "Other";
+            warnings.Add($"Provider format '{providedFormat}' is not supported by Spellbook and was saved as Other; review the format before saving.");
+        }
+
         var deck = new Deck { Name = trimmedName, Format = format };
-        var warnings = new HashSet<string>();
 
         foreach (var entry in payload.Cards)
         {
@@ -191,8 +216,9 @@ public static class DeckProviderNormalizer
     {
         var recognized = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var sawUnsupported = false;
+        string? unsupportedSection = null;
 
-        void Inspect(string? label)
+        void Inspect(string? label, bool isSection)
         {
             if (string.IsNullOrWhiteSpace(label))
             {
@@ -206,16 +232,23 @@ public static class DeckProviderNormalizer
             }
             else
             {
-                sawUnsupported = true;
+                if (isSection)
+                {
+                    unsupportedSection = trimmed;
+                }
+                else
+                {
+                    sawUnsupported = true;
+                }
             }
         }
 
-        Inspect(entry.Section);
+        Inspect(entry.Section, true);
         if (entry.Categories is not null)
         {
             foreach (var category in entry.Categories)
             {
-                Inspect(category);
+                Inspect(category, false);
             }
         }
 
@@ -224,12 +257,18 @@ public static class DeckProviderNormalizer
             throw new InvalidDataException($"Card '{entry.Name.Trim()}' has conflicting board categories.");
         }
 
+        var resolvedSection = recognized.FirstOrDefault() ?? "Main";
+        if (unsupportedSection is not null)
+        {
+            warnings.Add($"Unrecognized section '{unsupportedSection}' was imported as {resolvedSection}; review the affected cards before saving.");
+        }
+
         if (sawUnsupported)
         {
             warnings.Add("Non-board categories and tags are omitted; review the imported cards and zones.");
         }
 
-        return recognized.FirstOrDefault() ?? "Main";
+        return resolvedSection;
     }
 
     private static bool TryGetRequiredString(JsonElement element, string propertyName, out string value)

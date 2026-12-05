@@ -20,6 +20,7 @@ public sealed class HttpDeckProviderTransport(HttpClient httpClient, TimeProvide
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         request.SetBrowserRequestMode(BrowserRequestMode.Cors);
         request.SetBrowserRequestCredentials(BrowserRequestCredentials.Omit);
+        request.SetBrowserRequestOption("redirect", "error");
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(timeout);
@@ -35,6 +36,11 @@ public sealed class HttpDeckProviderTransport(HttpClient httpClient, TimeProvide
         if (statusCode is >= 300 and < 400)
         {
             return new DeckProviderHttpResponse(statusCode, null, response.Headers.Location, retryAfter);
+        }
+
+        if (statusCode is < 200 or >= 300)
+        {
+            return new DeckProviderHttpResponse(statusCode, null, RetryAfter: retryAfter);
         }
 
         await using var stream = await response.Content.ReadAsStreamAsync(timeoutCts.Token);
@@ -79,11 +85,9 @@ public sealed class ExternalDeckImportService
     public const int MaxResponseBytes = 2_000_000;
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(10);
     public static readonly TimeSpan DefaultRateLimitCooldown = TimeSpan.FromSeconds(30);
-    public static readonly TimeSpan MaxRateLimitCooldown = TimeSpan.FromSeconds(300);
-
     private readonly IDeckProviderTransport transport;
     private readonly Dictionary<DeckProviderKind, IDeckProviderAdapter> adapters;
-    private readonly Dictionary<DeckProviderKind, DateTimeOffset> rateLimitedUntil = new();
+    private readonly Dictionary<DeckProviderKind, (DateTimeOffset StartedAt, TimeSpan Duration)> rateLimitCooldowns = new();
     private readonly TimeProvider clock;
 
     public ExternalDeckImportService(
@@ -136,13 +140,19 @@ public sealed class ExternalDeckImportService
         }
 
         var now = clock.GetUtcNow();
-        if (rateLimitedUntil.TryGetValue(provider, out var until) && until > now)
+        if (rateLimitCooldowns.TryGetValue(provider, out var cooldown))
         {
-            var remaining = until - now;
-            return Failure(
-                ExternalDeckImportErrorKind.RateLimited,
-                $"{descriptor.DisplayName} rate limit is active. Wait {Math.Ceiling(remaining.TotalSeconds)} seconds before retrying, or paste a deck list instead.",
-                remaining);
+            var elapsed = now > cooldown.StartedAt ? now - cooldown.StartedAt : TimeSpan.Zero;
+            var remaining = elapsed < cooldown.Duration ? cooldown.Duration - elapsed : TimeSpan.Zero;
+            if (remaining > TimeSpan.Zero)
+            {
+                return Failure(
+                    ExternalDeckImportErrorKind.RateLimited,
+                    $"{descriptor.DisplayName} rate limit is active. Wait {Math.Ceiling(remaining.TotalSeconds)} seconds before retrying, or paste a deck list instead.",
+                    remaining);
+            }
+
+            rateLimitCooldowns.Remove(provider);
         }
 
         var endpoint = adapter.BuildEndpoint(reference!);
@@ -192,7 +202,7 @@ public sealed class ExternalDeckImportService
         if (response.StatusCode == 429)
         {
             var wait = ClampCooldown(response.RetryAfter ?? DefaultRateLimitCooldown);
-            rateLimitedUntil[provider] = clock.GetUtcNow() + wait;
+            rateLimitCooldowns[provider] = (clock.GetUtcNow(), wait);
             return Failure(
                 ExternalDeckImportErrorKind.RateLimited,
                 $"{descriptor.DisplayName} rate-limited this request. Wait {Math.Ceiling(wait.TotalSeconds)} seconds before retrying, or paste an exported deck list.",
@@ -229,12 +239,7 @@ public sealed class ExternalDeckImportService
 
     private static TimeSpan ClampCooldown(TimeSpan value)
     {
-        if (value < TimeSpan.FromSeconds(1))
-        {
-            return TimeSpan.FromSeconds(1);
-        }
-
-        return value > MaxRateLimitCooldown ? MaxRateLimitCooldown : value;
+        return value < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : value;
     }
 
     private static ExternalDeckImportResult Failure(

@@ -65,6 +65,7 @@
     private bool fetching;
     private bool confirmed;
     private DeckListImport? preview;
+    private long previewGeneration;
 
     private ExternalDeckImportService ImportService =>
         service ??= Services.GetService<ExternalDeckImportService>() ?? ExternalDeckImportService.CreateDefault();
@@ -76,6 +77,7 @@
 
     private void ClearPreview()
     {
+        previewGeneration++;
         preview = null;
         confirmed = false;
         message = "";
@@ -84,10 +86,19 @@
     private async Task FetchPreviewAsync()
     {
         ClearPreview();
+        var requestGeneration = previewGeneration;
         fetching = true;
         try
         {
-            var result = await ImportService.FetchPreviewAsync(selectedProvider, deckReference, deckNameOverride);
+            var result = await ImportService.FetchPreviewAsync(
+                selectedProvider,
+                deckReference,
+                deckNameOverride);
+            if (requestGeneration != previewGeneration)
+            {
+                return;
+            }
+
             if (result.Succeeded)
             {
                 preview = result.Import;
