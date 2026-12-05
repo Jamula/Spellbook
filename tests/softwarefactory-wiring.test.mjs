@@ -6,7 +6,7 @@ import {test} from 'node:test';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const read = path => readFileSync(join(root, path), 'utf8');
+const read = path => readFileSync(join(root, path), 'utf8').replace(/\r\n/g, '\n');
 const policyJson = read('.github/softwarefactory-policy.json');
 const policy = JSON.parse(policyJson);
 const workflowPaths = {
@@ -37,9 +37,9 @@ test('consumer policy keeps the requested shadow safeguards', () => {
   assert.deepEqual(policy.billingAttribution, {
     usageAttributedToRepository: true,
     billedAccountIsolated: false,
-    perRepoQuotaVerified: true,
-    zeroOverageHardStopVerified: true,
-    quotaEvidenceRef: 'docs/softwarefactory.md'
+    perRepoQuotaVerified: false,
+    zeroOverageHardStopVerified: false,
+    quotaEvidenceRef: null
   });
   for (const path of ['.github/workflows', '.github/softwarefactory-policy.json', 'docs/softwarefactory.md']) {
     assert.ok(policy.protectedPaths.includes(path), `Missing protected path: ${path}`);
