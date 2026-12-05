@@ -30,9 +30,9 @@
   "billingAttribution": {
     "usageAttributedToRepository": true,
     "billedAccountIsolated": false,
-    "perRepoQuotaVerified": true,
-    "zeroOverageHardStopVerified": true,
-    "quotaEvidenceRef": "docs/softwarefactory.md"
+    "perRepoQuotaVerified": false,
+    "zeroOverageHardStopVerified": false,
+    "quotaEvidenceRef": null
   },
   "checks": [
     {
