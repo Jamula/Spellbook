@@ -208,6 +208,8 @@ jobs:
         run: node --test tests/feedback-worker.test.mjs
       - name: Test OIDC authorization and per-user isolation boundary
         run: node --test tests/auth-boundary.test.mjs
+      - name: Test private deck storage security boundary
+        run: node --test tests/deck-storage-boundary.test.mjs
       - name: Test Scryfall substring search
         run: node --test tests/scryfall-search.test.mjs
       - name: Test with Cobertura coverage
