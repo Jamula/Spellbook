@@ -114,4 +114,6 @@ test('keyboard-active suggestion scrolls up within its list without moving the p
 test('suggestion panel has a viewport-bounded vertical scroll area', async () => {
   const css = await readFile(new URL('../Spellbook/wwwroot/css/app.css', import.meta.url), 'utf8');
   assert.match(css, /\.card-suggestions\{[^}]*max-height:min\(280px,40vh\)[^}]*overflow-y:auto/);
+  assert.match(css, /\.card-suggestions::-webkit-scrollbar-thumb\{[^}]*background:/);
+  assert.match(css, /\.card-suggestion\[aria-selected="true"\]\{[^}]*outline:/);
 });
