@@ -524,6 +524,85 @@ public sealed class DeckEditorTests
     }
 
     [TestMethod]
+    public void ListAndVisualModesPreserveUnsavedEditsExposePressedStateAndFallBackOnFailedImages()
+    {
+        var deck = new Deck
+        {
+            Name = "Visual acceptance deck",
+            Cards =
+            [
+                new DeckCard
+                {
+                    Name = "Avacyn, Angel of Hope",
+                    Quantity = 2,
+                    Section = "Main",
+                    Details = new CardDetails
+                    {
+                        ManaCost = "{5}{W}{W}{W}",
+                        ImageUrl = "https://cards.scryfall.io/small/front/a/b/avacyn.jpg"
+                    }
+                },
+                new DeckCard
+                {
+                    Name = "Path to Exile",
+                    Quantity = 3,
+                    Section = "Sideboard"
+                }
+            ]
+        };
+        using var context = CreateContext(JsonSerializer.Serialize(new[] { deck }));
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => TestChecks.Contains("Avacyn, Angel of Hope", page.Markup));
+
+        var listButton = Button(page, "List");
+        var visualButton = Button(page, "Visual");
+        TestChecks.AreEqual("button", listButton.GetAttribute("type"));
+        TestChecks.AreEqual("button", visualButton.GetAttribute("type"));
+        TestChecks.AreEqual("false", listButton.GetAttribute("aria-pressed"));
+        TestChecks.AreEqual("true", visualButton.GetAttribute("aria-pressed"));
+
+        var cardImage = TestChecks.Single(page.FindAll("img.visual-card-art"));
+        TestChecks.AreEqual("Card image for Avacyn, Angel of Hope", cardImage.GetAttribute("alt"));
+        TestChecks.AreEqual("https://cards.scryfall.io/small/front/a/b/avacyn.jpg", cardImage.GetAttribute("src"));
+        TestChecks.AreEqual("no-referrer", cardImage.GetAttribute("referrerpolicy"));
+        TestChecks.Single(page.FindAll(".visual-card-fallback"));
+        TestChecks.Contains("Sideboard", page.Markup);
+
+        page.Find("[aria-label='Card name']").Change("Sol Ring");
+        page.Find("button[aria-label='Edit card name for Avacyn, Angel of Hope']").Click();
+        page.Find("input[aria-label='New card name for Avacyn, Angel of Hope']").Input("Unsaved draft name");
+
+        Button(page, "List").Click();
+        TestChecks.AreEqual("true", Button(page, "List").GetAttribute("aria-pressed"));
+        TestChecks.AreEqual("false", Button(page, "Visual").GetAttribute("aria-pressed"));
+        TestChecks.Contains("list-mode", page.Find(".card-rows").GetAttribute("class") ?? "");
+        TestChecks.Empty(page.FindAll(".visual-card-art"));
+        TestChecks.AreEqual("Sol Ring", page.Find("[aria-label='Card name']").GetAttribute("value"));
+        TestChecks.AreEqual("Unsaved draft name", page.Find("input[aria-label='New card name for Avacyn, Angel of Hope']").GetAttribute("value"));
+        TestChecks.Contains("Path to Exile", page.Markup);
+        TestChecks.Contains("Sideboard", page.Markup);
+        TestChecks.AreEqual(["2", "3"], page.FindAll(".card-row strong[aria-label='Quantity']").Select(el => el.TextContent));
+
+        Button(page, "Visual").Click();
+        TestChecks.AreEqual("false", Button(page, "List").GetAttribute("aria-pressed"));
+        TestChecks.AreEqual("true", Button(page, "Visual").GetAttribute("aria-pressed"));
+        TestChecks.Contains("visual-mode", page.Find(".card-rows").GetAttribute("class") ?? "");
+        TestChecks.AreEqual("Sol Ring", page.Find("[aria-label='Card name']").GetAttribute("value"));
+        TestChecks.AreEqual("Unsaved draft name", page.Find("input[aria-label='New card name for Avacyn, Angel of Hope']").GetAttribute("value"));
+
+        page.Find("img.visual-card-art").Error();
+        TestChecks.Empty(page.FindAll("img.visual-card-art"));
+        TestChecks.AreEqual(2, page.FindAll(".visual-card-fallback").Count);
+        TestChecks.AreEqual("Unsaved draft name", page.Find("input[aria-label='New card name for Avacyn, Angel of Hope']").GetAttribute("value"));
+        TestChecks.AreEqual(["2", "3"], page.FindAll(".card-row strong[aria-label='Quantity']").Select(el => el.TextContent));
+
+        Button(page, "List").Click();
+        Button(page, "Visual").Click();
+        TestChecks.Empty(page.FindAll("img.visual-card-art"));
+        TestChecks.AreEqual(2, page.FindAll(".visual-card-fallback").Count);
+    }
+
+    [TestMethod]
     public void AddingSuggestedExistingCardMergesItsManaAndImageMetadata()
     {
         var deck = new Deck { Name = "Test deck", Cards = [new DeckCard { Name = "Island", Quantity = 2 }] };

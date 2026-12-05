@@ -1,8 +1,10 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { webkit, devices } from 'playwright';
 
 const origin = process.env.SPELLBOOK_TEST_ORIGIN ?? 'http://127.0.0.1:4173';
+const sampleCardImagePng = readFileSync('Spellbook/wwwroot/icons/spellbook-192.png');
 const browser = await webkit.launch({ headless: true });
 after(async () => browser.close());
 
@@ -77,7 +79,11 @@ test('iPhone WebKit creates a deck, edits a card and persists after reload', asy
         body: JSON.stringify(url.pathname === '/cards/named' ? card : { object: 'list', data: [card] })
       });
     });
-    await page.route('https://cards.scryfall.io/**', route => route.abort());
+    await page.route('https://cards.scryfall.io/**', route => route.fulfill({
+      status: 200,
+      contentType: 'image/png',
+      body: sampleCardImagePng
+    }));
     await openAppReady(page);
     await page.getByRole('button', { name: 'Create deck' }).waitFor({ timeout: 30000 });
     await page.getByRole('textbox', { name: 'New deck name' }).fill('WebKit smoke deck');
@@ -87,7 +93,12 @@ test('iPhone WebKit creates a deck, edits a card and persists after reload', asy
     await page.getByRole('option', { name: 'Avacyn, Angel of Hope' }).click();
     await page.getByRole('button', { name: 'Add', exact: true }).click();
     await page.getByText('Avacyn, Angel of Hope', { exact: true }).first().waitFor();
-    await page.getByRole('img', { name: 'Card image for Avacyn, Angel of Hope' }).waitFor();
+    const avacynImg = page.getByRole('img', { name: 'Card image for Avacyn, Angel of Hope' });
+    await avacynImg.waitFor();
+    await page.waitForFunction(() => {
+      const img = document.querySelector('img.visual-card-art');
+      return Boolean(img && img.complete && img.naturalWidth > 0);
+    });
     assert.equal(await page.locator('.mana-symbol').count(), 4);
     await page.getByRole('button', { name: 'List', exact: true }).click();
     await page.locator('.card-rows.list-mode').waitFor();
@@ -360,3 +371,182 @@ test('iPhone WebKit scrolls a long autocomplete list and selects the last result
     await page.locator('.card-row').getByText('Test Angel 10', { exact: true }).waitFor();
   } finally { await context.close(); }
 });
+
+for (const profile of [
+  { name: 'iPhone', options: { ...devices['iPhone 13'] } },
+  { name: 'desktop', options: { viewport: { width: 1280, height: 800 } } }
+]) {
+  test(`${profile.name} WebKit toggles list and visual modes with inline images, fallback rows, unsaved edits, and scroll context`, async () => {
+    const context = await browser.newContext({ ...profile.options, baseURL: origin });
+    const page = await context.newPage();
+    const deckId = '11111111-2222-3333-4444-555555555555';
+    const deck = {
+      id: deckId,
+      name: `Visual mode ${profile.name} deck`,
+      format: 'Modern',
+      cards: [
+        {
+          name: 'Avacyn, Angel of Hope',
+          quantity: 2,
+          section: 'Main',
+          details: {
+            manaCost: '{5}{W}{W}{W}',
+            manaValue: 8,
+            typeLine: 'Legendary Creature — Angel',
+            colors: 'W',
+            imageUrl: 'https://cards.scryfall.io/small/front/a/b/avacyn.jpg'
+          }
+        },
+        {
+          name: 'Broken Art Angel',
+          quantity: 1,
+          section: 'Main',
+          details: {
+            manaCost: '{3}{W}',
+            manaValue: 4,
+            typeLine: 'Creature — Angel',
+            colors: 'W',
+            imageUrl: 'https://cards.scryfall.io/small/front/b/r/missing.jpg'
+          }
+        },
+        {
+          name: 'Path to Exile',
+          quantity: 3,
+          section: 'Sideboard'
+        },
+        ...Array.from({ length: 12 }, (_, i) => ({
+          name: `Plains Variant ${String(i + 1).padStart(2, '0')}`,
+          quantity: 4,
+          section: 'Main'
+        }))
+      ]
+    };
+    const unexpectedExternalRequests = [];
+    try {
+      await page.addInitScript(serialized => {
+        localStorage.setItem('spellbook.decks.v1', serialized);
+      }, JSON.stringify([deck]));
+      await page.route('https://**/*', route => {
+        const request = route.request();
+        const url = request.url();
+        if (request.method() === 'GET' && url === 'https://cards.scryfall.io/small/front/a/b/avacyn.jpg') {
+          return route.fulfill({
+            status: 200,
+            contentType: 'image/png',
+            body: sampleCardImagePng
+          });
+        }
+        if (request.method() === 'GET' && url === 'https://cards.scryfall.io/small/front/b/r/missing.jpg') {
+          return route.fulfill({ status: 404, body: 'Not found' });
+        }
+        if (request.method() === 'GET' && url.startsWith('https://api.scryfall.com/cards/search?')) {
+          assert.equal(url.includes('Plains'), false, 'deck contents must not be sent to Scryfall');
+          return route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ object: 'list', data: [] })
+          });
+        }
+        unexpectedExternalRequests.push(`${request.method()} ${url}`);
+        return route.abort();
+      });
+
+      await openAppReady(page);
+      const openDeck = page.getByRole('button', { name: new RegExp(`^Open deck ${deck.name}`) });
+      await openDeck.waitFor({ timeout: 30000 });
+      await openDeck.click();
+      await page.getByRole('heading', { name: deck.name, level: 1 }).waitFor({ timeout: 30000 });
+      const visualButton = page.getByRole('button', { name: 'Visual', exact: true });
+      const listButton = page.getByRole('button', { name: 'List', exact: true });
+      await visualButton.waitFor({ timeout: 30000 });
+
+      assert.equal(await visualButton.getAttribute('aria-pressed'), 'true');
+      assert.equal(await listButton.getAttribute('aria-pressed'), 'false');
+      await page.locator('.card-rows.visual-mode').waitFor();
+
+      // Inline card-face image loads cleanly inside the editor.
+      await page.waitForFunction(() => {
+        const img = document.querySelector('img.visual-card-art[alt="Card image for Avacyn, Angel of Hope"]');
+        return Boolean(img && img.complete && img.naturalWidth > 0);
+      });
+
+      // Failed remote image falls back to a readable card row instead of staying broken.
+      await page.waitForFunction(() =>
+        document.querySelectorAll('img.visual-card-art').length === 1);
+      const brokenCard = page.locator('.card-row').filter({ hasText: 'Broken Art Angel' });
+      assert.equal(await brokenCard.locator('.visual-card-fallback').count(), 1);
+      assert.equal(await brokenCard.locator('img').count(), 0);
+      assert.equal(await brokenCard.locator('strong[aria-label="Quantity"]').textContent(), '1');
+      assert.equal(await brokenCard.locator('small').textContent(), 'Main');
+
+      // Missing image URL renders the fallback card row with name, quantity, and section.
+      const missingCard = page.locator('.card-row').filter({ hasText: 'Path to Exile' });
+      assert.equal(await missingCard.locator('.visual-card-fallback').count(), 1);
+      assert.equal(await missingCard.locator('strong[aria-label="Quantity"]').textContent(), '3');
+      assert.equal(await missingCard.locator('small').textContent(), 'Sideboard');
+
+      // Prepare unsaved edits and scroll context before toggling modes.
+      const addInput = page.getByRole('combobox', { name: 'Card name' });
+      await addInput.fill('Unsaved Sol Ring');
+      await page.getByRole('button', { name: 'Edit card name for Avacyn, Angel of Hope' }).click();
+      const renameInput = page.getByRole('textbox', { name: 'New card name for Avacyn, Angel of Hope' });
+      await renameInput.fill('Unsaved Avacyn Draft');
+
+      const controls = page.locator('.card-display-controls');
+      await controls.scrollIntoViewIfNeeded();
+      await page.evaluate(() => {
+        const el = document.querySelector('.card-display-controls');
+        if (el) window.scrollTo(0, Math.max(120, el.getBoundingClientRect().top + window.scrollY - 24));
+      });
+      const scrollBeforeList = await page.evaluate(() => window.scrollY);
+      assert.ok(scrollBeforeList >= 120, `expected scrolled viewport before toggle, got ${scrollBeforeList}`);
+
+      await listButton.click();
+      await page.locator('.card-rows.list-mode').waitFor();
+      assert.equal(await listButton.getAttribute('aria-pressed'), 'true');
+      assert.equal(await visualButton.getAttribute('aria-pressed'), 'false');
+      assert.equal(await page.locator('.visual-card-art').count(), 0);
+      assert.equal(await addInput.inputValue(), 'Unsaved Sol Ring');
+      assert.equal(await renameInput.inputValue(), 'Unsaved Avacyn Draft');
+      assert.equal(await missingCard.locator('small').textContent(), 'Sideboard');
+      assert.equal(await missingCard.locator('strong[aria-label="Quantity"]').textContent(), '3');
+
+      const scrollAfterList = await page.evaluate(() => ({
+        y: window.scrollY,
+        controlsTop: document.querySelector('.card-display-controls')?.getBoundingClientRect().top ?? -1,
+        overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth
+      }));
+      assert.ok(Math.abs(scrollAfterList.y - scrollBeforeList) <= 40,
+        `expected scrollY near ${scrollBeforeList} in list mode, got ${scrollAfterList.y}`);
+      assert.ok(scrollAfterList.controlsTop >= -4 && scrollAfterList.controlsTop <= 200,
+        `expected mode controls in view in list mode, got top=${scrollAfterList.controlsTop}`);
+      assert.ok(scrollAfterList.overflowX <= 1, `unexpected horizontal overflow in list mode: ${scrollAfterList.overflowX}px`);
+
+      await visualButton.click();
+      await page.locator('.card-rows.visual-mode').waitFor();
+      assert.equal(await visualButton.getAttribute('aria-pressed'), 'true');
+      assert.equal(await listButton.getAttribute('aria-pressed'), 'false');
+      await page.waitForFunction(() => {
+        const img = document.querySelector('img.visual-card-art[alt="Card image for Avacyn, Angel of Hope"]');
+        return Boolean(img && img.complete && img.naturalWidth > 0);
+      });
+      assert.equal(await page.locator('img.visual-card-art').count(), 1);
+      assert.equal(await addInput.inputValue(), 'Unsaved Sol Ring');
+      assert.equal(await renameInput.inputValue(), 'Unsaved Avacyn Draft');
+
+      const scrollAfterVisual = await page.evaluate(() => ({
+        y: window.scrollY,
+        controlsTop: document.querySelector('.card-display-controls')?.getBoundingClientRect().top ?? -1,
+        overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth
+      }));
+      assert.ok(Math.abs(scrollAfterVisual.y - scrollBeforeList) <= 40,
+        `expected scrollY near ${scrollBeforeList} in visual mode, got ${scrollAfterVisual.y}`);
+      assert.ok(scrollAfterVisual.controlsTop >= -4 && scrollAfterVisual.controlsTop <= 200,
+        `expected mode controls in view in visual mode, got top=${scrollAfterVisual.controlsTop}`);
+      assert.ok(scrollAfterVisual.overflowX <= 1, `unexpected horizontal overflow in visual mode: ${scrollAfterVisual.overflowX}px`);
+      assert.deepEqual(unexpectedExternalRequests, []);
+    } finally {
+      await context.close();
+    }
+  });
+}
