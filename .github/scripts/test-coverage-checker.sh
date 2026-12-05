@@ -55,6 +55,11 @@ run_raw_case malformed-xml 1 "$tmp/malformed.xml" --require-branch
 printf '<coverage lines-valid="100" lines-covered="97" branches-valid="100" branches-covered="90"><sources><source>.</source></sources><packages><package><classes><class filename="../outside.cs"/></classes></package></packages></coverage>' > "$tmp/missing-source.xml"
 run_raw_case missing-source 1 "$tmp/missing-source.xml" --require-branch
 : > "$tmp/outside.cs"
-printf '<coverage lines-valid="100" lines-covered="97" branches-valid="100" branches-covered="90"><sources><source>.</source></sources><packages><package><classes><class filename="%s"/></classes></package></packages></coverage>' "$tmp/outside.cs" > "$tmp/outside-source.xml"
+if command -v cygpath >/dev/null 2>&1; then
+  outside_source=$(cygpath -m "$tmp/outside.cs")
+else
+  outside_source="$tmp/outside.cs"
+fi
+printf '<coverage lines-valid="100" lines-covered="97" branches-valid="100" branches-covered="90"><sources><source>.</source></sources><packages><package><classes><class filename="%s"/></classes></package></packages></coverage>' "$outside_source" > "$tmp/outside-source.xml"
 run_raw_case existing-outside-source 1 "$tmp/outside-source.xml" --require-branch
 run_raw_case invalid-flag 2 "$tmp/boundary.xml" --unknown-flag
