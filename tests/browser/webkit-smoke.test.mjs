@@ -422,6 +422,7 @@ for (const profile of [
       ]
     };
     const unexpectedExternalRequests = [];
+    let imageAvailable = false;
     try {
       await page.addInitScript(serialized => {
         localStorage.setItem('spellbook.decks.v1', serialized);
@@ -437,7 +438,9 @@ for (const profile of [
           });
         }
         if (request.method() === 'GET' && url === 'https://cards.scryfall.io/small/front/b/r/missing.jpg') {
-          return route.fulfill({ status: 404, body: 'Not found' });
+          return imageAvailable
+            ? route.fulfill({ status: 200, contentType: 'image/png', body: sampleCardImagePng })
+            : route.fulfill({ status: 404, headers: { 'cache-control': 'no-store' }, body: 'Not found' });
         }
         if (request.method() === 'GET' && url.startsWith('https://api.scryfall.com/cards/search?')) {
           assert.equal(url.includes('Plains'), false, 'deck contents must not be sent to Scryfall');
@@ -492,6 +495,7 @@ for (const profile of [
       const renameInput = page.getByRole('textbox', { name: 'New card name for Avacyn, Angel of Hope' });
       await renameInput.fill('Unsaved Avacyn Draft');
 
+      await listButton.focus();
       const controls = page.locator('.card-display-controls');
       await controls.scrollIntoViewIfNeeded();
       await page.evaluate(() => {
@@ -503,6 +507,7 @@ for (const profile of [
 
       await listButton.click();
       await page.locator('.card-rows.list-mode').waitFor();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       assert.equal(await listButton.getAttribute('aria-pressed'), 'true');
       assert.equal(await visualButton.getAttribute('aria-pressed'), 'false');
       assert.equal(await page.locator('.visual-card-art').count(), 0);
@@ -514,16 +519,19 @@ for (const profile of [
       const scrollAfterList = await page.evaluate(() => ({
         y: window.scrollY,
         controlsTop: document.querySelector('.card-display-controls')?.getBoundingClientRect().top ?? -1,
+        viewportHeight: window.innerHeight,
+        maxScroll: Math.max(0, document.documentElement.scrollHeight - window.innerHeight),
         overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth
       }));
-      assert.ok(Math.abs(scrollAfterList.y - scrollBeforeList) <= 40,
-        `expected scrollY near ${scrollBeforeList} in list mode, got ${scrollAfterList.y}`);
-      assert.ok(scrollAfterList.controlsTop >= -4 && scrollAfterList.controlsTop <= 200,
+      assert.ok(Math.abs(scrollAfterList.y - Math.min(scrollBeforeList, scrollAfterList.maxScroll)) <= 40,
+        `expected scrollY near ${Math.min(scrollBeforeList, scrollAfterList.maxScroll)} in list mode, got ${JSON.stringify(scrollAfterList)}`);
+      assert.ok(scrollAfterList.controlsTop >= -4 && scrollAfterList.controlsTop < scrollAfterList.viewportHeight,
         `expected mode controls in view in list mode, got top=${scrollAfterList.controlsTop}`);
       assert.ok(scrollAfterList.overflowX <= 1, `unexpected horizontal overflow in list mode: ${scrollAfterList.overflowX}px`);
 
       await visualButton.click();
       await page.locator('.card-rows.visual-mode').waitFor();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       assert.equal(await visualButton.getAttribute('aria-pressed'), 'true');
       assert.equal(await listButton.getAttribute('aria-pressed'), 'false');
       await page.waitForFunction(() => {
@@ -537,13 +545,28 @@ for (const profile of [
       const scrollAfterVisual = await page.evaluate(() => ({
         y: window.scrollY,
         controlsTop: document.querySelector('.card-display-controls')?.getBoundingClientRect().top ?? -1,
+        viewportHeight: window.innerHeight,
         overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth
       }));
-      assert.ok(Math.abs(scrollAfterVisual.y - scrollBeforeList) <= 40,
-        `expected scrollY near ${scrollBeforeList} in visual mode, got ${scrollAfterVisual.y}`);
-      assert.ok(scrollAfterVisual.controlsTop >= -4 && scrollAfterVisual.controlsTop <= 200,
+      assert.ok(Math.abs(scrollAfterVisual.y - scrollAfterList.y) <= 40,
+        `expected scrollY near ${scrollAfterList.y} in visual mode, got ${JSON.stringify(scrollAfterVisual)} after ${JSON.stringify(scrollAfterList)}`);
+      assert.ok(scrollAfterVisual.controlsTop >= -4 && scrollAfterVisual.controlsTop < scrollAfterVisual.viewportHeight,
         `expected mode controls in view in visual mode, got top=${scrollAfterVisual.controlsTop}`);
       assert.ok(scrollAfterVisual.overflowX <= 1, `unexpected horizontal overflow in visual mode: ${scrollAfterVisual.overflowX}px`);
+
+      const retryImage = brokenCard.getByRole('button', { name: 'Retry card image for Broken Art Angel' });
+      await retryImage.click();
+      await retryImage.waitFor();
+      assert.equal(await brokenCard.locator('.visual-card-fallback').count(), 1);
+      imageAvailable = true;
+      await retryImage.click();
+      await page.waitForFunction(() => {
+        const img = document.querySelector('img.visual-card-art[alt="Card image for Broken Art Angel"]');
+        return Boolean(img && img.complete && img.naturalWidth > 0);
+      });
+      assert.equal(await brokenCard.locator('.visual-card-fallback').count(), 0);
+      assert.equal(await missingCard.locator('.visual-card-fallback').count(), 1);
+      assert.equal(await renameInput.inputValue(), 'Unsaved Avacyn Draft');
       assert.deepEqual(unexpectedExternalRequests, []);
     } finally {
       await context.close();

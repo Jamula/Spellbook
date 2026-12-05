@@ -600,6 +600,15 @@ public sealed class DeckEditorTests
         Button(page, "Visual").Click();
         TestChecks.Empty(page.FindAll("img.visual-card-art"));
         TestChecks.AreEqual(2, page.FindAll(".visual-card-fallback").Count);
+        page.Find("button[aria-label='Retry card image for Avacyn, Angel of Hope']").Click();
+        TestChecks.AreEqual("https://cards.scryfall.io/small/front/a/b/avacyn.jpg", page.Find("img.visual-card-art").GetAttribute("src"));
+        TestChecks.Single(page.FindAll(".visual-card-fallback"));
+        TestChecks.Empty(page.FindAll("button[aria-label^='Retry card image']"));
+        page.Find("img.visual-card-art").Error();
+        TestChecks.AreEqual(2, page.FindAll(".visual-card-fallback").Count);
+        page.Find("button[aria-label='Retry card image for Avacyn, Angel of Hope']").Click();
+        TestChecks.Single(page.FindAll("img.visual-card-art"));
+        TestChecks.AreEqual("Unsaved draft name", page.Find("input[aria-label='New card name for Avacyn, Angel of Hope']").GetAttribute("value"));
     }
 
     [TestMethod]

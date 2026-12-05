@@ -65,6 +65,10 @@ else if (selected is not null)
                             }
                         }
                         <div class="visual-card-info">
+                            @if (visualMode && card.Details?.ImageUrl is string failedUrl && failedImageUrls.Contains(failedUrl))
+                            {
+                                <button type="button" class="small secondary" aria-label="Retry card image for @CardLabel(card)" @onclick="() => failedImageUrls.Remove(failedUrl)">Retry image</button>
+                            }
                             @if (editingCard == card)
                             {
                                 <label class="muted">New card name
