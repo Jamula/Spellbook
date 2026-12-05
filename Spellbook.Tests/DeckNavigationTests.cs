@@ -175,10 +175,16 @@ public sealed class DeckNavigationTests
             TestChecks.IsType<string>(context.JSInterop.Invocations["spellbookStorage.download"].Last().Arguments[0]),
             @"^\d{4}-\d{2}-\d{2}-local-decks-[A-Za-z0-9._-]+\.json$"));
         var restore = page.FindComponents<InputFile>().Single();
+        TestChecks.AreEqual("json-backup-restore", restore.Find("input").GetAttribute("id"));
+        TestChecks.AreEqual("json-backup-restore", page.Find("label[for='json-backup-restore']").GetAttribute("for"));
         TestChecks.IsTrue(restore.Find("input").HasAttribute("disabled"));
         page.Find("input[type=checkbox]").Change(true);
         restore.UploadFiles(InputFileContent.CreateFromText("not json", "invalid.json"));
         TestChecks.Contains("Recovery failed", page.Markup);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
+
+        restore.UploadFiles(InputFileContent.CreateFromBinary(new byte[2_000_001], "oversized.json"));
+        TestChecks.Contains("Backup must be smaller than 2 MB.", page.Markup);
         TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
 
         restore.UploadFiles(InputFileContent.CreateFromText("[]", "empty.json"));
@@ -201,11 +207,13 @@ public sealed class DeckNavigationTests
         page.WaitForAssertion(() => TestChecks.Contains("Export JSON backup", page.Markup));
 
         var importer = page.FindComponents<InputFile>().Single(input =>
-            input.Find("input").GetAttribute("accept") == ".json,application/json");
+            input.Find("input").GetAttribute("id") == "json-backup-import");
+        TestChecks.AreEqual(".json,application/json", importer.Find("input").GetAttribute("accept"));
+        TestChecks.AreEqual("json-backup-import", page.Find("label[for='json-backup-import']").GetAttribute("for"));
         importer.UploadFiles(InputFileContent.CreateFromText("not json", "invalid.json"));
         TestChecks.Contains("Import failed", page.Markup);
 
-        page.Find("button.secondary").Click();
+        page.FindAll("button").Single(b => b.TextContent == "Export JSON backup").Click();
         var download = TestChecks.Single(context.JSInterop.Invocations["spellbookStorage.download"]);
         TestChecks.IsTrue(System.Text.RegularExpressions.Regex.IsMatch(
             TestChecks.IsType<string>(download.Arguments[0]),
@@ -214,9 +222,8 @@ public sealed class DeckNavigationTests
             TestChecks.IsType<string>(download.Arguments[1]), new JsonSerializerOptions(JsonSerializerDefaults.Web))![0].Name);
 
         var imported = new Deck { Name = "Imported", Cards = [new DeckCard { Name = "Forest", Quantity = 3 }] };
-        page.FindComponents<InputFile>().Single(input =>
-            input.Find("input").GetAttribute("accept") == ".json,application/json").UploadFiles(
-            InputFileContent.CreateFromText(JsonSerializer.Serialize(new[] { imported }), "backup.json"));
+        importer.UploadFiles(
+            InputFileContent.CreateFromText(JsonSerializer.Serialize(new[] { imported }), "spellbook-decks.json"));
         TestChecks.Contains("Imported 1 deck(s).", page.Markup);
         var saved = JsonSerializer.Deserialize<List<Deck>>(
             TestChecks.IsType<string>(context.JSInterop.Invocations["spellbookStorage.set"].Last().Arguments[1]),
@@ -224,6 +231,42 @@ public sealed class DeckNavigationTests
         TestChecks.AreEqual(2, saved.Count);
         TestChecks.AreEqual("Imported", saved[1].Name);
         TestChecks.AreEqual(3, saved[1].CardCount);
+    }
+
+    [TestMethod]
+    [DataRow("shared", "JSON backup shared.")]
+    [DataRow("cancelled", "Backup share was cancelled.")]
+    [DataRow("downloaded", "JSON backup downloaded. Store it somewhere safe.")]
+    public void SettingsSharesJsonBackupAndReportsOutcome(string outcome, string expectedMessage)
+    {
+        using var context = new BunitContext();
+        context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult("[]");
+        context.JSInterop.Setup<string>("spellbookStorage.share", _ => true).SetResult(outcome);
+        context.Services.AddScoped<DeckStore>();
+        var page = context.Render<Settings>();
+        page.WaitForAssertion(() => TestChecks.Contains("Share JSON backup", page.Markup));
+
+        page.FindAll("button").Single(b => b.TextContent == "Share JSON backup").Click();
+
+        TestChecks.Contains(expectedMessage, page.Markup);
+    }
+
+    [TestMethod]
+    public void SettingsReportsShareFailureWithoutLosingData()
+    {
+        using var context = new BunitContext();
+        context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult("[]");
+        context.JSInterop.Setup<string>("spellbookStorage.share", _ => true)
+            .SetException(new JSException("share denied"));
+        context.Services.AddScoped<DeckStore>();
+        var page = context.Render<Settings>();
+        page.WaitForAssertion(() => TestChecks.Contains("Share JSON backup", page.Markup));
+
+        page.FindAll("button").Single(b => b.TextContent == "Share JSON backup").Click();
+
+        TestChecks.Contains("Could not share or download the backup.", page.Markup);
     }
 
     [TestMethod]

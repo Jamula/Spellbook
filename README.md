@@ -53,6 +53,19 @@ GitHub Actions runs the tests, enforces a 97% minimum application line coverage,
 
 See the [roadmap](https://github.com/Jamula/Spellbook/issues/1) and [open issues](https://github.com/Jamula/Spellbook/issues) for current delivery scope, acceptance gates and dependencies. Authentication and private cross-device persistence remain future work; no account sync is enabled.
 
+## Settings-based JSON backups and cloud-file folders
+
+Open **Settings > Deck backup and restore** to export, share, import, or recover complete deck collections. Deck backup and restore controls live in Settings rather than the deck editor.
+
+- **Export filename format:** Every downloaded or shared JSON backup is named `yyyy-MM-dd-<user>-decks-<appversion>.json`:
+  - `yyyy-MM-dd` is the user's local calendar date at export time.
+  - `<user>` is a sanitized account handle once sign-in ([#29](https://github.com/Jamula/Spellbook/issues/29)) is available. Until sign-in exists—or if an identifier is missing, unusable, or looks like an email address or access token—it falls back to `local`.
+  - `<appversion>` is the compiled app version (with any `+` build metadata stripped), falling back to `unknown` if unavailable.
+  - Only filesystem-safe ASCII characters (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`) are emitted.
+- **Backward compatibility:** Importing legacy `spellbook-decks.json` and any other valid Spellbook JSON backup continues to work without data loss. The filename is informational metadata, not a trust or validation boundary; every import validates the JSON structure and appends imported decks as new entries without overwriting existing decks.
+- **Native cloud-file providers ($0 cost, user-controlled):** On iPhone Safari and supported devices, **Export JSON backup**, **Share JSON backup** (using the OS Share Sheet when supported, falling back to browser download), and the native **Import JSON backup** file picker can save to or open from user-configured Files locations such as **iCloud Drive**, **OneDrive**, or **Google Drive**. This is strictly user-directed local file access—Spellbook does not embed OAuth credentials, connect to cloud provider APIs, incur cloud costs, or perform automatic sync. Account-backed cloud storage remains gated on [#29](https://github.com/Jamula/Spellbook/issues/29) and [#30](https://github.com/Jamula/Spellbook/issues/30).
+- **Damaged storage recovery:** If saved browser data becomes unreadable, Spellbook refuses to overwrite it silently and directs you to Settings to download the raw saved data and explicitly confirm before restoring a validated JSON backup.
+
 ## Deck-list text and CSV interchange
 
 Open **Settings > Import > Deck-list import and export**. Paste an export or choose a `.txt`/`.csv` file, give the new deck a name, and select **Review deck list**. Check every card name, quantity, and zone, acknowledge the review, then import. This creates a new deck and leaves existing decks intact. There is no account connection, URL scraping, automatic card-name lookup, or remote upload.

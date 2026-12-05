@@ -42,6 +42,12 @@ public sealed class DeckStore(IJSRuntime js)
             DeckBackupFileName.Create(userIdentifier, DeckBackupFileName.CurrentAppVersion(), DateTime.Now),
             JsonSerializer.Serialize(decks, Options)).AsTask();
 
+    public Task<string> ShareAsync(List<Deck> decks) =>
+        js.InvokeAsync<string>(
+            "spellbookStorage.share",
+            DeckBackupFileName.Create(null, DeckBackupFileName.CurrentAppVersion(), DateTime.Now),
+            JsonSerializer.Serialize(decks, Options)).AsTask();
+
     public List<Deck> ParseImport(string json)
     {
         if (string.IsNullOrWhiteSpace(json))

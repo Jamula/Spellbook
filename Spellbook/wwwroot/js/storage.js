@@ -12,10 +12,47 @@ window.spellbookStorage = {
     return matches;
   },
   download: (filename, content, contentType = 'application/json') => {
-    const blob = new Blob([content], {type: contentType});
+    const blob = new Blob([content], { type: contentType });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.href = url; link.download = filename; link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    link.href = url;
+    link.download = filename;
+    link.rel = 'noopener';
+    link.style.display = 'none';
+    const host = document.body ?? document.documentElement;
+    if (host) host.appendChild(link);
+    try {
+      link.click();
+    } finally {
+      if (typeof link.remove === 'function') link.remove();
+      // Keep the blob URL alive while iOS Safari displays its download confirmation sheet.
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }
+  },
+  share: async (filename, content, contentType = 'application/json') => {
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function' && typeof File === 'function') {
+      const file = new File([content], filename, { type: contentType });
+      const payload = { files: [file], title: filename };
+      if (typeof navigator.canShare !== 'function' || navigator.canShare(payload)) {
+        try {
+          await navigator.share(payload);
+          return 'shared';
+        } catch (error) {
+          if (error && error.name === 'AbortError') return 'cancelled';
+          throw error;
+        }
+      }
+    }
+    window.spellbookStorage.download(filename, content, contentType);
+    return 'downloaded';
   }
 };
+
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('click', event => {
+    const target = event?.target;
+    if (target && target.tagName === 'INPUT' && target.type === 'file' && !target.disabled) {
+      target.value = '';
+    }
+  });
+}

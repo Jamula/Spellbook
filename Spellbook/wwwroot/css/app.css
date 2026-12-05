@@ -105,8 +105,14 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .row-actions { display: flex; gap: 8px; align-items: center; }
 .note { padding: 10px; background: #e8f0e5; border-left: 3px solid var(--sage); border-radius: 8px; overflow-wrap: anywhere; }
 .error-note { background: #fdf0ef; border: 1px solid #943d38; }
-.upload { position: relative; overflow: hidden; }
+.upload { position: relative; overflow: hidden; display: inline-flex; align-items: center; }
 .upload input { position: absolute; opacity: 0; inset: 0; cursor: pointer; }
+.backup-file-picker { display: flex; flex-direction: column; gap: 6px; margin: 14px 0; max-width: 480px; }
+.backup-file-picker label { font-weight: 650; }
+.backup-file-picker input[type=file] { width: 100%; max-width: 100%; background: #fff; position: static; opacity: 1; min-height: 44px; }
+.backup-file-picker input[type=file]:disabled { opacity: .6; cursor: not-allowed; }
+.recovery-confirm { display: flex; align-items: flex-start; gap: 10px; min-height: 44px; margin: 14px 0; cursor: pointer; }
+.recovery-confirm input[type=checkbox] { width: 22px; height: 22px; min-height: 22px; flex: none; margin-top: 2px; }
 details { margin-top: 20px; min-width: 0; }
 summary { cursor: pointer; padding: 12px 0; min-height: 44px; font-weight: 650; color: var(--sage); }
 summary:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }

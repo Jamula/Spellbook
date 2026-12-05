@@ -102,33 +102,17 @@ public sealed class DeckEditorTests
     }
 
     [TestMethod]
-    public void RecoverUnreadableStorageAfterKeepingRawCopyAndConfirmingReplacement()
+    public void DamagedStorageInEditorDirectsToSettingsWithoutOverwritingOrDuplicatingControls()
     {
         using var context = CreateContext("not json");
         var page = context.Render<Home>();
         page.WaitForAssertion(() => TestChecks.Contains("Saved decks could not be loaded.", page.Markup));
 
-        Button(page, "Download raw saved data").Click();
-        var rawDownload = TestChecks.Single(context.JSInterop.Invocations["spellbookStorage.download"]);
-        TestChecks.IsTrue(System.Text.RegularExpressions.Regex.IsMatch(
-            TestChecks.IsType<string>(rawDownload.Arguments[0]),
-            @"^\d{4}-\d{2}-\d{2}-local-decks-[A-Za-z0-9._-]+\.json$"));
-        TestChecks.AreEqual("not json", rawDownload.Arguments[1]);
-
-        var restore = page.FindComponents<InputFile>().Single();
-        TestChecks.IsTrue(restore.Find("input").HasAttribute("disabled"));
-        page.Find("input[type=checkbox]").Change(true);
-
-        restore.UploadFiles(InputFileContent.CreateFromText("not json", "invalid.json"));
-        TestChecks.Contains("Recovery failed; original saved data was not intentionally replaced", page.Markup);
+        TestChecks.AreEqual("/settings", page.Find("a[href='/settings']").GetAttribute("href"));
+        TestChecks.Empty(page.FindComponents<InputFile>());
+        TestChecks.DoesNotContain("Download raw saved data", page.Markup);
+        TestChecks.DoesNotContain("Restore JSON backup", page.Markup);
         TestChecks.DoesNotContain(context.JSInterop.Invocations.Select(call => call.Identifier), "spellbookStorage.set");
-
-        var recovered = new Deck { Name = "Recovered", Cards = [new DeckCard { Name = "Island" }] };
-        restore.UploadFiles(InputFileContent.CreateFromText(JsonSerializer.Serialize(new[] { recovered }), "backup.json"));
-
-        TestChecks.Contains("Restored 1 deck(s).", page.Markup);
-        TestChecks.AreEqual("Recovered", page.Find("h2").TextContent);
-        TestChecks.AreEqual("Recovered", TestChecks.Single(SavedDecks(context)).Name);
     }
 
     [TestMethod]

@@ -100,10 +100,84 @@ public sealed class DeckStoreTests
             DeckBackupFileName.Create(null, "1.2.3+build.45", localDate));
         TestChecks.AreEqual("2026-02-03-Alice_7-unsafe-decks-1.2.3.json",
             DeckBackupFileName.Create(" Alice_7/unsafe ", "1.2.3", localDate));
+        TestChecks.AreEqual("2026-02-03-eyJplayer-decks-1.2.3.json",
+            DeckBackupFileName.Create("eyJplayer", "1.2.3", localDate));
 
         var currentVersion = DeckBackupFileName.CurrentAppVersion();
         TestChecks.IsFalse(string.IsNullOrWhiteSpace(currentVersion));
+        TestChecks.AreNotEqual("unknown", currentVersion);
         TestChecks.IsFalse(currentVersion.Contains('+'));
+        TestChecks.IsTrue(System.Text.RegularExpressions.Regex.IsMatch(currentVersion, @"^\d+\.\d+\.\d+"));
+    }
+
+    [TestMethod]
+    [DataRow("alice@example.com")]
+    [DataRow("Bearer secret-token-123")]
+    [DataRow("bearer another-token")]
+    [DataRow("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature")]
+    public void BackupFileNameNeverIncludesEmailsOrTokens(string sensitiveValue)
+    {
+        var localDate = new DateTime(2026, 2, 3, 12, 0, 0, DateTimeKind.Local);
+        TestChecks.AreEqual("2026-02-03-local-decks-0.1.1.json",
+            DeckBackupFileName.Create(sensitiveValue, "0.1.1", localDate));
+    }
+
+    [TestMethod]
+    public void ImportAcceptsLegacySpellbookDecksJsonSchemaWithoutOptionalFields()
+    {
+        var store = new DeckStore(new StorageRuntime());
+        const string legacyJson = """
+            [
+              {
+                "id": "11111111-1111-1111-1111-111111111111",
+                "name": "Legacy 2HG",
+                "format": "Two-Headed Giant",
+                "updatedUtc": "2026-01-01T00:00:00Z",
+                "cards": [
+                  { "name": "Lightning Bolt", "quantity": 4, "section": "Main" },
+                  { "name": "Counterspell", "quantity": 2, "section": "Sideboard" }
+                ]
+              },
+              {
+                "name": "Minimal Legacy Deck",
+                "cards": [
+                  { "name": "Sol Ring", "quantity": 1 }
+                ]
+              }
+            ]
+            """;
+
+        var imported = store.ParseImport(legacyJson);
+
+        TestChecks.AreEqual(2, imported.Count);
+        TestChecks.AreEqual("Legacy 2HG", imported[0].Name);
+        TestChecks.AreEqual("Two-Headed Giant", imported[0].Format);
+        TestChecks.AreEqual(6, imported[0].CardCount);
+        TestChecks.AreEqual(null, imported[0].Cards[0].Details);
+        TestChecks.AreEqual("Minimal Legacy Deck", imported[1].Name);
+        TestChecks.AreEqual("Casual 60-card", imported[1].Format);
+        TestChecks.AreEqual("Main", TestChecks.Single(imported[1].Cards).Section);
+    }
+
+    [TestMethod]
+    public async Task ShareUsesFormattedBackupFileNameAndReturnsOutcome()
+    {
+        var js = new StorageRuntime { ShareOutcome = "shared" };
+        var store = new DeckStore(js);
+        var deck = new Deck { Name = "Commander" };
+
+        var outcome = await store.ShareAsync([deck]);
+
+        TestChecks.AreEqual("shared", outcome);
+        TestChecks.AreEqual("spellbookStorage.share", js.LastCall);
+        TestChecks.IsTrue(System.Text.RegularExpressions.Regex.IsMatch(
+            TestChecks.IsType<string>(js.LastArguments[0]),
+            @"^\d{4}-\d{2}-\d{2}-local-decks-[A-Za-z0-9._-]+\.json$"));
+        var shared = TestChecks.Single(store.ParseImport(TestChecks.IsType<string>(js.LastArguments[1])));
+        TestChecks.AreEqual(deck.Name, shared.Name);
+
+        var failingStore = new DeckStore(new StorageRuntime { Failure = new JSException("share failed") });
+        await TestChecks.ThrowsAsync<JSException>(() => failingStore.ShareAsync([deck]));
     }
 
     [TestMethod]
@@ -346,6 +420,7 @@ public sealed class DeckStoreTests
     private sealed class StorageRuntime : IJSRuntime
     {
         public string? StoredJson { get; set; }
+        public string ShareOutcome { get; set; } = "downloaded";
         public Exception? Failure { get; init; }
         public string? LastCall { get; private set; }
         public object?[] LastArguments { get; private set; } = [];
@@ -367,6 +442,8 @@ public sealed class DeckStoreTests
                     break;
                 case "spellbookStorage.download":
                     break;
+                case "spellbookStorage.share":
+                    return ValueTask.FromResult((TValue)(object)ShareOutcome);
                 default:
                     throw new InvalidOperationException($"Unexpected JS call: {identifier}");
             }
