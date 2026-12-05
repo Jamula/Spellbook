@@ -14,7 +14,7 @@ public sealed class InMemoryPrivateDeckRepository(TimeProvider? timeProvider = n
     private readonly Dictionary<(string OwnerId, Guid DeckId), StoredDeckEnvelope> _decks = new();
     private readonly Dictionary<(string OwnerId, string IdempotencyKey), IdempotencyEntry> _idempotency = new();
 
-    private sealed record IdempotencyEntry(string Operation, Guid DeckId, StoredDeckEnvelope Envelope);
+    private sealed record IdempotencyEntry(string Operation, Guid DeckId, StoredDeckEnvelope? Envelope, DateTimeOffset ExpiresUtc);
 
     public Task<DeckPageResult> ListAsync(
         VerifiedOwnerContext? owner,
@@ -28,23 +28,25 @@ public sealed class InMemoryPrivateDeckRepository(TimeProvider? timeProvider = n
             throw new ArgumentOutOfRangeException(nameof(page), "Page offset cannot be negative.");
         if (request.Limit is < 1 or > PrivateStorageLimits.MaxPageSize)
             throw new ArgumentOutOfRangeException(nameof(page), $"Page limit must be between 1 and {PrivateStorageLimits.MaxPageSize}.");
+        if (request.AfterDeckId.HasValue && request.Offset != 0)
+            throw new ArgumentException("A cursor cannot be combined with an offset.", nameof(page));
 
         lock (_sync)
         {
             var owned = _decks
                 .Where(kv => string.Equals(kv.Key.OwnerId, verified.OwnerId, StringComparison.Ordinal))
                 .Select(kv => kv.Value)
-                .OrderByDescending(e => e.UpdatedUtc)
-                .ThenBy(e => e.DeckId)
+                .OrderBy(e => e.DeckId)
                 .ToList();
 
             var items = owned
+                .Where(e => !request.AfterDeckId.HasValue || e.DeckId.CompareTo(request.AfterDeckId.Value) > 0)
                 .Skip(request.Offset)
                 .Take(request.Limit)
                 .Select(DeckValidation.CloneEnvelope)
                 .ToList();
 
-            var hasMore = request.Offset + items.Count < owned.Count;
+            var hasMore = items.Count > 0 && owned.Any(e => e.DeckId.CompareTo(items[^1].DeckId) > 0);
             return Task.FromResult(new DeckPageResult(items, owned.Count, request.Offset, request.Limit, hasMore));
         }
     }
@@ -88,12 +90,15 @@ public sealed class InMemoryPrivateDeckRepository(TimeProvider? timeProvider = n
 
         lock (_sync)
         {
+            PruneExpiredReceipts();
             if (idempotencyKey is not null &&
                 _idempotency.TryGetValue((owner.OwnerId, idempotencyKey), out var prior))
             {
                 if (!string.Equals(prior.Operation, "create", StringComparison.Ordinal))
                     return Task.FromResult(DeckWriteResult.Invalid("Idempotency key was already used for a different operation."));
 
+                if (prior.Envelope is null)
+                    return Task.FromResult(DeckWriteResult.NotFound("The previously saved deck was deleted."));
                 return Task.FromResult(DeckWriteResult.Ok(DeckValidation.CloneEnvelope(prior.Envelope), idempotentReplay: true));
             }
 
@@ -122,7 +127,7 @@ public sealed class InMemoryPrivateDeckRepository(TimeProvider? timeProvider = n
 
             _decks[(owner.OwnerId, assignedId)] = envelope;
             if (idempotencyKey is not null)
-                _idempotency[(owner.OwnerId, idempotencyKey)] = new IdempotencyEntry("create", assignedId, DeckValidation.CloneEnvelope(envelope));
+                _idempotency[(owner.OwnerId, idempotencyKey)] = new IdempotencyEntry("create", assignedId, DeckValidation.CloneEnvelope(envelope), now.AddHours(24));
 
             return Task.FromResult(DeckWriteResult.Ok(DeckValidation.CloneEnvelope(envelope)));
         }
@@ -154,12 +159,15 @@ public sealed class InMemoryPrivateDeckRepository(TimeProvider? timeProvider = n
 
         lock (_sync)
         {
+            PruneExpiredReceipts();
             if (idempotencyKey is not null &&
                 _idempotency.TryGetValue((owner.OwnerId, idempotencyKey), out var prior))
             {
                 if (!string.Equals(prior.Operation, "update", StringComparison.Ordinal) || prior.DeckId != deckId)
                     return Task.FromResult(DeckWriteResult.Invalid("Idempotency key was already used for a different operation."));
 
+                if (prior.Envelope is null)
+                    return Task.FromResult(DeckWriteResult.NotFound("The previously saved deck was deleted."));
                 return Task.FromResult(DeckWriteResult.Ok(DeckValidation.CloneEnvelope(prior.Envelope), idempotentReplay: true));
             }
 
@@ -196,7 +204,7 @@ public sealed class InMemoryPrivateDeckRepository(TimeProvider? timeProvider = n
 
             _decks[(owner.OwnerId, deckId)] = updated;
             if (idempotencyKey is not null)
-                _idempotency[(owner.OwnerId, idempotencyKey)] = new IdempotencyEntry("update", deckId, DeckValidation.CloneEnvelope(updated));
+                _idempotency[(owner.OwnerId, idempotencyKey)] = new IdempotencyEntry("update", deckId, DeckValidation.CloneEnvelope(updated), now.AddHours(24));
 
             return Task.FromResult(DeckWriteResult.Ok(DeckValidation.CloneEnvelope(updated)));
         }
@@ -231,6 +239,8 @@ public sealed class InMemoryPrivateDeckRepository(TimeProvider? timeProvider = n
             }
 
             _decks.Remove((owner.OwnerId, deckId));
+            foreach (var key in _idempotency.Where(kv => kv.Key.OwnerId == owner.OwnerId && kv.Value.DeckId == deckId).Select(kv => kv.Key).ToList())
+                _idempotency[key] = _idempotency[key] with { Envelope = null };
             return Task.FromResult(new DeckDeleteResult(DeckWriteStatus.Succeeded, Deleted: true));
         }
     }
@@ -286,4 +296,11 @@ public sealed class InMemoryPrivateDeckRepository(TimeProvider? timeProvider = n
 
     private static VerifiedOwnerContext RequireOwner(VerifiedOwnerContext? owner) =>
         owner ?? throw new UnauthorizedAccessException("An authenticated user session is required.");
+
+    private void PruneExpiredReceipts()
+    {
+        var now = _time.GetUtcNow();
+        foreach (var key in _idempotency.Where(kv => kv.Value.ExpiresUtc <= now).Select(kv => kv.Key).ToList())
+            _idempotency.Remove(key);
+    }
 }

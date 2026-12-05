@@ -93,11 +93,14 @@ CREATE TABLE IF NOT EXISTS private_deck_idempotency (
     created_utc     TEXT NOT NULL,
     PRIMARY KEY (owner_id, idempotency_key)
 );
+
+CREATE INDEX IF NOT EXISTS idx_private_deck_idempotency_created
+    ON private_deck_idempotency (created_utc);
 ```
 
 ### Schema Rules & Data Boundaries
 
-- **Ownership invariant:** Every SQL `SELECT`, `INSERT`, `UPDATE`, and `DELETE` filters by `owner_id = ?` derived exclusively from the server-verified OIDC `(issuer, subject)` identity (#29). Client-supplied `ownerId`, email, or foreign `deck_id` values are never trusted.
+- **Ownership invariant:** Deck and receipt access is scoped to `owner_id = ?` derived exclusively from the server-verified OIDC `(issuer, subject)` identity (#29). Expired-receipt cleanup is the only cross-owner operation and returns no user data. Client-supplied `ownerId`, email, or foreign `deck_id` values are never trusted.
 - **No media sync by default:** Only structured deck metadata, card quantities/sections, and verified `https://cards.scryfall.io/...` `ImageUrl` references are permitted. Raw photos, videos, `data:`/`blob:` URIs, base64 blobs, auth tokens, and provider secrets are rejected server-side and client-side.
 - **Size & validation caps:** At most **500 decks per owner**, **1,000 distinct card entries per deck**, **1..250 quantity per card**, **256 KiB UTF-8 JSON payload per deck**, deck name 1..160 chars, format 1..80 chars, card name 1..200 chars, section 1..80 chars, and unique `(section, cardName)` per deck (case-insensitive).
 - **Schema migrations & backward compatibility:**
@@ -113,13 +116,15 @@ Implemented in `functions/_lib/deck-storage-boundary.js` (unmounted library unti
 
 | Endpoint | Behavior & Security Invariants |
 | --- | --- |
-| `GET /api/decks?offset=0&limit=50` | Requires verified session (`401` if unauthenticated). Owner-filtered, bounded pagination (`limit` 1..100, `offset >= 0`). Returns `Cache-Control: no-store`. |
+| `GET /api/decks?limit=50&after=<deckId>` | Requires verified session (`401` if unauthenticated). Owner-filtered, bounded pagination (`limit` 1..100), ordered by immutable deck ID; omit `after` on the first page and use `nextCursor` for the next. Offset pagination is unsupported. Returns `Cache-Control: no-store`. |
 | `GET /api/decks/{id}` | Owner-filtered (`WHERE owner_id = ? AND deck_id = ?`). Returns `404` when missing **or** owned by another user (zero existence disclosure). Sets `ETag: "rev-<revision>"`. |
 | `POST /api/decks` | Same-origin `Origin` CSRF check (`403`), JSON `Content-Type` (`415`), 256 KiB payload cap (`413`), full deck validation (`400`), per-owner 500-deck cap (`409`). **Server assigns `deckId`** (ignores any client-supplied ID or `ownerId`). Optional `Idempotency-Key` replays the same `201` envelope for the same owner without creating duplicates. |
 | `PUT /api/decks/{id}` | Same-origin CSRF check + required `If-Match: "rev-<n>"` (`428` if missing, `400` if malformed). Atomic compare-and-swap (`WHERE owner_id = ? AND deck_id = ? AND revision = ?`). Returns `404` if missing or owned by another user, `409 Conflict` with `{ currentRevision, serverVersion }` if revision is stale (**never silently overwrites**), or `200` with incremented `revision` and `ETag`. Supports owner-scoped `Idempotency-Key` replay. |
 | `DELETE /api/decks/{id}` | Same-origin CSRF check + required `If-Match: "rev-<n>"`. Atomic owner + revision check (`404` for missing/other-user, `409` for stale revision, `200` on delete). |
 | `GET /api/account/export` | Returns a versioned `UserAccountExport` JSON bundle of all cloud decks belonging exclusively to the verified owner (`Cache-Control: no-store`). |
 | `DELETE /api/account/data` | Same-origin CSRF check + explicit `{ "confirm": true }` body (`400` otherwise). Deletes all `private_decks` and `private_deck_idempotency` rows for the verified owner only. |
+
+Cursor traversal avoids duplicates and omissions caused by updates or deletion before the cursor, but is not a snapshot: decks inserted before the cursor appear on a subsequent refresh.
 
 ---
 
@@ -141,18 +146,18 @@ Implemented in `Spellbook/Services/PrivateDeckSyncService.cs`:
      - Different `DeckId`, same display name -> `KeepBothAsCopy` (explicitly surfaced as a name collision)
      - New local deck -> `UploadNew`
   3. `ExecuteMigrationAsync` requires `userConfirmed == true` and verifies the active owner still matches `preview.OwnerId`.
-  4. **Mandatory recovery export runs first** via `ILocalDeckBackingStore.ExportRecoveryBackupAsync`. If export fails, migration aborts with zero cloud writes.
-  5. Every deck decision uses a deterministic idempotency key (`migrate:<ownerId>:<localDeckId>:<action>`) so retrying after a network error is safe and never duplicates decks. Local decks are preserved regardless of partial or full failure.
+  4. **Mandatory recovery export runs first** via `ILocalDeckBackingStore.ExportRecoveryBackupAsync`. If export fails or exceeds the existing 2,000,000-byte restore limit, migration aborts with zero cloud writes.
+  5. Each reviewed preview has its own operation identity. Decision keys also distinguish the local payload, action, copy name and target revision; identical retries reuse their key, while later previews do not replay old writes. Local decks are preserved regardless of partial or full failure.
 
 ---
 
 ## 5. Export, Deletion & Retention
 
-- **User Export:** Signed-in users can export all owned cloud decks as a standalone versioned JSON file (`UserAccountExport`) at any time, in addition to the existing local JSON backup.
+- **User Export:** The account API returns a versioned `UserAccountExport`. The client downloads a compatible deck-array backup, subject to the 2,000,000-byte restore limit.
 - **Account Data Deletion:** Requires explicit confirmation (`userConfirmed == true` client-side, `{ "confirm": true }` server-side). Permanently removes all `private_decks` and `private_deck_idempotency` rows for that `owner_id`, clears in-memory private state, and preserves local guest decks.
 - **Retention:**
   - Active `private_decks` rows are retained until the user deletes a deck or deletes their account data.
-  - `private_deck_idempotency` records can be pruned periodically after 24 hours (only needed for short-lived retry windows).
+  - Retry receipts expire after 24 hours; subsequent keyed writes opportunistically prune up to 100 expired records across owners. Without writes, expired records remain until cleanup resumes. Deleting a deck removes its receipt snapshots while retaining tombstones until expiry, so stale retries cannot resurrect it within the retry window.
   - Under Cloudflare D1 Free, deleted rows age out of Time Travel point-in-time recovery automatically after 7 days.
 
 ---

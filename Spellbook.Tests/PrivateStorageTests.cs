@@ -283,7 +283,7 @@ public sealed class PrivateStorageTests
         TestChecks.AreEqual(3, page1.TotalCount);
         TestChecks.AreEqual(2, page1.Items.Count);
         TestChecks.IsTrue(page1.HasMore);
-        TestChecks.AreEqual(create3.Envelope!.DeckId, page1.Items[0].DeckId);
+        TestChecks.IsTrue(page1.Items[0].DeckId.CompareTo(page1.Items[1].DeckId) < 0);
 
         var page2 = await repo.ListAsync(Alice, new DeckPageRequest(2, 2));
         TestChecks.AreEqual(1, page2.Items.Count);
@@ -310,6 +310,42 @@ public sealed class PrivateStorageTests
         using var cts = new CancellationTokenSource();
         cts.Cancel();
         await TestChecks.ThrowsAsync<OperationCanceledException>(() => repo.ListAsync(Alice, cancellationToken: cts.Token));
+    }
+
+    [TestMethod]
+    public async Task CursorSurvivesEarlierDeletionAndDeletedReceiptsCannotRestoreDecks()
+    {
+        var repo = new InMemoryPrivateDeckRepository();
+        var deck = CreateDeck("First", "Modern");
+        var created = (await repo.CreateAsync(Alice, deck, "create-key")).Envelope!;
+        var updated = (await repo.UpdateAsync(Alice, created.DeckId, 1, deck, "update-key")).Envelope!;
+        await repo.CreateAsync(Alice, CreateDeck("Second", "Modern"));
+        await repo.CreateAsync(Alice, CreateDeck("Third", "Modern"));
+        var first = await repo.ListAsync(Alice, new DeckPageRequest(0, 1));
+        var firstDeck = TestChecks.Single(first.Items);
+        await repo.DeleteAsync(Alice, firstDeck.DeckId, firstDeck.Revision);
+        var rest = await repo.ListAsync(Alice, new DeckPageRequest(0, 10, firstDeck.DeckId));
+        TestChecks.AreEqual(2, rest.Items.Count);
+        await TestChecks.ThrowsAsync<ArgumentException>(() => repo.ListAsync(Alice, new DeckPageRequest(1, 10, firstDeck.DeckId)));
+
+        if (firstDeck.DeckId != created.DeckId)
+            await repo.DeleteAsync(Alice, created.DeckId, updated.Revision);
+        TestChecks.AreEqual(DeckWriteStatus.NotFound, (await repo.CreateAsync(Alice, deck, "create-key")).Status);
+        TestChecks.AreEqual(DeckWriteStatus.NotFound, (await repo.UpdateAsync(Alice, created.DeckId, 1, deck, "update-key")).Status);
+        TestChecks.IsNull(await repo.GetAsync(Alice, created.DeckId));
+    }
+
+    [TestMethod]
+    public async Task ExpiredReceiptsDoNotReplay()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.Parse("2026-12-05T12:00:00Z"));
+        var repo = new InMemoryPrivateDeckRepository(clock);
+        var deck = CreateDeck("First", "Modern");
+        var first = await repo.CreateAsync(Alice, deck, "key");
+        clock.Advance(TimeSpan.FromHours(24));
+        var second = await repo.CreateAsync(Alice, deck, "key");
+        TestChecks.IsFalse(second.IdempotentReplay);
+        TestChecks.AreNotEqual(first.Envelope!.DeckId, second.Envelope!.DeckId);
     }
 
     [TestMethod]

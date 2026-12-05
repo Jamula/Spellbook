@@ -60,7 +60,7 @@ public sealed class StoredDeckEnvelope
     public string? ClientRequestId { get; set; }
 }
 
-public sealed record DeckPageRequest(int Offset = 0, int Limit = PrivateStorageLimits.DefaultPageSize);
+public sealed record DeckPageRequest(int Offset = 0, int Limit = PrivateStorageLimits.DefaultPageSize, Guid? AfterDeckId = null);
 
 public sealed record DeckPageResult(
     IReadOnlyList<StoredDeckEnvelope> Items,
