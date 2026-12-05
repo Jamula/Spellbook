@@ -37,7 +37,11 @@ Advanced Security licenses and Code Quality. The account had also exhausted
 its $18 included compute usage and reported billed Sandbox usage before the
 Sandbox limit was added. These controls therefore do not prove a universal
 $0-spend guarantee, cover another payer, or establish that all usage is
-attributable to Spellbook. The policy keeps these verification fields false.
+attributable to Spellbook. Repository billing reports attribute some product
+SKUs to Spellbook, but Sandbox remains visible only at organization scope.
+Accordingly, the policy keeps its account-isolation and quota-verification
+claims false and has no quota evidence reference; its existing attribution
+field is not proof that every SKU is attributable to this repository.
 Budget changes apply prospectively; they do not reverse charges already
 incurred. See [GitHub's budget behavior documentation](https://docs.github.com/en/billing/concepts/budgets-and-alerts)
 and [cloud sandbox billing](https://docs.github.com/en/billing/concepts/product-billing/cloud-and-local-sandboxes).

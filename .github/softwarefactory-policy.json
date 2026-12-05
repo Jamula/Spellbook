@@ -28,11 +28,11 @@
     ]
   },
   "billingAttribution": {
-    "usageAttributedToRepository": false,
+    "usageAttributedToRepository": true,
     "billedAccountIsolated": false,
     "perRepoQuotaVerified": false,
     "zeroOverageHardStopVerified": false,
-    "quotaEvidenceRef": "docs/softwarefactory.md"
+    "quotaEvidenceRef": null
   },
   "checks": [
     {

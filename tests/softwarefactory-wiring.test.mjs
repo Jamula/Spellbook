@@ -35,11 +35,11 @@ test('consumer policy keeps the requested shadow safeguards', () => {
   assert.deepEqual(policy.telemetry, {enabled: true, shareSanitizedMetadataWithFactory: false});
   assert.equal(policy.telemetryLearning.enabled, true);
   assert.deepEqual(policy.billingAttribution, {
-    usageAttributedToRepository: false,
+    usageAttributedToRepository: true,
     billedAccountIsolated: false,
     perRepoQuotaVerified: false,
     zeroOverageHardStopVerified: false,
-    quotaEvidenceRef: 'docs/softwarefactory.md'
+    quotaEvidenceRef: null
   });
   for (const path of ['.github/workflows', '.github/softwarefactory-policy.json', 'docs/softwarefactory.md']) {
     assert.ok(policy.protectedPaths.includes(path), `Missing protected path: ${path}`);
