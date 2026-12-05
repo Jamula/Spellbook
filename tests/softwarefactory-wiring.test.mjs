@@ -88,6 +88,15 @@ test('Pages deployment requires the verified main-branch bundle', () => {
   assert.match(deploy, /actions\/deploy-pages@[0-9a-f]{40}/);
 });
 
+test('Pages upload and deployment select the same attempt-specific artifact', () => {
+  const text = read(workflowPaths['reusable-board-pages.yml']);
+  const upload = text.split('      - name: Upload the GitHub Pages artifact\n')[1]?.split('      - name:')[0];
+  const deploy = text.split('      - name: Deploy the Live Board\n')[1]?.split('      - name:')[0];
+  assert.ok(upload && deploy, 'Missing Pages upload or deployment step');
+  assert.match(upload, /^          name: github-pages-\$\{\{ github\.run_attempt \}\}$/m);
+  assert.match(deploy, /^          artifact_name: github-pages-\$\{\{ github\.run_attempt \}\}$/m);
+});
+
 test('the pinned factory validator accepts the proposed policy', {
   skip: !process.env.SOFTWAREFACTORY_DIR && 'Set SOFTWAREFACTORY_DIR to the pinned factory checkout'
 }, async () => {
