@@ -340,10 +340,18 @@ test('iPhone WebKit scrolls a long autocomplete list and selects the last result
     const visible = await list.evaluate(el => {
       const option = el.querySelector('#card-suggestion-9').getBoundingClientRect();
       const bounds = el.getBoundingClientRect();
-      return option.top >= bounds.top - 1 && option.bottom <= bounds.bottom + 1
-        && option.top >= 0 && option.bottom <= window.innerHeight;
+      const activeStyle = getComputedStyle(el.querySelector('#card-suggestion-9'));
+      const inactiveStyle = getComputedStyle(el.querySelector('#card-suggestion-0'));
+      return {
+        inBounds: option.top >= bounds.top - 1 && option.bottom <= bounds.bottom + 1
+          && option.top >= 0 && option.bottom <= window.innerHeight
+          && bounds.left >= 0 && bounds.right <= window.innerWidth,
+        highlighted: activeStyle.backgroundColor !== inactiveStyle.backgroundColor
+          && activeStyle.outlineStyle !== 'none'
+      };
     });
-    assert.equal(visible, true);
+    assert.equal(visible.inBounds, true);
+    assert.equal(visible.highlighted, true);
     await input.press('Enter');
     assert.deepEqual(await pageScroll(), startScroll);
     await list.waitFor({ state: 'detached' });
