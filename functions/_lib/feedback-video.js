@@ -5,6 +5,10 @@ export const MAX_VIDEO_BYTES = 10 * 1024 * 1024; // 10 MiB (fits safely within R
 export const MAX_VIDEO_DURATION_SECONDS = 60;
 export const MAX_MULTIPART_OVERHEAD_BYTES = 64 * 1024;
 export const MAX_MULTIPART_BYTES = MAX_VIDEO_BYTES + MAX_MULTIPART_OVERHEAD_BYTES;
+export const MAX_BUCKET_STORAGE_BYTES = 8 * 1024 * 1024 * 1024; // 8 GiB hard budget (< 10 GB R2 free tier)
+export const MAX_BUCKET_OBJECTS = 800;
+const MAX_FTYP_COMPATIBLE_BRANDS = 64;
+const MAX_LIST_PAGES = 20;
 
 const MIME_TO_EXT = Object.freeze({
   "video/mp4": "mp4",
@@ -74,8 +78,23 @@ export function normalizeMediaBaseUrl(value) {
   }
 }
 
+export function resolveVideoStorageBudgetBytes(env) {
+  const raw = env?.FEEDBACK_VIDEO_STORAGE_BUDGET_BYTES;
+  if (raw === undefined || raw === null || raw === "") return MAX_BUCKET_STORAGE_BYTES;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > MAX_BUCKET_STORAGE_BYTES) {
+    return null;
+  }
+  return parsed;
+}
+
 export function hasVideoBucket(env) {
-  return Boolean(env?.FEEDBACK_VIDEOS && typeof env.FEEDBACK_VIDEOS.put === "function");
+  return Boolean(
+    env?.FEEDBACK_VIDEOS &&
+    typeof env.FEEDBACK_VIDEOS.put === "function" &&
+    typeof env.FEEDBACK_VIDEOS.list === "function" &&
+    typeof env.FEEDBACK_VIDEOS.delete === "function"
+  );
 }
 
 export function hasVideoReadBucket(env) {
@@ -86,7 +105,124 @@ export function isVideoUploadConfigured(env) {
   if (!hasVideoBucket(env)) return false;
   const baseUrl = normalizeMediaBaseUrl(env.FEEDBACK_MEDIA_BASE_URL);
   if (baseUrl === "") return false; // Explicitly set to an invalid URL -> fail closed.
+  if (resolveVideoStorageBudgetBytes(env) === null) return false; // Invalid storage budget -> fail closed.
   return true;
+}
+
+async function listFeedbackVideos(bucket) {
+  const objects = [];
+  let totalBytes = 0;
+  let cursor;
+  for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
+    let result;
+    try {
+      result = await bucket.list({ prefix: "fv-", limit: 1000, ...(cursor ? { cursor } : {}) });
+    } catch {
+      return { ok: false };
+    }
+    if (!result || !Array.isArray(result.objects)) return { ok: false };
+    for (const entry of result.objects) {
+      if (!entry || typeof entry.key !== "string" || typeof entry.size !== "number" || !Number.isFinite(entry.size) || entry.size < 0) {
+        return { ok: false };
+      }
+      const uploadedMs = entry.uploaded instanceof Date
+        ? entry.uploaded.getTime()
+        : (typeof entry.uploaded === "string" || typeof entry.uploaded === "number"
+          ? Date.parse(String(entry.uploaded))
+          : 0);
+      objects.push({
+        key: entry.key,
+        size: entry.size,
+        uploadedMs: Number.isFinite(uploadedMs) ? uploadedMs : 0
+      });
+      totalBytes += entry.size;
+    }
+    if (!result.truncated) {
+      return { ok: true, objects, totalBytes, totalCount: objects.length };
+    }
+    if (typeof result.cursor !== "string" || result.cursor.length === 0) {
+      return { ok: false };
+    }
+    cursor = result.cursor;
+  }
+  return { ok: false }; // Never undercount when bucket listing exceeds page bound.
+}
+
+export async function storeVideoWithinBudget({ env, objectKey, bytes, mimeType, durationSeconds }) {
+  const budgetBytes = resolveVideoStorageBudgetBytes(env);
+  if (budgetBytes === null || !hasVideoBucket(env)) {
+    return { ok: false, status: 503, error: "Video attachments are not configured" };
+  }
+
+  const before = await listFeedbackVideos(env.FEEDBACK_VIDEOS);
+  if (!before.ok) {
+    return {
+      ok: false,
+      status: 503,
+      error: "Video storage is temporarily unavailable. Remove the video to submit text-only feedback."
+    };
+  }
+  if (before.totalBytes + bytes.byteLength > budgetBytes || before.totalCount + 1 > MAX_BUCKET_OBJECTS) {
+    return {
+      ok: false,
+      status: 503,
+      error: "Video attachment storage budget is full. Remove the video to submit text-only feedback."
+    };
+  }
+
+  try {
+    await env.FEEDBACK_VIDEOS.put(objectKey, bytes, {
+      onlyIf: { etagDoesNotMatch: "*" },
+      httpMetadata: { contentType: mimeType },
+      customMetadata: {
+        uploadedAt: new Date().toISOString(),
+        sizeBytes: String(bytes.byteLength),
+        durationSeconds: String(Math.round(durationSeconds * 10) / 10)
+      }
+    });
+  } catch {
+    return { ok: false, status: 502, error: "Video upload unavailable" };
+  }
+
+  // Concurrency-safe post-write verification using strongly consistent R2 listing:
+  // if simultaneous uploads pushed aggregate bytes/count over budget, deterministically
+  // roll back the excess object(s) before linking in any GitHub issue.
+  const after = await listFeedbackVideos(env.FEEDBACK_VIDEOS);
+  const rollback = async () => {
+    try { await env.FEEDBACK_VIDEOS.delete(objectKey); } catch { /* Best-effort rollback. */ }
+  };
+  if (!after.ok) {
+    await rollback();
+    return {
+      ok: false,
+      status: 503,
+      error: "Video storage is temporarily unavailable. Remove the video to submit text-only feedback."
+    };
+  }
+
+  after.objects.sort((a, b) => (a.uploadedMs - b.uploadedMs) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  let cumulativeBytes = 0;
+  let cumulativeCount = 0;
+  let foundSelf = false;
+  for (const item of after.objects) {
+    cumulativeBytes += item.size;
+    cumulativeCount += 1;
+    if (item.key === objectKey) {
+      foundSelf = true;
+      break;
+    }
+  }
+
+  if (!foundSelf || cumulativeBytes > budgetBytes || cumulativeCount > MAX_BUCKET_OBJECTS) {
+    await rollback();
+    return {
+      ok: false,
+      status: 503,
+      error: "Video attachment storage budget is full. Remove the video to submit text-only feedback."
+    };
+  }
+
+  return { ok: true };
 }
 
 export function buildVideoRetrievalUrl(env, allowedOrigin, objectKey) {
@@ -117,17 +253,23 @@ function validateIsoBmffBrands(bytes, mimeType) {
   const majorBrand = readAscii(bytes, 8, 4);
   if (REJECTED_ISOBMFF_MAJOR_BRANDS.has(majorBrand)) return false;
 
-  const brands = [majorBrand];
-  for (let pos = 16; pos + 4 <= ftypSize; pos += 4) {
-    brands.push(readAscii(bytes, pos, 4));
-  }
-
+  // Check major brand first and scan compatible brands incrementally with a strict bound
+  // to avoid CPU/memory amplification on crafted multi-megabyte ftyp boxes.
+  const scanEnd = Math.min(ftypSize, 16 + MAX_FTYP_COMPATIBLE_BRANDS * 4);
   if (mimeType === "video/quicktime") {
-    return brands.includes("qt  ");
+    if (majorBrand === "qt  ") return true;
+    for (let pos = 16; pos + 4 <= scanEnd; pos += 4) {
+      if (readAscii(bytes, pos, 4) === "qt  ") return true;
+    }
+    return false;
   }
   if (mimeType === "video/mp4") {
     if (majorBrand === "qt  ") return false;
-    return brands.some(brand => MP4_VIDEO_BRANDS.has(brand));
+    if (MP4_VIDEO_BRANDS.has(majorBrand)) return true;
+    for (let pos = 16; pos + 4 <= scanEnd; pos += 4) {
+      if (MP4_VIDEO_BRANDS.has(readAscii(bytes, pos, 4))) return true;
+    }
+    return false;
   }
   return false;
 }

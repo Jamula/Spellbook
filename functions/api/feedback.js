@@ -11,6 +11,7 @@ import {
   createOpaqueVideoKey,
   formatVideoSize,
   isVideoUploadConfigured,
+  storeVideoWithinBudget,
   validateVideoUpload
 } from "../_lib/feedback-video.js";
 
@@ -173,17 +174,15 @@ export async function onRequestPost({ request, env }) {
   let videoUrl = null;
   if (validatedVideo) {
     objectKey = createOpaqueVideoKey(validatedVideo.mimeType);
-    try {
-      await env.FEEDBACK_VIDEOS.put(objectKey, validatedVideo.bytes, {
-        httpMetadata: { contentType: validatedVideo.mimeType },
-        customMetadata: {
-          uploadedAt: new Date().toISOString(),
-          sizeBytes: String(validatedVideo.bytes.byteLength),
-          durationSeconds: String(Math.round(validatedVideo.durationSeconds * 10) / 10)
-        }
-      });
-    } catch {
-      return json({ error: "Video upload unavailable" }, 502);
+    const stored = await storeVideoWithinBudget({
+      env,
+      objectKey,
+      bytes: validatedVideo.bytes,
+      mimeType: validatedVideo.mimeType,
+      durationSeconds: validatedVideo.durationSeconds
+    });
+    if (!stored.ok) {
+      return json({ error: stored.error }, stored.status);
     }
     videoUrl = buildVideoRetrievalUrl(env, allowedOrigin(env), objectKey);
   }

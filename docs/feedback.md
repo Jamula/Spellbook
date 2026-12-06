@@ -28,14 +28,15 @@ Cloudflare R2's free tier provides:
 
 To keep usage well within the free tier and prevent unexpected billing:
 - **Allowed formats (client + server MIME & magic-byte enforced):** `video/mp4` (`.mp4`), `video/quicktime` (`.mov`), `video/webm` (`.webm`). Image/audio ISO BMFF brands (`heic`, `avif`, `M4A `, etc.) and non-WebM EBML files are rejected.
-- **Maximum clip size:** **10 MiB** (`10,485,760` bytes) per report. Even 500 uploaded clips at full size remain under 5 GB (half the free tier).
+- **Maximum clip size:** **10 MiB** (`10,485,760` bytes) per report.
+- **Hard fail-closed aggregate storage budget (enforced server-side before and after every write):** `FEEDBACK_VIDEOS` enforces an **8 GiB** total byte budget (`8,589,934,592` bytes, optionally lowered via `FEEDBACK_VIDEO_STORAGE_BUDGET_BYTES`) and **800-object** cap across all `fv-` objects — safely below R2's 10 GB free-tier allowance. Because R2 `list()` is strongly consistent after `put()`, every upload checks the budget both pre-write and post-write and deterministically rolls back (`delete()`) any excess concurrent write with HTTP `503` so concurrent uploads cannot exceed the free-tier allowance.
 - **Maximum clip duration:** **60 seconds**, validated on the client via `<video preload="metadata">` and verified server-side from MP4/MOV `mvhd` and WebM `Info/Duration` container metadata.
-- **Lifecycle retention (required before enabling in production):** Configure an R2 bucket lifecycle rule to automatically delete objects after **90 days** (or shorter, e.g., 30–60 days) so old feedback clips expire automatically and total bucket storage stays far below 10 GB.
-- **Billing safeguard:** Enable Cloudflare usage notifications/alerts on the R2 bucket so the owner is alerted well before approaching free-tier thresholds.
+- **Lifecycle retention (required before enabling in production):** Configure an R2 bucket lifecycle rule to automatically delete objects after **30 days** (prefix: `fv-`) so storage capacity recycles steadily alongside the hard 8 GiB server budget.
+- **Billing safeguard:** Enable Cloudflare usage notifications/alerts on the R2 bucket as an additional defense-in-depth signal.
 
 ### Bucket binding steps in Cloudflare Dashboard (owner action)
 1. In Cloudflare Dashboard -> **R2 Object Storage**, create a dedicated bucket (for example, `spellbook-feedback-videos`) using the **Standard** storage class.
-2. Add an **Object Lifecycle Rule** on that bucket to expire/delete objects after **90 days** (prefix: `fv-`).
+2. Add an **Object Lifecycle Rule** on that bucket to expire/delete objects after **30 days** (prefix: `fv-`).
 3. In Cloudflare Dashboard -> **Workers & Pages -> spellbook -> Settings -> Functions -> R2 bucket bindings**, bind variable name **`FEEDBACK_VIDEOS`** to `spellbook-feedback-videos` (Production; optionally Preview only if preview feedback is explicitly authorized).
 4. **Retrieval URL options:**
    - **Default (zero extra DNS setup):** Leave `FEEDBACK_MEDIA_BASE_URL` unset. Issues link to `https://spellbook-ag4.pages.dev/api/feedback-media/fv-<uuid>.<ext>`, served safely by `functions/api/feedback-media/[key].js` with strict opaque-key validation, `X-Content-Type-Options: nosniff`, playback-compatible CSP (`default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`), and `Range` support for direct Safari `<video>` playback.

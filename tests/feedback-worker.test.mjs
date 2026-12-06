@@ -10,9 +10,11 @@ import {
 } from '../functions/api/feedback-media/[key].js';
 import {
   ALLOWED_VIDEO_MIME_TYPES,
+  MAX_BUCKET_STORAGE_BYTES,
   MAX_MULTIPART_BYTES,
   MAX_VIDEO_BYTES,
-  MAX_VIDEO_DURATION_SECONDS
+  MAX_VIDEO_DURATION_SECONDS,
+  validateVideoUpload
 } from '../functions/_lib/feedback-video.js';
 
 const envBase = {
@@ -27,21 +29,47 @@ const payload = {
   token: 'valid-single-use-challenge-token'
 };
 
-function createFakeR2({ failPut = false } = {}) {
+function createFakeR2({ failPut = false, failList = false, failListOnCall = null, pageSize = 1000, onBeforePut = null } = {}) {
   const objects = new Map();
   const puts = [];
   const deletes = [];
   const gets = [];
+  const lists = [];
+  let listCalls = 0;
+  let seq = 0;
   return {
     objects,
     puts,
     deletes,
     gets,
+    lists,
+    async list(options = {}) {
+      listCalls += 1;
+      lists.push(options);
+      if (failList || (failListOnCall !== null && listCalls === failListOnCall)) {
+        throw new Error('R2 list failed');
+      }
+      const prefix = options.prefix || '';
+      const all = [...objects.entries()]
+        .filter(([key]) => key.startsWith(prefix))
+        .map(([key, entry]) => ({ key, size: entry.size, uploaded: entry.uploaded }));
+      const start = options.cursor ? Number(options.cursor) : 0;
+      const limit = Math.min(options.limit || pageSize, pageSize);
+      const slice = all.slice(start, start + limit);
+      const next = start + slice.length;
+      const truncated = next < all.length;
+      return {
+        objects: slice,
+        truncated,
+        ...(truncated ? { cursor: String(next) } : {})
+      };
+    },
     async put(key, value, options = {}) {
+      if (typeof onBeforePut === 'function') await onBeforePut(key);
       puts.push({ key, byteLength: value.byteLength, options });
       if (failPut) throw new Error('R2 write failed');
       const bytes = value instanceof Uint8Array ? new Uint8Array(value) : new Uint8Array(await value.arrayBuffer());
-      objects.set(key, { bytes, size: bytes.byteLength, options });
+      objects.set(key, { bytes, size: bytes.byteLength, options, uploaded: new Date(1700000000000 + (++seq) * 1000) });
     },
     async delete(key) {
       deletes.push(key);
@@ -211,6 +239,14 @@ test('public config never returns a private token or secret and reports videoUpl
     env: { ...envBase, FEEDBACK_VIDEOS: createFakeR2(), FEEDBACK_MEDIA_BASE_URL: 'http://insecure.example' }
   });
   assert.equal((await badBaseUrl.json()).videoUploadsEnabled, false);
+
+  // Invalid or over-free-tier FEEDBACK_VIDEO_STORAGE_BUDGET_BYTES fails closed.
+  for (const badBudget of ['0', '-1', 'not-a-number', String(MAX_BUCKET_STORAGE_BYTES + 1)]) {
+    const res = await onRequestGet({
+      env: { ...envBase, FEEDBACK_VIDEOS: createFakeR2(), FEEDBACK_VIDEO_STORAGE_BUDGET_BYTES: badBudget }
+    });
+    assert.equal((await res.json()).videoUploadsEnabled, false, `Expected budget ${badBudget} to fail closed`);
+  }
 
   // Unconfigured feedback keeps both enabled and videoUploadsEnabled false even when R2 is bound.
   const unconfigured = await onRequestGet({ env: { FEEDBACK_VIDEOS: createFakeR2() } });
@@ -616,6 +652,106 @@ test('R2 failure avoids GitHub creation and GitHub failure cleans up the uploade
   assert.equal(r2.puts.length, 1);
   assert.deepEqual(r2.deletes, [r2.puts[0].key]);
   assert.equal(r2.objects.size, 0);
+});
+
+test('aggregate R2 storage budget fails closed pre-write, on list outages, and under concurrent uploads', async () => {
+  const mp4 = buildIsoBmffVideo({ brand: 'isom', durationSeconds: 9 });
+  const okFetcher = async (url) => String(url).includes('/siteverify')
+    ? Response.json({ success: true, action: 'spellbook_feedback', hostname: 'spellbook-ag4.pages.dev' })
+    : Response.json({ html_url: 'https://github.com/Jamula/Spellbook/issues/208' }, { status: 201 });
+
+  // 1. Pre-write budget full -> rejects with 503 before R2 put or GitHub call.
+  const fullR2 = createFakeR2({ pageSize: 1 });
+  await fullR2.put('fv-11111111-1111-4111-8111-111111111111.mp4', mp4);
+  let githubCalls = 0;
+  const fullRes = await runRequest(
+    multipartReq({ ...payload, publicAttachmentConsent: 'true', video: { bytes: mp4, type: 'video/mp4' } }),
+    async (url) => {
+      if (String(url).includes('/siteverify'))
+        return Response.json({ success: true, action: 'spellbook_feedback', hostname: 'spellbook-ag4.pages.dev' });
+      githubCalls += 1;
+      return Response.json({ html_url: 'https://github.com/Jamula/Spellbook/issues/208' }, { status: 201 });
+    },
+    { ...envBase, FEEDBACK_VIDEOS: fullR2, FEEDBACK_VIDEO_STORAGE_BUDGET_BYTES: String(mp4.byteLength + 10) }
+  );
+  assert.equal(fullRes.status, 503);
+  assert.equal(fullR2.puts.length, 1); // Only the pre-seeded object; no new put.
+  assert.equal(githubCalls, 0);
+
+  // 2. Post-write list outage -> fails closed with 503 and rolls back the newly written object.
+  const flakyR2 = createFakeR2({ failListOnCall: 2 });
+  const flakyRes = await runRequest(
+    multipartReq({ ...payload, publicAttachmentConsent: 'true', video: { bytes: mp4, type: 'video/mp4' } }),
+    okFetcher,
+    { ...envBase, FEEDBACK_VIDEOS: flakyR2 }
+  );
+  assert.equal(flakyRes.status, 503);
+  assert.equal(flakyR2.puts.length, 1);
+  assert.equal(flakyR2.deletes.length, 1);
+  assert.equal(flakyR2.objects.size, 0);
+
+  // 3. Two concurrent uploads racing for a budget that fits exactly 1 clip:
+  // both pass pre-write list(), then post-write strongly consistent list() keeps 1 and rolls back 1.
+  let arrived = 0;
+  let releaseBarrier;
+  const barrier = new Promise(resolve => { releaseBarrier = resolve; });
+  const raceR2 = createFakeR2({
+    async onBeforePut() {
+      arrived += 1;
+      if (arrived === 2) releaseBarrier();
+      await barrier;
+    }
+  });
+  const raceEnv = {
+    ...envBase,
+    FEEDBACK_VIDEOS: raceR2,
+    FEEDBACK_VIDEO_STORAGE_BUDGET_BYTES: String(mp4.byteLength + 5)
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = okFetcher;
+  let raceResponses;
+  try {
+    raceResponses = await Promise.all([
+      onRequestPost({
+        request: multipartReq({ ...payload, publicAttachmentConsent: 'true', video: { bytes: mp4, type: 'video/mp4' } }),
+        env: raceEnv
+      }),
+      onRequestPost({
+        request: multipartReq({ ...payload, publicAttachmentConsent: 'true', video: { bytes: mp4, type: 'video/mp4' } }),
+        env: raceEnv
+      })
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  const statuses = raceResponses.map(r => r.status).sort();
+  assert.deepEqual(statuses, [201, 503]);
+  assert.equal(raceR2.objects.size, 1);
+  assert.equal(raceR2.deletes.length, 1);
+});
+
+test('crafted multi-megabyte ftyp boxes are checked in bounded time without allocating all compatible brands', () => {
+  // Craft a 4 MiB ftyp box containing ~1 million non-matching compatible brands, followed by a valid moov/mvhd.
+  const ftypSize = 4 * 1024 * 1024;
+  const validTail = buildIsoBmffVideo({ brand: 'isom', durationSeconds: 10 }).subarray(20); // moov+mvhd
+  const crafted = new Uint8Array(ftypSize + validTail.byteLength);
+  const view = new DataView(crafted.buffer);
+  view.setUint32(0, ftypSize, false);
+  writeAscii(crafted, 4, 'ftyp');
+  writeAscii(crafted, 8, 'xxxx'); // Non-matching major brand
+  // Place a matching brand far past the 64-brand scan bound to prove scanning is strictly bounded.
+  writeAscii(crafted, ftypSize - 4, 'isom');
+  crafted.set(validTail, ftypSize);
+
+  const rejected = validateVideoUpload({ bytes: crafted, mimeType: 'video/mp4', reportedDurationSeconds: null });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.status, 415);
+
+  // Fast-path: when majorBrand already matches, validation succeeds immediately without scanning compatible brands.
+  writeAscii(crafted, 8, 'isom');
+  const accepted = validateVideoUpload({ bytes: crafted, mimeType: 'video/mp4', reportedDurationSeconds: null });
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.durationSeconds, 10);
 });
 
 test('feedback-media retrieval endpoint enforces opaque keys, security headers, HEAD, and Range playback', async () => {
