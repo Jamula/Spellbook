@@ -8,7 +8,11 @@ builder.RootComponents.Add<App>("#app");
 builder.RootComponents.Add<HeadOutlet>("head::after");
 builder.Services.AddScoped(_ => new HttpClient { BaseAddress = new Uri(builder.HostEnvironment.BaseAddress) });
 builder.Services.AddScoped<DeckStore>();
-builder.Services.AddScoped(sp => ExternalDeckImportService.CreateDefault(sp.GetRequiredService<HttpClient>()));
+builder.Services.AddScoped(sp =>
+{
+    var httpClient = sp.GetRequiredService<HttpClient>();
+    return ExternalDeckImportService.CreateWithPagesProxy(httpClient, httpClient.BaseAddress);
+});
 builder.Services.AddScoped<IPkceAuthRequestStore, BrowserPkceAuthRequestStore>();
 builder.Services.AddScoped<AuthConfigClient>(sp => new AuthConfigClient(sp.GetRequiredService<HttpClient>()));
 builder.Services.AddScoped<OidcTokenClient>(sp => new OidcTokenClient(sp.GetRequiredService<HttpClient>()));

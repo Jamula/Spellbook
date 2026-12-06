@@ -758,6 +758,58 @@ public sealed class ExternalDeckImportTests
             refreshService.RefreshProxyAvailabilityAsync(origin, callerCts.Token));
     }
 
+    [TestMethod]
+    public async Task CreateWithPagesProxyFallsBackToDisabledLocalServiceForUnsafeOrigins()
+    {
+        var requests = new List<Uri>();
+        using var handler = new StubHttpMessageHandler((request, _) =>
+        {
+            requests.Add(request.RequestUri!);
+            return CreateJsonResponse("""{"proxyEnabled":true,"providers":{"moxfield":{"enabled":true}}}""");
+        });
+        using var client = new HttpClient(handler, disposeHandler: false);
+
+        foreach (var service in new Uri?[]
+        {
+            null,
+            new Uri("http://localhost:5000/"),
+            new Uri("http://127.0.0.1:4173/"),
+            new Uri("https://localhost:5001/"),
+            new Uri("https://jamula.github.io/Spellbook/")
+        }.Select(unsafeOrigin => ExternalDeckImportService.CreateWithPagesProxy(
+            client,
+            unsafeOrigin,
+            [DeckProviderKind.Moxfield])))
+        {
+            TestChecks.IsNull(service.ProxyOrigin);
+            TestChecks.All(service.GetProviders(), provider => TestChecks.IsFalse(provider.IsDirectImportAvailable));
+            TestChecks.Empty(await service.RefreshProxyAvailabilityAsync());
+        }
+
+        var directUnsafe = new ExternalDeckImportService(
+            new StubTransport((uri, _) =>
+            {
+                requests.Add(uri);
+                return Task.FromResult(new DeckProviderHttpResponse(200, """{"proxyEnabled":true,"providers":{"moxfield":{"enabled":true}}}"""));
+            }),
+            [],
+            proxyOrigin: new Uri("http://localhost/"));
+        TestChecks.IsNull(directUnsafe.ProxyOrigin);
+        TestChecks.Empty(await directUnsafe.RefreshProxyAvailabilityAsync());
+        TestChecks.Empty(requests);
+
+        var safeOrigin = new Uri("https://spellbook-ag4.pages.dev/");
+        var safeService = ExternalDeckImportService.CreateWithPagesProxy(client, safeOrigin);
+        TestChecks.AreEqual(safeOrigin, safeService.ProxyOrigin);
+        TestChecks.All(safeService.GetProviders(), provider => TestChecks.IsFalse(provider.IsDirectImportAvailable));
+
+        var enabled = await safeService.RefreshProxyAvailabilityAsync();
+        TestChecks.AreEqual(DeckProviderKind.Moxfield, enabled.Single());
+        TestChecks.Single(requests);
+        TestChecks.AreEqual("https://spellbook-ag4.pages.dev/api/deck-import", requests[0].AbsoluteUri);
+        TestChecks.IsTrue(safeService.GetProviders().Single(p => p.Kind == DeckProviderKind.Moxfield).IsDirectImportAvailable);
+    }
+
     private static AngleSharp.Dom.IElement Button<T>(IRenderedComponent<T> component, string text)
         where T : IComponent =>
         component.FindAll("button").Single(b => b.TextContent == text);

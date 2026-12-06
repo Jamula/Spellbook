@@ -1,3 +1,5 @@
+using System.Net;
+using System.Text;
 using Bunit;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -338,6 +340,290 @@ public sealed class ExternalDeckImportComponentTests
         TestChecks.Contains("Could not save the imported deck: A backup can contain at most 500 decks.", external.Markup);
         TestChecks.Contains("Review: Service Deck 501 · 1 cards", external.Markup);
         TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
+    }
+
+    [TestMethod]
+    public async Task ProxyAvailabilityDiscoveryEnablesMoxfieldFetchPreviewAndImportWhileKeepingOtherProvidersDisabled()
+    {
+        var origin = new Uri("https://spellbook-ag4.pages.dev/");
+        var requests = new List<Uri>();
+        using var handler = new StubHttpMessageHandler((request, _) =>
+        {
+            requests.Add(request.RequestUri!);
+            if (request.RequestUri!.AbsoluteUri == "https://spellbook-ag4.pages.dev/api/deck-import")
+            {
+                return JsonResponse("""
+                    {
+                      "proxyEnabled": true,
+                      "providers": {
+                        "moxfield": { "enabled": true },
+                        "archidekt": { "enabled": true },
+                        "scryfall": { "enabled": false }
+                      }
+                    }
+                    """);
+            }
+
+            if (request.RequestUri.AbsoluteUri == "https://spellbook-ag4.pages.dev/api/deck-import?provider=moxfield&id=AbCdEf_12345")
+            {
+                return JsonResponse("""
+                    {
+                      "name": "Proxy Angels",
+                      "format": "Commander",
+                      "cards": [
+                        { "name": "Avacyn, Angel of Hope", "quantity": 1, "section": "Commander", "hasPrintingDetails": true },
+                        { "name": "Plains", "quantity": 35, "section": "Main", "hasPrintingDetails": false }
+                      ]
+                    }
+                    """);
+            }
+
+            return StatusResponse(HttpStatusCode.NotFound);
+        });
+        using var client = new HttpClient(handler, disposeHandler: false) { BaseAddress = origin };
+        using var context = new BunitContext();
+        context.Services.AddSingleton(ExternalDeckImportService.CreateWithPagesProxy(client, client.BaseAddress));
+
+        var imported = new List<Spellbook.Models.Deck>();
+        var component = context.Render<ExternalDeckImport>(ps => ps
+            .Add(p => p.OnImport, Microsoft.AspNetCore.Components.EventCallback.Factory.Create<Spellbook.Models.Deck>(
+                this,
+                deck => imported.Add(deck))));
+
+        component.WaitForAssertion(() =>
+            TestChecks.Contains("Read-only public deck import is enabled via the Spellbook Pages proxy for Moxfield.", component.Markup));
+        TestChecks.Single(requests);
+        TestChecks.AreEqual("https://spellbook-ag4.pages.dev/api/deck-import", requests[0].AbsoluteUri);
+
+        // Archidekt and Scryfall remain permanently disabled even if the status payload claims otherwise.
+        component.Find("[aria-label='Deck service']").Change(nameof(DeckProviderKind.Archidekt));
+        TestChecks.Contains("Direct browser import is unavailable", component.Markup);
+        TestChecks.Contains("Export your deck as TXT or CSV from Archidekt", component.Markup);
+
+        component.Find("[aria-label='Deck service']").Change(nameof(DeckProviderKind.Scryfall));
+        TestChecks.Contains("Direct browser import is unavailable", component.Markup);
+        TestChecks.Contains("Export your deck as TXT or CSV from Scryfall", component.Markup);
+
+        // Fetch, preview, confirm, and import a public Moxfield deck through the same-origin proxy.
+        component.Find("[aria-label='Deck service']").Change(nameof(DeckProviderKind.Moxfield));
+        component.Find("[aria-label='Public deck URL or ID']").Change("https://moxfield.com/decks/AbCdEf_12345");
+        await FetchButton(component).ClickAsync();
+
+        TestChecks.AreEqual(2, requests.Count);
+        TestChecks.AreEqual("https://spellbook-ag4.pages.dev/api/deck-import?provider=moxfield&id=AbCdEf_12345", requests[1].AbsoluteUri);
+        TestChecks.Empty(imported);
+        TestChecks.Contains("Review: Proxy Angels · 36 cards", component.Markup);
+        TestChecks.Contains("1 × Avacyn, Angel of Hope · Commander", component.Markup);
+        TestChecks.Contains("35 × Plains · Main", component.Markup);
+
+        component.Find("input[type=checkbox]").Change(true);
+        await component.FindAll("button").Single(b => b.TextContent == "Import reviewed service deck").ClickAsync();
+
+        TestChecks.Single(imported);
+        TestChecks.AreEqual("Proxy Angels", imported[0].Name);
+        TestChecks.AreEqual(36, imported[0].CardCount);
+        TestChecks.Contains("Service deck imported as a new deck.", component.Markup);
+    }
+
+    [TestMethod]
+    public async Task ProxyAvailabilityDiscoveryFailsClosedWithPasteFallbackWhenDisabledUnreachableOrLocal()
+    {
+        var origin = new Uri("https://spellbook-ag4.pages.dev/");
+
+        Func<HttpRequestMessage, CancellationToken, HttpResponseMessage>[] failureHandlers =
+        [
+            (_, _) => JsonResponse("""{"proxyEnabled":false,"providers":{"moxfield":{"enabled":false}}}"""),
+            (_, _) => StatusResponse(HttpStatusCode.NotFound),
+            (_, _) => throw new HttpRequestException("Offline")
+        ];
+
+        foreach (var behavior in failureHandlers)
+        {
+            var calls = 0;
+            using var handler = new StubHttpMessageHandler((request, ct) =>
+            {
+                calls++;
+                return behavior(request, ct);
+            });
+            using var client = new HttpClient(handler, disposeHandler: false) { BaseAddress = origin };
+            using var context = new BunitContext();
+            context.Services.AddSingleton(ExternalDeckImportService.CreateWithPagesProxy(client, client.BaseAddress));
+
+            var component = context.Render<ExternalDeckImport>();
+            component.WaitForAssertion(() => TestChecks.AreEqual(1, calls));
+            TestChecks.Contains("Direct browser import is unavailable", component.Markup);
+            TestChecks.Contains("Export your deck as TXT from Moxfield", component.Markup);
+
+            component.Find("[aria-label='Public deck URL or ID']").Change("AbCdEf_12345");
+            await FetchButton(component).ClickAsync();
+
+            TestChecks.AreEqual(1, calls);
+            TestChecks.Contains("Export your deck as TXT from Moxfield", component.Find("[role='status']").TextContent);
+        }
+
+        // Local/non-HTTPS host origin falls back cleanly to disabled local-only state with zero HTTP requests.
+        var localCalls = 0;
+        using var localHandler = new StubHttpMessageHandler((_, _) =>
+        {
+            localCalls++;
+            return JsonResponse("""{"proxyEnabled":true,"providers":{"moxfield":{"enabled":true}}}""");
+        });
+        using var localClient = new HttpClient(localHandler, disposeHandler: false)
+        {
+            BaseAddress = new Uri("http://localhost:5000/")
+        };
+        using var localContext = new BunitContext();
+        localContext.Services.AddSingleton(ExternalDeckImportService.CreateWithPagesProxy(localClient, localClient.BaseAddress));
+
+        var localComponent = localContext.Render<ExternalDeckImport>();
+        TestChecks.AreEqual(0, localCalls);
+        TestChecks.Contains("Direct browser import is unavailable", localComponent.Markup);
+        TestChecks.Contains("Export your deck as TXT from Moxfield", localComponent.Markup);
+    }
+
+    [TestMethod]
+    public async Task DelayedProxyAvailabilityDiscoveryDisablesFetchUntilCompleteThenPreviewsCleanly()
+    {
+        var origin = new Uri("https://spellbook-ag4.pages.dev/");
+        var requests = new List<Uri>();
+        var statusResponseTcs = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var handler = new StubHttpMessageHandler((request, _) =>
+        {
+            requests.Add(request.RequestUri!);
+            if (request.RequestUri!.AbsoluteUri == "https://spellbook-ag4.pages.dev/api/deck-import")
+            {
+                return statusResponseTcs.Task;
+            }
+
+            if (request.RequestUri.AbsoluteUri == "https://spellbook-ag4.pages.dev/api/deck-import?provider=moxfield&id=AbCdEf_12345")
+            {
+                return Task.FromResult(JsonResponse("""
+                    {
+                      "name": "Delayed Proxy Angels",
+                      "format": "Commander",
+                      "cards": [
+                        { "name": "Avacyn, Angel of Hope", "quantity": 1, "section": "Commander", "hasPrintingDetails": true },
+                        { "name": "Plains", "quantity": 35, "section": "Main", "hasPrintingDetails": false }
+                      ]
+                    }
+                    """));
+            }
+
+            return Task.FromResult(StatusResponse(HttpStatusCode.NotFound));
+        });
+        using var client = new HttpClient(handler, disposeHandler: false) { BaseAddress = origin };
+        using var context = new BunitContext();
+        context.Services.AddSingleton(ExternalDeckImportService.CreateWithPagesProxy(client, client.BaseAddress));
+
+        var component = context.Render<ExternalDeckImport>();
+        TestChecks.Single(requests);
+        TestChecks.AreEqual("https://spellbook-ag4.pages.dev/api/deck-import", requests[0].AbsoluteUri);
+        TestChecks.IsTrue(FetchButton(component).HasAttribute("disabled"));
+
+        // Clicking Fetch while discovery is pending must not trigger an unavailable-provider error.
+        component.Find("[aria-label='Public deck URL or ID']").Change("https://moxfield.com/decks/AbCdEf_12345");
+        await FetchButton(component).ClickAsync();
+        TestChecks.Single(requests);
+        TestChecks.Empty(component.FindAll("[role='status']"));
+        TestChecks.IsTrue(FetchButton(component).HasAttribute("disabled"));
+
+        statusResponseTcs.SetResult(JsonResponse("""
+            {
+              "proxyEnabled": true,
+              "providers": {
+                "moxfield": { "enabled": true }
+              }
+            }
+            """));
+
+        component.WaitForAssertion(() =>
+        {
+            TestChecks.Contains("Read-only public deck import is enabled via the Spellbook Pages proxy for Moxfield.", component.Markup);
+            TestChecks.IsFalse(FetchButton(component).HasAttribute("disabled"));
+        });
+        TestChecks.Empty(component.FindAll("[role='status']"));
+
+        await FetchButton(component).ClickAsync();
+
+        TestChecks.AreEqual(2, requests.Count);
+        TestChecks.AreEqual("https://spellbook-ag4.pages.dev/api/deck-import?provider=moxfield&id=AbCdEf_12345", requests[1].AbsoluteUri);
+        TestChecks.Empty(component.FindAll("[role='status']"));
+        TestChecks.Contains("Review: Delayed Proxy Angels · 36 cards", component.Markup);
+        TestChecks.Contains("1 × Avacyn, Angel of Hope · Commander", component.Markup);
+        TestChecks.Contains("35 × Plains · Main", component.Markup);
+    }
+
+    [TestMethod]
+    public void DisposingComponentDuringPendingProxyAvailabilityRefreshCancelsCleanlyWithoutThrowing()
+    {
+        var origin = new Uri("https://spellbook-ag4.pages.dev/");
+        var tcs = new TaskCompletionSource<DeckProviderHttpResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Uri? observedUri = null;
+        CancellationToken observedToken = default;
+
+        var transport = new StubTransport((uri, token) =>
+        {
+            observedUri = uri;
+            observedToken = token;
+            token.Register(() => tcs.TrySetCanceled(token));
+            return tcs.Task;
+        });
+
+        using var context = new BunitContext();
+        context.Services.AddSingleton(new ExternalDeckImportService(transport, [], proxyOrigin: origin));
+
+        var component = context.Render<ExternalDeckImport>();
+        TestChecks.AreEqual("https://spellbook-ag4.pages.dev/api/deck-import", observedUri?.AbsoluteUri);
+        TestChecks.IsFalse(observedToken.IsCancellationRequested);
+        TestChecks.IsFalse(tcs.Task.IsCompleted);
+        TestChecks.Contains("Direct browser import is unavailable", component.Markup);
+
+        component.Instance.Dispose();
+
+        TestChecks.IsTrue(observedToken.IsCancellationRequested);
+        TestChecks.IsTrue(tcs.Task.IsCanceled);
+    }
+
+    private static HttpResponseMessage JsonResponse(string json) =>
+        new(HttpStatusCode.OK)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        };
+
+    private static HttpResponseMessage StatusResponse(HttpStatusCode statusCode) =>
+        new(statusCode);
+
+    private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)
+        : HttpMessageHandler
+    {
+        private readonly List<HttpResponseMessage> responses = [];
+
+        public StubHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, HttpResponseMessage> handler)
+            : this((request, cancellationToken) => Task.FromResult(handler(request, cancellationToken)))
+        {
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var response = await handler(request, cancellationToken);
+            responses.Add(response);
+            return response;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                foreach (var response in responses)
+                {
+                    response.Dispose();
+                }
+
+                responses.Clear();
+            }
+
+            base.Dispose(disposing);
+        }
     }
 
     private static AngleSharp.Dom.IElement FetchButton(IRenderedComponent<ExternalDeckImport> component) =>
