@@ -35,9 +35,18 @@ public sealed class PagesProxyDeckProviderAdapter : IDeckProviderAdapter
         origin is not null
         && origin.IsAbsoluteUri
         && DeckProviderUrlParser.IsSafeEndpointUri(origin, [origin.Host])
+        && !IsLocalOrInternalHost(origin.Host)
         && string.IsNullOrEmpty(origin.Query)
         && string.IsNullOrEmpty(origin.Fragment)
         && origin.AbsolutePath == "/";
+
+    private static bool IsLocalOrInternalHost(string host) =>
+        string.IsNullOrEmpty(host)
+        || host.EndsWith('.')
+        || !host.Contains('.')
+        || host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase)
+        || host.EndsWith(".local", StringComparison.OrdinalIgnoreCase)
+        || host.EndsWith(".internal", StringComparison.OrdinalIgnoreCase);
 
     public Uri BuildEndpoint(DeckProviderReference reference)
     {

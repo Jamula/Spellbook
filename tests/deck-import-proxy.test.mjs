@@ -317,6 +317,26 @@ test('normalizer handles Moxfield v2 shape, omitted/blank formats, unknown forma
     { name: 'OverlongFormat', format: 'f'.repeat(81), mainboard: { a: { quantity: 1, card: { name: 'Opt' } } } },
     { name: 'ControlCharFormat', format: 'Modern\nBad', mainboard: { a: { quantity: 1, card: { name: 'Opt' } } } },
     { name: 'Empty', boards: { mainboard: { cards: {} } } },
+    { name: 'ArrayBoards', boards: [] },
+    {
+      name: 'MalformedBoardV3',
+      boards: {
+        commanders: { cards: { c1: { quantity: 1, card: { name: 'Avacyn, Angel of Hope' } } } },
+        mainboard: []
+      }
+    },
+    {
+      name: 'MalformedBoardCardsV3',
+      boards: {
+        commanders: { cards: { c1: { quantity: 1, card: { name: 'Avacyn, Angel of Hope' } } } },
+        mainboard: { cards: [] }
+      }
+    },
+    {
+      name: 'MalformedBoardV2',
+      commanders: { c1: { quantity: 1, card: { name: 'Avacyn, Angel of Hope' } } },
+      mainboard: []
+    },
     { name: 'BadQty', boards: { mainboard: { cards: { a: { quantity: 0, card: { name: 'Opt' } } } } } },
     { name: 'BadCard', boards: { mainboard: { cards: { a: { quantity: 1, card: { name: '' } } } } } }
   ]) {
@@ -456,6 +476,28 @@ test('upstream redirects, non-JSON WAF responses, 404/403, 5xx, timeout, and >2M
   });
   assert.equal(headerLargeResp.status, 502);
   assert.equal((await headerLargeResp.json()).code, 'response_too_large');
+
+  // Invalid UTF-8 in streaming response cancels the reader and returns 502 malformed_payload.
+  let badUtf8Cancelled = false;
+  const badUtf8Stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array([0xff, 0xfe]));
+    },
+    cancel() {
+      badUtf8Cancelled = true;
+    }
+  });
+  const badUtf8Resp = await handleDeckImportRequest({
+    request: req(),
+    env: ENABLED_ENV,
+    fetchImpl: async () => new Response(badUtf8Stream, {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    })
+  });
+  assert.equal(badUtf8Resp.status, 502);
+  assert.equal((await badUtf8Resp.json()).code, 'malformed_payload');
+  assert.equal(badUtf8Cancelled, true);
 });
 
 test('rate limiter enforces provider pacing, per-client window, and upstream 429 Retry-After cooldowns', async () => {

@@ -603,6 +603,11 @@ public sealed class ExternalDeckImportTests
         TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://spellbook-ag4.pages.dev:8443/")));
         TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://localhost/")));
         TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://127.0.0.1/")));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://printer.local/")));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://metadata.internal/")));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://app.localhost/")));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://intranet/")));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://spellbook-ag4.pages.dev./")));
         TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://spellbook-ag4.pages.dev/sub")));
         TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://spellbook-ag4.pages.dev/?a=1")));
         TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://spellbook-ag4.pages.dev/#frag")));

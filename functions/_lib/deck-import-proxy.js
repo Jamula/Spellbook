@@ -345,22 +345,34 @@ function mapMoxfieldFormat(rawFormat) {
 
 function collectMoxfieldBoardEntries(raw) {
   const boards = [];
-  if (raw.boards && typeof raw.boards === 'object' && !Array.isArray(raw.boards)) {
+  if (raw.boards !== undefined && raw.boards !== null) {
+    if (typeof raw.boards !== 'object' || Array.isArray(raw.boards)) {
+      throw new Error('Upstream deck boards must be a JSON object.');
+    }
     for (const [boardName, boardValue] of Object.entries(raw.boards)) {
       if (boardName.toLowerCase() === 'tokens') continue;
-      const cardsObj = boardValue && typeof boardValue === 'object' ? boardValue.cards : null;
-      if (cardsObj && typeof cardsObj === 'object' && !Array.isArray(cardsObj)) {
-        boards.push([boardName, Object.values(cardsObj)]);
+      if (boardValue === undefined || boardValue === null) continue;
+      if (typeof boardValue !== 'object' || Array.isArray(boardValue)) {
+        throw new Error(`Upstream deck board '${boardName}' must be a JSON object.`);
       }
+      const cardsObj = boardValue.cards;
+      if (cardsObj === undefined || cardsObj === null) continue;
+      if (typeof cardsObj !== 'object' || Array.isArray(cardsObj)) {
+        throw new Error(`Upstream deck board '${boardName}' cards must be a JSON object.`);
+      }
+      boards.push([boardName, Object.values(cardsObj)]);
     }
     return boards;
   }
 
   for (const boardName of ['commanders', 'mainboard', 'sideboard', 'maybeboard', 'companions']) {
+    if (!Object.hasOwn(raw, boardName)) continue;
     const cardsObj = raw[boardName];
-    if (cardsObj && typeof cardsObj === 'object' && !Array.isArray(cardsObj)) {
-      boards.push([boardName, Object.values(cardsObj)]);
+    if (cardsObj === undefined || cardsObj === null) continue;
+    if (typeof cardsObj !== 'object' || Array.isArray(cardsObj)) {
+      throw new Error(`Upstream deck board '${boardName}' must be a JSON object.`);
     }
+    boards.push([boardName, Object.values(cardsObj)]);
   }
   return boards;
 }
@@ -468,6 +480,9 @@ async function readBoundedText(response, maxBytes, signal) {
     }
     text += decoder.decode();
     return { truncated: false, text };
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
   } finally {
     if (signal) {
       signal.removeEventListener('abort', onAbort);
