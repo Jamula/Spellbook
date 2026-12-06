@@ -1,0 +1,68 @@
+@inject IServiceProvider Services
+@implements IDisposable
+
+@if (ShouldShow)
+{
+    <aside class="privacy-notice" aria-label="Optional analytics notice" data-clarity-mask="true">
+        <p>
+            <strong>Optional analytics are off.</strong>
+            Spellbook loads no third-party analytics unless you opt in. If enabled, Google Analytics counts only basic actions (<code>page_view</code>, <code>deck_created</code>, <code>card_added</code>, <code>backup_exported</code>, <code>feedback_opened</code>) and never deck names, card lists, IDs, or files.
+        </p>
+        <div class="privacy-notice-actions">
+            <button type="button" @onclick="Allow">Allow usage counts</button>
+            <button type="button" class="secondary" @onclick="Decline">Keep off</button>
+            <a href="/settings">Privacy settings</a>
+        </div>
+        @if (!string.IsNullOrEmpty(status))
+        {
+            <p role="status" aria-live="polite">@status</p>
+        }
+    </aside>
+}
+
+@code {
+    private AnalyticsConsentService? subscribedService;
+    private string status = "";
+
+    private AnalyticsConsentService? Analytics =>
+        Services.GetService(typeof(AnalyticsConsentService)) as AnalyticsConsentService;
+
+    private bool ShouldShow =>
+        Analytics is { IsGa4Configured: true, IsInitialized: true } analytics
+        && !analytics.CurrentState.Decided;
+
+    protected override void OnInitialized()
+    {
+        if (Analytics is { } service)
+        {
+            subscribedService = service;
+            service.StateChanged += OnStateChanged;
+        }
+    }
+
+    private async Task Allow()
+    {
+        if (Analytics is not { } service) return;
+        var result = await service.OptInUsageAsync();
+        if (result.Unavailable || !result.Saved || !result.State.Active)
+        {
+            status = "Optional analytics remain off because this browser could not save your choice.";
+        }
+    }
+
+    private async Task Decline()
+    {
+        if (Analytics is not { } service) return;
+        await service.DeclineOrRevokeAsync();
+    }
+
+    private void OnStateChanged() => _ = InvokeAsync(StateHasChanged);
+
+    public void Dispose()
+    {
+        if (subscribedService is not null)
+        {
+            subscribedService.StateChanged -= OnStateChanged;
+        }
+    }
+}

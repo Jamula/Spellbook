@@ -1,4 +1,5 @@
 @inject IJSRuntime JS
+@inject IServiceProvider Services
 
 <section class="feedback-section" aria-label="Feedback">
     <button type="button" class="feedback-link" @onclick="Open">Send feedback</button>
@@ -50,6 +51,8 @@
         available = false;
         try { available = await JS.InvokeAsync<bool>("spellbookFeedback.open", dialog); }
         catch (JSException) { available = false; }
+        if (Services.GetService(typeof(AnalyticsConsentService)) is AnalyticsConsentService analytics)
+            await analytics.TrackEventAsync(AnalyticsEventAllowlist.FeedbackOpened);
         if (!available)
             status = "In-app feedback is unavailable because secure submission is not configured or could not be reached.";
     }

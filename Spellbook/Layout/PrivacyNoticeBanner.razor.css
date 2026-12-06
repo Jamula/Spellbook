@@ -1,0 +1,30 @@
+.privacy-notice {
+    max-width: 1100px;
+    margin: 0 auto 1rem;
+    padding: 14px 18px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: #fff;
+    text-align: left;
+}
+
+.privacy-notice p {
+    margin: 0 0 10px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+.privacy-notice-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+}
+
+.privacy-notice-actions a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 4px 6px;
+    font-weight: 650;
+}
