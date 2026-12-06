@@ -1,3 +1,6 @@
+const spellbookStorageListeners = new Map();
+let nextSpellbookStorageListenerId = 1;
+
 window.spellbookStorage = {
   get: key => localStorage.getItem(key),
   set: (key, value) => localStorage.setItem(key, value),
@@ -10,6 +13,40 @@ window.spellbookStorage = {
       if (key !== null && key.startsWith(prefix)) matches.push(key);
     }
     return matches;
+  },
+  subscribe: (key, dotNetRef, methodName = 'OnStorageChanged') => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return 0;
+    const id = nextSpellbookStorageListenerId++;
+    const notify = () => {
+      try {
+        dotNetRef?.invokeMethodAsync?.(methodName)?.catch?.(() => {});
+      } catch {
+        // Ignore callbacks if the Blazor component has already been disposed.
+      }
+    };
+    const onStorage = event => {
+      if (!event || event.key === null || event.key === key) notify();
+    };
+    const onVisibilityChange = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') notify();
+    };
+    window.addEventListener('storage', onStorage);
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    spellbookStorageListeners.set(id, () => {
+      window.removeEventListener('storage', onStorage);
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    });
+    return id;
+  },
+  unsubscribe: id => {
+    const cleanup = spellbookStorageListeners.get(id);
+    if (!cleanup) return;
+    spellbookStorageListeners.delete(id);
+    cleanup();
   },
   download: (filename, content, contentType = 'application/json') => {
     const blob = new Blob([content], { type: contentType });

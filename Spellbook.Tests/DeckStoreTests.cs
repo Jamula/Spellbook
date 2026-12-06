@@ -182,6 +182,89 @@ public sealed class DeckStoreTests
     }
 
     [TestMethod]
+    public async Task SubscribeAndUnsubscribeManageStorageListenerLifecycle()
+    {
+        var js = new StorageRuntime();
+        var store = new DeckStore(js);
+        using var target = DotNetObjectReference.Create(new object());
+
+        var subscriptionId = await store.SubscribeAsync(target);
+        TestChecks.AreEqual(1, subscriptionId);
+        TestChecks.AreEqual("spellbookStorage.subscribe", js.LastCall);
+        TestChecks.AreEqual("spellbook.decks.v1", js.LastArguments[0]);
+
+        await store.UnsubscribeAsync(0);
+        TestChecks.AreEqual("spellbookStorage.subscribe", js.LastCall);
+
+        await store.UnsubscribeAsync(subscriptionId);
+        TestChecks.AreEqual("spellbookStorage.unsubscribe", js.LastCall);
+        TestChecks.AreEqual(1, js.LastArguments[0]);
+    }
+
+    [TestMethod]
+    public async Task LargeCollectionOverTwoMegabytesRoundTripsThroughSaveExportShareAndImport()
+    {
+        var js = new StorageRuntime();
+        var store = new DeckStore(js);
+        var largeDecks = Enumerable.Range(0, 25).Select(deckIndex => new Deck
+        {
+            Name = $"Large Deck {deckIndex:D2} " + new string('A', 60),
+            Format = "Commander",
+            Cards = Enumerable.Range(0, 400).Select(cardIndex => new DeckCard
+            {
+                Name = $"Card {deckIndex:D2}-{cardIndex:D4} " + new string('B', 40),
+                Quantity = 1,
+                Section = "Main",
+                Details = new CardDetails
+                {
+                    ManaValue = 3,
+                    ManaCost = "{2}{U}",
+                    TypeLine = "Creature — Wizard " + new string('C', 40),
+                    Colors = "U"
+                }
+            }).ToList()
+        }).ToList();
+
+        await store.SaveAsync(largeDecks);
+        TestChecks.IsTrue(System.Text.Encoding.UTF8.GetByteCount(js.StoredJson!) > 2_000_000);
+        TestChecks.IsTrue(System.Text.Encoding.UTF8.GetByteCount(js.StoredJson!) <= DeckStore.MaxBackupBytes);
+
+        await store.ExportAsync(largeDecks);
+        var exportedJson = TestChecks.IsType<string>(js.LastArguments[1]);
+        TestChecks.IsTrue(System.Text.Encoding.UTF8.GetByteCount(exportedJson) > 2_000_000);
+        TestChecks.AreEqual(25, store.ParseImport(exportedJson).Count);
+
+        await store.ShareAsync(largeDecks);
+        var sharedJson = TestChecks.IsType<string>(js.LastArguments[1]);
+        var restored = store.ParseImport(sharedJson);
+        TestChecks.AreEqual(25, restored.Count);
+        TestChecks.AreEqual(400, restored[0].CardCount);
+    }
+
+    [TestMethod]
+    public async Task SaveAndImportRejectCollectionsExceedingDeckOrBackupSizeLimits()
+    {
+        var store = new DeckStore(new StorageRuntime());
+        var tooManyDecks = Enumerable.Range(0, DeckStore.MaxDeckCount + 1).Select(_ => new Deck()).ToList();
+        await TestChecks.ThrowsAsync<InvalidDataException>(() => store.SaveAsync(tooManyDecks));
+
+        var oversizedJson = "[" + new string(' ', DeckStore.MaxBackupBytes) + "]";
+        TestChecks.Throws<InvalidDataException>(() => store.ParseImport(oversizedJson));
+
+        var oversizedCollection = Enumerable.Range(0, 200).Select(deckIndex => new Deck
+        {
+            Name = $"Oversized {deckIndex}",
+            Cards = Enumerable.Range(0, 250).Select(cardIndex => new DeckCard
+            {
+                Name = $"Card {deckIndex}-{cardIndex} " + new string('X', 120),
+                Quantity = 1,
+                Details = new CardDetails { TypeLine = new string('T', 200) }
+            }).ToList()
+        }).ToList();
+        await TestChecks.ThrowsAsync<InvalidDataException>(() => store.SaveAsync(oversizedCollection));
+    }
+
+    [TestMethod]
     public async Task SaveReportsStorageFailureRatherThanSilentlyLosingChanges()
     {
         var store = new DeckStore(new StorageRuntime { Failure = new JSException("Quota exceeded") });
@@ -445,6 +528,10 @@ public sealed class DeckStoreTests
                     break;
                 case "spellbookStorage.share":
                     return ValueTask.FromResult((TValue)(object)ShareOutcome);
+                case "spellbookStorage.subscribe":
+                    return ValueTask.FromResult((TValue)(object)1);
+                case "spellbookStorage.unsubscribe":
+                    break;
                 default:
                     throw new InvalidOperationException($"Unexpected JS call: {identifier}");
             }

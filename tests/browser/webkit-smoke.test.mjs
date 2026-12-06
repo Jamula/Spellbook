@@ -887,11 +887,13 @@ test('iPhone WebKit Settings preserves decks on negative inputs and storage erro
 
     await page.evaluate(() => {
       window.__sharedFiles = [];
+      window.__sharedPayloads = [];
       Object.defineProperty(navigator, 'canShare', { configurable: true, value: () => true });
       Object.defineProperty(navigator, 'share', {
         configurable: true,
         value: async payload => {
           window.__sharedFiles.push(payload.files[0].name);
+          window.__sharedPayloads.push(await payload.files[0].text());
           if (window.__sharedFiles.length === 2) {
             const err = new Error('Cancelled');
             err.name = 'AbortError';
@@ -900,13 +902,36 @@ test('iPhone WebKit Settings preserves decks on negative inputs and storage erro
         }
       });
     });
+
+    // Cross-tab edit updates Settings before Share without needing an extra async load on click.
+    const otherTab = await context.newPage();
+    try {
+      await openAppReady(otherTab);
+      await otherTab.evaluate(() => {
+        const decks = JSON.parse(localStorage.getItem('spellbook.decks.v1') ?? '[]');
+        decks.push({
+          id: '33333333-3333-3333-3333-333333333333',
+          name: 'Other Tab Deck',
+          format: 'Casual 60-card',
+          cards: [{ name: 'Mountain', quantity: 2, section: 'Main' }]
+        });
+        localStorage.setItem('spellbook.decks.v1', JSON.stringify(decks));
+      });
+    } finally { await otherTab.close(); }
+    // Wait deterministically for Settings' cross-tab storage listener to synchronize the new deck.
+    await page.locator('select[aria-label="Deck to export"] option', { hasText: 'Other Tab Deck' }).waitFor({ state: 'attached' });
+
     await shareButton.click();
     await page.getByText('JSON backup shared.').waitFor();
     await shareButton.click();
     await page.getByText('Backup share was cancelled.').waitFor();
-    const sharedNames = await page.evaluate(() => window.__sharedFiles);
+    const { sharedNames, sharedDecks } = await page.evaluate(() => ({
+      sharedNames: window.__sharedFiles,
+      sharedDecks: JSON.parse(window.__sharedPayloads[0]).map(d => d.name)
+    }));
     assert.equal(sharedNames.length, 2);
     assert.match(sharedNames[0], /^\d{4}-\d{2}-\d{2}-local-decks-\d+\.\d+\.\d+\.json$/);
+    assert.deepEqual(sharedDecks, ['Existing Deck', 'Other Tab Deck']);
 
     // Damaged storage: editor redirects to Settings without duplicated recovery controls;
     // Settings requires confirmation before restoring.

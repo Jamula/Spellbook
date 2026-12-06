@@ -1,4 +1,5 @@
 @page "/settings"
+@implements IAsyncDisposable
 @inject DeckStore Store
 @inject IServiceProvider Services
 @using Microsoft.AspNetCore.Components.Forms
@@ -57,18 +58,45 @@
     private bool loaded;
     private bool loadFailed;
     private bool confirmRecovery;
+    private DotNetObjectReference<Settings>? selfReference;
+    private int storageSubscriptionId;
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (!firstRender) return;
-        try { decks = await Store.LoadAsync(); }
-        catch (InvalidDataException ex) { loadFailed = true; error = ex.Message; }
+        await RefreshDecksAsync();
+        selfReference = DotNetObjectReference.Create(this);
+        storageSubscriptionId = await Store.SubscribeAsync(selfReference);
         loaded = true;
         StateHasChanged();
     }
 
+    [JSInvokable]
+    public async Task OnStorageChanged()
+    {
+        await RefreshDecksAsync();
+        StateHasChanged();
+    }
+
+    private async Task RefreshDecksAsync()
+    {
+        try
+        {
+            decks = await Store.LoadAsync();
+            loadFailed = false;
+            error = null;
+        }
+        catch (InvalidDataException ex)
+        {
+            loadFailed = true;
+            error = ex.Message;
+        }
+    }
+
     private async Task Export()
     {
+        await RefreshDecksAsync();
+        if (loadFailed) return;
         try
         {
             var account = Services.GetService(typeof(AccountSessionBoundary)) as AccountSessionBoundary;
@@ -127,6 +155,8 @@
         try
         {
             var imported = Store.ParseImport(await ReadBackup(e));
+            await RefreshDecksAsync();
+            if (loadFailed) return;
             foreach (var deck in imported) deck.Id = Guid.NewGuid();
             var candidate = decks.Concat(imported).ToList();
             await Store.SaveAsync(candidate);
@@ -149,9 +179,17 @@
 
     private static async Task<string> ReadBackup(InputFileChangeEventArgs e)
     {
-        if (e.File.Size > 2_000_000) throw new InvalidDataException("Backup must be smaller than 2 MB.");
-        using var stream = e.File.OpenReadStream(2_000_000);
+        if (e.File.Size > DeckStore.MaxBackupBytes) throw new InvalidDataException("Backup must be smaller than 10 MB.");
+        using var stream = e.File.OpenReadStream(DeckStore.MaxBackupBytes);
         using var reader = new StreamReader(stream);
         return await reader.ReadToEndAsync();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        var id = storageSubscriptionId;
+        storageSubscriptionId = 0;
+        await Store.UnsubscribeAsync(id);
+        selfReference?.Dispose();
     }
 }

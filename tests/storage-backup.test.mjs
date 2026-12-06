@@ -13,6 +13,7 @@ function createHarness(options = {}) {
   const revoked = [];
   const timers = [];
   const listeners = new Map();
+  const windowListeners = new Map();
 
   const localStorage = {
     getItem: key => (store.has(key) ? store.get(key) : null),
@@ -23,6 +24,7 @@ function createHarness(options = {}) {
   };
 
   const document = {
+    visibilityState: 'visible',
     body: {
       appendChild: node => appended.push(node)
     },
@@ -35,7 +37,10 @@ function createHarness(options = {}) {
       };
       return node;
     },
-    addEventListener: (name, fn) => listeners.set(name, fn)
+    addEventListener: (name, fn) => listeners.set(name, fn),
+    removeEventListener: (name, fn) => {
+      if (listeners.get(name) === fn) listeners.delete(name);
+    }
   };
 
   const URL = {
@@ -51,7 +56,12 @@ function createHarness(options = {}) {
     return timers.length;
   };
 
-  const window = {};
+  const window = {
+    addEventListener: (name, fn) => windowListeners.set(name, fn),
+    removeEventListener: (name, fn) => {
+      if (windowListeners.get(name) === fn) windowListeners.delete(name);
+    }
+  };
   const context = {
     window,
     localStorage,
@@ -72,6 +82,8 @@ function createHarness(options = {}) {
     revoked,
     timers,
     listeners,
+    windowListeners,
+    document,
     URL
   };
 }
@@ -191,4 +203,43 @@ test('clicking an enabled file input resets its value so re-selecting the same f
   const textInput = { tagName: 'INPUT', type: 'text', disabled: false, value: 'Alpha' };
   clickHandler({ target: textInput });
   assert.equal(textInput.value, 'Alpha');
+});
+
+test('subscribe notifies on matching storage and visibility changes and cleans up on unsubscribe', () => {
+  const h = createHarness();
+  const calls = [];
+  const dotNetRef = {
+    invokeMethodAsync: method => {
+      calls.push(method);
+      return Promise.resolve();
+    }
+  };
+
+  const id = h.api.subscribe('spellbook.decks.v1', dotNetRef);
+  assert.ok(id > 0);
+
+  const onStorage = h.windowListeners.get('storage');
+  const onVisibility = h.listeners.get('visibilitychange');
+  assert.equal(typeof onStorage, 'function');
+  assert.equal(typeof onVisibility, 'function');
+
+  onStorage({ key: 'other.key' });
+  assert.equal(calls.length, 0);
+
+  onStorage({ key: 'spellbook.decks.v1' });
+  onStorage({ key: null });
+  assert.deepEqual(calls, ['OnStorageChanged', 'OnStorageChanged']);
+
+  h.document.visibilityState = 'hidden';
+  onVisibility();
+  assert.equal(calls.length, 2);
+
+  h.document.visibilityState = 'visible';
+  onVisibility();
+  assert.equal(calls.length, 3);
+
+  h.api.unsubscribe(id);
+  h.api.unsubscribe(999);
+  assert.equal(h.windowListeners.has('storage'), false);
+  assert.equal(h.listeners.has('visibilitychange'), false);
 });

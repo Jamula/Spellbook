@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using Microsoft.JSInterop;
 using Spellbook.Models;
@@ -6,8 +7,16 @@ namespace Spellbook.Services;
 
 public sealed class DeckStore(IJSRuntime js)
 {
+    public const int MaxDeckCount = 500;
+    public const int MaxBackupBytes = 10_000_000;
     private const string Key = "spellbook.decks.v1";
     private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+
+    public Task<int> SubscribeAsync<T>(DotNetObjectReference<T> target) where T : class =>
+        js.InvokeAsync<int>("spellbookStorage.subscribe", Key, target).AsTask();
+
+    public ValueTask UnsubscribeAsync(int subscriptionId) =>
+        subscriptionId == 0 ? ValueTask.CompletedTask : js.InvokeVoidAsync("spellbookStorage.unsubscribe", subscriptionId);
 
     public async Task<List<Deck>> LoadAsync()
     {
@@ -34,7 +43,7 @@ public sealed class DeckStore(IJSRuntime js)
     }
 
     public Task SaveAsync(List<Deck> decks) =>
-        js.InvokeVoidAsync("spellbookStorage.set", Key, JsonSerializer.Serialize(decks, Options)).AsTask();
+        js.InvokeVoidAsync("spellbookStorage.set", Key, SerializeCollection(decks)).AsTask();
 
     public Task ExportAsync(List<Deck> decks, string? userIdentifier = null) =>
         js.InvokeVoidAsync(
@@ -52,6 +61,8 @@ public sealed class DeckStore(IJSRuntime js)
     {
         if (string.IsNullOrWhiteSpace(json))
             throw new InvalidDataException("The deck file is empty.");
+        if (Encoding.UTF8.GetByteCount(json) > MaxBackupBytes)
+            throw new InvalidDataException("Backup must be smaller than 10 MB.");
 
         using var document = JsonDocument.Parse(json);
         if (document.RootElement.ValueKind != JsonValueKind.Array)
@@ -69,7 +80,7 @@ public sealed class DeckStore(IJSRuntime js)
         var data = JsonSerializer.Deserialize<List<Deck>>(json, Options)
             ?? throw new InvalidDataException("Invalid deck file.");
 
-        if (data.Count > 500)
+        if (data.Count > MaxDeckCount)
             throw new InvalidDataException("A backup can contain at most 500 decks.");
 
         foreach (var deck in data)
@@ -110,6 +121,16 @@ public sealed class DeckStore(IJSRuntime js)
         }
 
         return data;
+    }
+
+    private static string SerializeCollection(List<Deck> decks)
+    {
+        if (decks.Count > MaxDeckCount)
+            throw new InvalidDataException("A backup can contain at most 500 decks.");
+        var json = JsonSerializer.Serialize(decks, Options);
+        if (Encoding.UTF8.GetByteCount(json) > MaxBackupBytes)
+            throw new InvalidDataException("Backup must be smaller than 10 MB.");
+        return json;
     }
 
     private static bool IsScryfallImageUrl(string value) =>

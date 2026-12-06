@@ -162,8 +162,7 @@ public sealed class DeckNavigationTests
     public void SettingsRecoversDamagedDataOnlyAfterConfirmingAndValidatingBackup()
     {
         using var context = new BunitContext();
-        context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
-        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult("not json");
+        SetupSettingsStorage(context, "not json");
         context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.JSInterop.SetupVoid("spellbookStorage.download", _ => true).SetVoidResult();
         context.Services.AddScoped<DeckStore>();
@@ -183,8 +182,8 @@ public sealed class DeckNavigationTests
         TestChecks.Contains("Recovery failed", page.Markup);
         TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
 
-        restore.UploadFiles(InputFileContent.CreateFromBinary(new byte[2_000_001], "oversized.json"));
-        TestChecks.Contains("Backup must be smaller than 2 MB.", page.Markup);
+        restore.UploadFiles(InputFileContent.CreateFromBinary(new byte[DeckStore.MaxBackupBytes + 1], "oversized.json"));
+        TestChecks.Contains("Backup must be smaller than 10 MB.", page.Markup);
         TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
 
         restore.UploadFiles(InputFileContent.CreateFromText("[]", "empty.json"));
@@ -197,9 +196,7 @@ public sealed class DeckNavigationTests
     {
         var original = new Deck { Name = "Alpha", Cards = [new DeckCard { Name = "Island", Quantity = 2 }] };
         using var context = new BunitContext();
-        context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
-        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
-            .SetResult(JsonSerializer.Serialize(new[] { original }));
+        SetupSettingsStorage(context, JsonSerializer.Serialize(new[] { original }));
         context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.JSInterop.SetupVoid("spellbookStorage.download", _ => true).SetVoidResult();
         context.Services.AddScoped<DeckStore>();
@@ -240,8 +237,7 @@ public sealed class DeckNavigationTests
     public void SettingsSharesJsonBackupAndReportsOutcome(string outcome, string expectedMessage)
     {
         using var context = new BunitContext();
-        context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
-        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult("[]");
+        SetupSettingsStorage(context, "[]");
         context.JSInterop.Setup<string>("spellbookStorage.share", _ => true).SetResult(outcome);
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Settings>();
@@ -256,8 +252,7 @@ public sealed class DeckNavigationTests
     public void SettingsReportsShareFailureWithoutLosingData()
     {
         using var context = new BunitContext();
-        context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
-        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult("[]");
+        SetupSettingsStorage(context, "[]");
         context.JSInterop.Setup<string>("spellbookStorage.share", _ => true)
             .SetException(new JSException("share denied"));
         context.Services.AddScoped<DeckStore>();
@@ -270,11 +265,101 @@ public sealed class DeckNavigationTests
     }
 
     [TestMethod]
+    public async Task SettingsSynchronizesCrossTabStorageUpdatesBeforeSharingAndHandlesDamagedUpdates()
+    {
+        var initial = new Deck { Name = "Initial" };
+        var fromOtherTab = new Deck { Name = "Edited In Other Tab" };
+        var stored = JsonSerializer.Serialize(new[] { initial });
+        using var context = new BunitContext();
+        context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
+        context.JSInterop.Setup<int>("spellbookStorage.subscribe", _ => true).SetResult(7);
+        context.JSInterop.SetupVoid("spellbookStorage.unsubscribe", _ => true).SetVoidResult();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult(stored);
+        context.JSInterop.Setup<string>("spellbookStorage.share", _ => true).SetResult("shared");
+        context.JSInterop.SetupVoid("spellbookStorage.download", _ => true).SetVoidResult();
+        context.Services.AddScoped<DeckStore>();
+        var page = context.Render<Settings>();
+        page.WaitForAssertion(() => TestChecks.Contains("Share JSON backup", page.Markup));
+
+        // Simulate another tab updating localStorage and notifying the Settings listener.
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(new[] { initial, fromOtherTab }));
+        await page.InvokeAsync(() => page.Instance.OnStorageChanged());
+        var getsBeforeShare = context.JSInterop.Invocations["spellbookStorage.get"].Count;
+
+        page.FindAll("button").Single(b => b.TextContent == "Share JSON backup").Click();
+
+        // Share invokes spellbookStorage.share immediately without an extra async get (preserving user activation).
+        TestChecks.AreEqual(getsBeforeShare, context.JSInterop.Invocations["spellbookStorage.get"].Count);
+        var sharedPayload = TestChecks.IsType<string>(context.JSInterop.Invocations["spellbookStorage.share"].Single().Arguments[1]);
+        var sharedDecks = JsonSerializer.Deserialize<List<Deck>>(sharedPayload, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        TestChecks.AreEqual(["Initial", "Edited In Other Tab"], sharedDecks.Select(d => d.Name));
+
+        // If storage becomes damaged before Export or Import, Settings switches to recovery without downloading/overwriting.
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult("{corrupt");
+        page.FindAll("button").Single(b => b.TextContent == "Export JSON backup").Click();
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.download"]);
+        TestChecks.Contains("Download raw saved data", page.Markup);
+
+        // Restore healthy storage via cross-tab update, then verify Import also guards against damaged storage.
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(new[] { initial }));
+        await page.InvokeAsync(() => page.Instance.OnStorageChanged());
+        page.WaitForAssertion(() => TestChecks.Contains("Import JSON backup", page.Markup));
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult("{corrupt");
+        page.FindComponents<InputFile>().Single(i => i.Find("input").GetAttribute("id") == "json-backup-import")
+            .UploadFiles(InputFileContent.CreateFromText("[{\"name\":\"New\"}]", "new.json"));
+        TestChecks.Contains("Download raw saved data", page.Markup);
+    }
+
+    [TestMethod]
+    public void SettingsRoundTripsBackupLargerThanTwoMegabytes()
+    {
+        var largeDecks = Enumerable.Range(0, 25).Select(deckIndex => new Deck
+        {
+            Name = $"Big Deck {deckIndex:D2} " + new string('A', 60),
+            Cards = Enumerable.Range(0, 400).Select(cardIndex => new DeckCard
+            {
+                Name = $"Card {deckIndex:D2}-{cardIndex:D4} " + new string('B', 40),
+                Quantity = 1,
+                Details = new CardDetails { TypeLine = "Creature " + new string('C', 40) }
+            }).ToList()
+        }).ToList();
+
+        using var context = new BunitContext();
+        SetupSettingsStorage(context, JsonSerializer.Serialize(largeDecks));
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
+        context.JSInterop.Setup<string>("spellbookStorage.share", _ => true).SetResult("shared");
+        context.Services.AddScoped<DeckStore>();
+        var page = context.Render<Settings>();
+        page.WaitForAssertion(() => TestChecks.Contains("Share JSON backup", page.Markup));
+
+        page.FindAll("button").Single(b => b.TextContent == "Share JSON backup").Click();
+        var sharedJson = TestChecks.IsType<string>(context.JSInterop.Invocations["spellbookStorage.share"].Single().Arguments[1]);
+        TestChecks.IsTrue(System.Text.Encoding.UTF8.GetByteCount(sharedJson) > 2_000_000);
+
+        using var restoreContext = new BunitContext();
+        SetupSettingsStorage(restoreContext, "[]");
+        restoreContext.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
+        restoreContext.Services.AddScoped<DeckStore>();
+        var importPage = restoreContext.Render<Settings>();
+        importPage.WaitForAssertion(() => TestChecks.Contains("Import JSON backup", importPage.Markup));
+
+        importPage.FindComponents<InputFile>().Single(i => i.Find("input").GetAttribute("id") == "json-backup-import")
+            .UploadFiles(InputFileContent.CreateFromText(sharedJson, "2026-12-05-local-decks-0.1.1.json"));
+
+        TestChecks.Contains("Imported 25 deck(s).", importPage.Markup);
+        var savedJson = TestChecks.IsType<string>(restoreContext.JSInterop.Invocations["spellbookStorage.set"].Single().Arguments[1]);
+        var restored = JsonSerializer.Deserialize<List<Deck>>(savedJson, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        TestChecks.AreEqual(25, restored.Count);
+        TestChecks.AreEqual(400, restored[0].CardCount);
+    }
+
+    [TestMethod]
     public void SettingsKeepsBackupAvailableWhenBrowserDownloadFails()
     {
         using var context = new BunitContext();
-        context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
-        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult("[]");
+        SetupSettingsStorage(context, "[]");
         context.JSInterop.SetupVoid("spellbookStorage.download", _ => true)
             .SetException(new JSException("download denied"));
         context.Services.AddScoped<DeckStore>();
@@ -290,8 +375,7 @@ public sealed class DeckNavigationTests
     public void SettingsReportsRawBackupDownloadFailureForDamagedStorage()
     {
         using var context = new BunitContext();
-        context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
-        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult("not json");
+        SetupSettingsStorage(context, "not json");
         context.JSInterop.SetupVoid("spellbookStorage.download", _ => true)
             .SetException(new JSException("download denied"));
         context.Services.AddScoped<DeckStore>();
@@ -308,9 +392,7 @@ public sealed class DeckNavigationTests
     {
         var original = new Deck { Name = "Alpha" };
         using var context = new BunitContext();
-        context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
-        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
-            .SetResult(JsonSerializer.Serialize(new[] { original }));
+        SetupSettingsStorage(context, JsonSerializer.Serialize(new[] { original }));
         context.JSInterop.SetupVoid("spellbookStorage.set", _ => true)
             .SetException(new JSException("Quota exceeded"));
         context.Services.AddScoped<DeckStore>();
@@ -375,8 +457,7 @@ public sealed class DeckNavigationTests
     public void SettingsPageExposesPrivacyControlsAndLocalBackupGuidance()
     {
         using var context = new BunitContext();
-        context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
-        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult("[]");
+        SetupSettingsStorage(context, "[]");
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Settings>();
         page.WaitForAssertion(() => TestChecks.Contains("Export JSON backup", page.Markup));
@@ -385,6 +466,14 @@ public sealed class DeckNavigationTests
         TestChecks.Contains("backup", page.Markup);
         TestChecks.Contains("Export JSON backup", page.Markup);
         TestChecks.Contains("Import JSON backup", page.Markup);
+    }
+
+    private static void SetupSettingsStorage(BunitContext context, string? storedJson)
+    {
+        context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult(storedJson);
+        context.JSInterop.Setup<int>("spellbookStorage.subscribe", _ => true).SetResult(1);
+        context.JSInterop.SetupVoid("spellbookStorage.unsubscribe", _ => true).SetVoidResult();
     }
 
     [TestMethod]

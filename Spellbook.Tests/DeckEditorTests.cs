@@ -57,6 +57,8 @@ public sealed class DeckEditorTests
         var existing = new Deck { Name = "Existing" };
         using var context = CreateContext(JsonSerializer.Serialize(new[] { existing }));
         context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
+        context.JSInterop.Setup<int>("spellbookStorage.subscribe", _ => true).SetResult(1);
+        context.JSInterop.SetupVoid("spellbookStorage.unsubscribe", _ => true).SetVoidResult();
         context.JSInterop.SetupVoid("spellbookStorage.set", _ => true)
             .SetException(new JSException("Quota exceeded"));
         var page = context.Render<Settings>();
@@ -84,6 +86,8 @@ public sealed class DeckEditorTests
     {
         using var context = CreateContext("[]");
         context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
+        context.JSInterop.Setup<int>("spellbookStorage.subscribe", _ => true).SetResult(1);
+        context.JSInterop.SetupVoid("spellbookStorage.unsubscribe", _ => true).SetVoidResult();
         var page = context.Render<Settings>();
         page.WaitForAssertion(() => TestChecks.Contains("Deck-list import and export", page.Markup));
         TestChecks.Contains("<h2 id=\"deck-list-import-heading\">Import</h2>", page.Markup);
