@@ -363,6 +363,77 @@ public sealed class FeedbackLinkTests
     }
 
     [TestMethod]
+    public void PendingVideoInspectionDisablesSubmitUntilSelectionSettles()
+    {
+        using var context = Context(configured: true, videoUploadsEnabled: true);
+        var pending = context.JSInterop.Setup<FeedbackVideoSelection>("spellbookFeedback.inspectSelectedVideo", _ => true);
+
+        var page = context.Render<FeedbackLink>();
+        page.Find(".feedback-link").Click();
+        page.Find("#feedback-subject").Input("Card scan timeout");
+        page.Find("#feedback-details").Input("Submit must wait until the chosen clip finishes metadata inspection.");
+        page.Find(".feedback-consent input").Change(true);
+        TestChecks.IsFalse(page.Find(".feedback-actions button:last-child").HasAttribute("disabled"));
+
+        // Start video inspection without resolving JS yet: Submit must be disabled while inspecting.
+        var changeTask = page.InvokeAsync(() => page.Find("#feedback-video").Change("slow-clip.mp4"));
+        page.WaitForAssertion(() => TestChecks.Contains("Checking selected video", page.Markup));
+        TestChecks.IsTrue(page.Find(".feedback-actions button:last-child").HasAttribute("disabled"));
+
+        // Complete inspection -> preview renders and Submit remains disabled until video consent is checked.
+        pending.SetResult(ValidVideo("slow-clip.mp4", "video/mp4", 1_048_576, 8, "blob:spellbook/slow-1"));
+        changeTask.GetAwaiter().GetResult();
+        page.WaitForAssertion(() => TestChecks.AreEqual("blob:spellbook/slow-1", page.Find("video.feedback-video-preview").GetAttribute("src")));
+        TestChecks.DoesNotContain("Checking selected video", page.Markup);
+        TestChecks.IsTrue(page.Find(".feedback-actions button:last-child").HasAttribute("disabled"));
+
+        page.Find(".feedback-video-consent input").Change(true);
+        TestChecks.IsFalse(page.Find(".feedback-actions button:last-child").HasAttribute("disabled"));
+    }
+
+    [TestMethod]
+    public void RemovingOrClosingDuringPendingInspectionIgnoresStaleCompletionAndErrors()
+    {
+        using var context = Context(configured: true, videoUploadsEnabled: true);
+        var initialSetup = context.JSInterop.Setup<FeedbackVideoSelection>("spellbookFeedback.inspectSelectedVideo", _ => true);
+
+        var page = context.Render<FeedbackLink>();
+        page.Find(".feedback-link").Click();
+        page.Find("#feedback-subject").Input("Stale replacement test");
+        page.Find("#feedback-details").Input("Removing a video while replacement loads must not restore it.");
+        page.Find(".feedback-consent input").Change(true);
+
+        // Attach an initial clip.
+        initialSetup.SetResult(ValidVideo("first.mp4", "video/mp4", 1024, 4, "blob:spellbook/first"));
+        page.Find("#feedback-video").Change("first.mp4");
+        TestChecks.AreEqual("blob:spellbook/first", page.Find("video.feedback-video-preview").GetAttribute("src"));
+
+        // Start a slow replacement inspection, then remove the attachment before it resolves.
+        var replacementHandler = context.JSInterop.Setup<FeedbackVideoSelection>("spellbookFeedback.inspectSelectedVideo", _ => true);
+        var replaceTask = page.InvokeAsync(() => page.Find("#feedback-video").Change("second.mp4"));
+        page.WaitForAssertion(() => TestChecks.Contains("Checking selected video", page.Markup));
+
+        page.Find(".feedback-video-actions button:last-child").Click();
+        TestChecks.Empty(page.FindAll("video.feedback-video-preview"));
+        TestChecks.IsFalse(page.Find(".feedback-actions button:last-child").HasAttribute("disabled"));
+
+        // Late completion of the stale replacement must be ignored completely.
+        replacementHandler.SetResult(ValidVideo("second.mp4", "video/mp4", 2048, 6, "blob:spellbook/second"));
+        replaceTask.GetAwaiter().GetResult();
+        TestChecks.Empty(page.FindAll("video.feedback-video-preview"));
+        TestChecks.Empty(page.FindAll(".feedback-video-error"));
+
+        // Start another slow inspection, close dialog before it throws JSException -> stale error ignored.
+        var failingHandler = context.JSInterop.Setup<FeedbackVideoSelection>("spellbookFeedback.inspectSelectedVideo", _ => true);
+        var failingTask = page.InvokeAsync(() => page.Find("#feedback-video").Change("third.mp4"));
+        page.WaitForAssertion(() => TestChecks.Contains("Checking selected video", page.Markup));
+        page.Find(".feedback-actions .secondary").Click();
+        failingHandler.SetException(new JSException("Stale probe error"));
+        failingTask.GetAwaiter().GetResult();
+        TestChecks.Empty(page.FindAll(".feedback-video-error"));
+    }
+
+    [TestMethod]
     public void OpenDefaultsNonPositiveVideoLimitsToPolicyConstants()
     {
         using var context = Context(configured: true, videoUploadsEnabled: true, maxVideoBytes: 0, maxVideoDurationSeconds: 0);

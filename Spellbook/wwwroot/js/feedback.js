@@ -11,6 +11,7 @@ window.spellbookFeedback = (() => {
   let scriptPromise;
   let widget;
   let selectedVideo = null;
+  let inspectionGeneration = 0;
 
   function loadTurnstile() {
     if (window.turnstile) return Promise.resolve(window.turnstile);
@@ -54,8 +55,13 @@ window.spellbookFeedback = (() => {
     selectedVideo = null;
   }
 
-  function clearVideo(input) {
+  function invalidateVideoState() {
+    inspectionGeneration += 1;
     revokeSelectedVideo();
+  }
+
+  function clearVideo(input) {
+    invalidateVideoState();
     if (input) input.value = "";
   }
 
@@ -96,6 +102,7 @@ window.spellbookFeedback = (() => {
     const file = input?.files?.[0];
     if (!file) return { selected: false, valid: false };
 
+    const generation = ++inspectionGeneration;
     const limitBytes = typeof maxBytes === "number" && maxBytes > 0 ? maxBytes : DEFAULT_MAX_VIDEO_BYTES;
     const limitDuration = typeof maxDurationSeconds === "number" && maxDurationSeconds > 0
       ? maxDurationSeconds : DEFAULT_MAX_VIDEO_DURATION_SECONDS;
@@ -139,12 +146,13 @@ window.spellbookFeedback = (() => {
     }
 
     const previewUrl = URL.createObjectURL(file);
+    clearInput();
     let duration;
     try {
       duration = await readVideoDuration(previewUrl);
     } catch {
       try { URL.revokeObjectURL(previewUrl); } catch { /* ignore */ }
-      clearInput();
+      if (generation !== inspectionGeneration) return { selected: false, valid: false };
       return {
         selected: true,
         valid: false,
@@ -155,9 +163,13 @@ window.spellbookFeedback = (() => {
       };
     }
 
+    if (generation !== inspectionGeneration) {
+      try { URL.revokeObjectURL(previewUrl); } catch { /* ignore */ }
+      return { selected: false, valid: false };
+    }
+
     if (!Number.isFinite(duration) || duration <= 0) {
       try { URL.revokeObjectURL(previewUrl); } catch { /* ignore */ }
-      clearInput();
       return {
         selected: true,
         valid: false,
@@ -170,7 +182,6 @@ window.spellbookFeedback = (() => {
 
     if (duration > limitDuration) {
       try { URL.revokeObjectURL(previewUrl); } catch { /* ignore */ }
-      clearInput();
       return {
         selected: true,
         valid: false,
@@ -184,7 +195,6 @@ window.spellbookFeedback = (() => {
 
     revokeSelectedVideo();
     selectedVideo = { file, contentType, durationSeconds: duration, previewUrl };
-    clearInput();
     return {
       selected: true,
       valid: true,
@@ -199,10 +209,10 @@ window.spellbookFeedback = (() => {
   async function open(dialog) {
     dialog.showModal();
     if (typeof dialog.addEventListener === "function") {
-      dialog.addEventListener("close", revokeSelectedVideo, { once: true });
+      dialog.addEventListener("close", invalidateVideoState, { once: true });
     }
     token = null;
-    revokeSelectedVideo();
+    invalidateVideoState();
     const unavailable = {
       enabled: false,
       videoUploadsEnabled: false,
@@ -237,7 +247,7 @@ window.spellbookFeedback = (() => {
   }
 
   function close(dialog) {
-    revokeSelectedVideo();
+    invalidateVideoState();
     dialog.close();
     token = null;
   }

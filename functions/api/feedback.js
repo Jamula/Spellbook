@@ -43,6 +43,8 @@ async function readBoundedBytes(request, limitBytes) {
       }
       chunks.push(value);
     }
+  } catch {
+    return { ok: false, status: 400 };
   } finally {
     reader.releaseLock();
   }

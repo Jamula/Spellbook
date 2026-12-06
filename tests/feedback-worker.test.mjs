@@ -303,6 +303,26 @@ test('oversized streaming feedback without Content-Length is rejected before ext
   assert.equal(calls, 0);
 });
 
+test('failing request body streams return controlled 400 JSON without unhandled rejection', async () => {
+  let calls = 0;
+  const fetcher = async () => { calls++; throw Error('Unexpected request'); };
+  for (const contentType of ['application/json', 'multipart/form-data; boundary=----broken']) {
+    const brokenStream = new ReadableStream({
+      pull(controller) { controller.error(new Error('client disconnected mid-upload')); }
+    });
+    const request = new Request(origin + '/api/feedback', {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': contentType },
+      body: brokenStream,
+      duplex: 'half'
+    });
+    const response = await runRequest(request, fetcher, { ...envBase, FEEDBACK_VIDEOS: createFakeR2() });
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: 'Invalid feedback' });
+  }
+  assert.equal(calls, 0);
+});
+
 test('multipart video upload requires configured R2 binding while text-only multipart still works', async () => {
   let externalCalls = 0;
   const mp4 = buildIsoBmffVideo({ brand: 'isom', durationSeconds: 10 });
@@ -776,4 +796,90 @@ test('client feedback.js validates videos locally, strips private filenames on u
   assert.equal(uploadedFilename, 'attachment.mp4');
   assert.equal(uploadedConsent, 'true');
   assert.ok(revokedUrls.includes('blob:spellbook/2'));
+});
+
+test('client feedback.js invalidates in-flight metadata inspection on remove or close and revokes stale preview URL', async () => {
+  const clientSource = readFileSync(new URL('../Spellbook/wwwroot/js/feedback.js', import.meta.url), 'utf8');
+  const revokedUrls = [];
+  let urlCounter = 0;
+  let pendingListeners = null;
+  let pendingVideoEl = null;
+
+  const sandbox = {
+    window: {
+      turnstile: {
+        render(_el, opts) { opts.callback('valid-token'); return 'w-1'; },
+        remove() {},
+        reset() {}
+      }
+    },
+    document: {
+      createElement(tag) {
+        if (tag !== 'video') return {};
+        const listeners = new Map();
+        const videoEl = {
+          preload: '',
+          muted: false,
+          playsInline: false,
+          duration: 10,
+          addEventListener(name, fn) { listeners.set(name, fn); },
+          removeEventListener(name) { listeners.delete(name); },
+          removeAttribute() {},
+          load() {},
+          set src(_val) {
+            pendingListeners = listeners;
+            pendingVideoEl = videoEl;
+          }
+        };
+        return videoEl;
+      },
+      head: { appendChild() {} }
+    },
+    URL: {
+      createObjectURL() { return `blob:spellbook/stale-${++urlCounter}`; },
+      revokeObjectURL(url) { revokedUrls.push(url); }
+    },
+    fetch: async () => Response.json({
+      enabled: true,
+      siteKey: 'public-site-key',
+      videoUploadsEnabled: true,
+      videoLimits: { maxBytes: MAX_VIDEO_BYTES, maxDurationSeconds: MAX_VIDEO_DURATION_SECONDS }
+    }),
+    FormData,
+    Blob,
+    setTimeout,
+    clearTimeout
+  };
+  vm.runInNewContext(clientSource, sandbox, { filename: 'feedback.js' });
+  const api = sandbox.window.spellbookFeedback;
+
+  const dialog = {
+    showModal() {},
+    close() {},
+    addEventListener() {},
+    querySelector() { return {}; }
+  };
+  await api.open(dialog);
+
+  // Start slow metadata inspection, then clearVideo before loadedmetadata fires.
+  const file1 = new Blob([buildIsoBmffVideo({ brand: 'isom', durationSeconds: 10 })], { type: 'video/mp4' });
+  Object.defineProperty(file1, 'name', { value: 'removed.mp4' });
+  const input = { files: [file1], value: 'removed.mp4' };
+  const inspectPromise = api.inspectSelectedVideo(input, MAX_VIDEO_BYTES, MAX_VIDEO_DURATION_SECONDS);
+  assert.ok(pendingListeners);
+
+  api.clearVideo(input);
+  pendingVideoEl.duration = 10;
+  pendingListeners.get('loadedmetadata')();
+  const staleResult = await inspectPromise;
+
+  assert.equal(staleResult.selected, false);
+  assert.equal(staleResult.valid, false);
+  assert.ok(revokedUrls.includes('blob:spellbook/stale-1'));
+
+  // Trying to submit with includeVideo=true must fail because stale inspection did NOT restore selectedVideo.
+  await assert.rejects(
+    api.submit('Bug', 'Title', 'Long enough description text.', true, true),
+    /no longer selected/
+  );
 });
