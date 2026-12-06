@@ -432,6 +432,57 @@ public sealed class AccountStoragePanelTests
         TestChecks.AreEqual(0, gatedRepo.ExportCalls);
     }
 
+    [TestMethod]
+    public async Task PanelExposesRecoveredDraftsWithRetryAndBackupBeforeDiscard()
+    {
+        using var context = new BunitContext();
+        var clock = new FixedTimeProvider(BaseTime);
+        var repo = new InMemoryPrivateDeckRepository(clock);
+        var alice = CreateAlice();
+        var owner = VerifiedOwnerContext.Create(alice.AccountKey, alice.DisplayHandle);
+        var localStore = new FakeLocalBackingStore();
+
+        // Seed two durable recovery drafts: one fresh (retryable) and one expired (>24h old).
+        var freshDeck = CreateDeck("Interrupted Upload");
+        var expiredDeck = CreateDeck("Expired Draft");
+        await localStore.SaveRecoveryDraftAsync(
+            owner.OwnerId,
+            new PrivateDeckSyncService.RecoveryDraft("draft-fresh-1", null, null, freshDeck, BaseTime.AddMinutes(-5)));
+        await localStore.SaveRecoveryDraftAsync(
+            owner.OwnerId,
+            new PrivateDeckSyncService.RecoveryDraft("draft-expired-1", null, null, expiredDeck, BaseTime.AddHours(-25)));
+
+        var sync = new PrivateDeckSyncService(repo, localStore, timeProvider: clock);
+        var boundary = new AccountSessionBoundary(CreateConfig(), clock, storageEnabled: true);
+        boundary.CompleteSignIn(alice, BaseTime.AddHours(1), accessToken: "tok");
+
+        var panel = context.Render<AccountStoragePanel>(p => p
+            .Add(x => x.Session, boundary)
+            .Add(x => x.Sync, sync));
+
+        TestChecks.Contains("Pending recovery drafts (2)", panel.Markup);
+        TestChecks.Contains("Interrupted Upload", panel.Markup);
+        TestChecks.Contains("Expired Draft", panel.Markup);
+
+        // Retry the fresh draft -> uploads cleanly using its original idempotency key and removes the draft.
+        panel.FindAll("button").First(b => b.TextContent.Trim() == "Retry save").Click();
+        TestChecks.Contains("Recovered cloud save completed.", panel.Find("[role=status]").TextContent);
+        TestChecks.AreEqual(1, (await repo.ListAsync(owner)).TotalCount);
+        TestChecks.AreEqual(1, sync.RecoveryDrafts.Count);
+
+        // Retry the expired draft -> shows retry-window-expired guidance without losing the draft.
+        panel.FindAll("button").Single(b => b.TextContent.Trim() == "Retry save").Click();
+        TestChecks.Contains("retry safety window has expired", panel.Find("[role=alert]").TextContent);
+        TestChecks.AreEqual(1, sync.RecoveryDrafts.Count);
+
+        // Export and discard the expired draft -> downloads JSON backup first, then clears the draft.
+        panel.FindAll("button").Single(b => b.TextContent.Trim() == "Export and discard draft").Click();
+        TestChecks.Contains("Recovery draft backed up and discarded.", panel.Find("[role=status]").TextContent);
+        TestChecks.AreEqual(1, localStore.RecoveryExports.Count);
+        TestChecks.Contains("Expired Draft", localStore.RecoveryExports[0]);
+        TestChecks.Empty(sync.RecoveryDrafts);
+    }
+
     private sealed class GatedListRepository(TaskCompletionSource<DeckPageResult> initialGate) : IPrivateDeckRepository
     {
         public TaskCompletionSource<DeckPageResult> Gate { get; set; } = initialGate;

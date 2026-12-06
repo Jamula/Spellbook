@@ -58,6 +58,8 @@ public sealed class AuthConfigClient
         }
 
         boundary.ApplyRuntimeConfig(config);
+        if (!config.Enabled)
+            cachedLoad = null;
         return config;
     }
 

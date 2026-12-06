@@ -209,6 +209,22 @@ public sealed class LiveAuthClientTests
         var shortCircuited = await noCallClient.EnsureLoadedAsync(preconfigured);
         TestChecks.IsTrue(shortCircuited.Enabled);
         TestChecks.IsTrue(shortCircuited.StorageEnabled);
+
+        // Transient 503 fails closed without caching the outage so a later retry succeeds once connectivity recovers.
+        var recoveryCalls = 0;
+        var recoveringClient = new AuthConfigClient(new HttpClient(new StubHandler((_, _) =>
+        {
+            recoveryCalls++;
+            return Task.FromResult(recoveryCalls == 1
+                ? CreateResponse(HttpStatusCode.ServiceUnavailable)
+                : CreateResponse(HttpStatusCode.OK, enabledJson));
+        })) { BaseAddress = AppOrigin });
+        var recoveringBoundary = new AccountSessionBoundary();
+        TestChecks.IsFalse((await recoveringClient.EnsureLoadedAsync(recoveringBoundary)).Enabled);
+        TestChecks.IsFalse(recoveringBoundary.IsSignInConfigured);
+        TestChecks.IsTrue((await recoveringClient.EnsureLoadedAsync(recoveringBoundary)).Enabled);
+        TestChecks.IsTrue(recoveringBoundary.IsSignInConfigured);
+        TestChecks.AreEqual(2, recoveryCalls);
     }
 
     [TestMethod]
@@ -481,6 +497,14 @@ public sealed class LiveAuthClientTests
         unconfiguredControls.Find("button").Click();
         TestChecks.IsNull(unconfiguredBoundary.GetAccessToken());
         TestChecks.IsTrue(nav.Uri.EndsWith("/settings", StringComparison.Ordinal));
+
+        // 5. Blocked browser sessionStorage during Sign in shows a recovery alert and does not redirect.
+        var blockedBoundary = new AccountSessionBoundary(CreateConfig(), clock, transactionStore: new ThrowingTransactionStore());
+        var uriBefore = nav.Uri;
+        var blockedControls = context.Render<AccountControls>(p => p.Add(x => x.Session, blockedBoundary));
+        blockedControls.Find("button").Click();
+        TestChecks.Contains("session storage is unavailable", blockedControls.Find("[role=alert]").TextContent);
+        TestChecks.AreEqual(uriBefore, nav.Uri);
     }
 
     [TestMethod]

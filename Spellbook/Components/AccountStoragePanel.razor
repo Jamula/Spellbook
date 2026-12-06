@@ -8,6 +8,7 @@
 {
     var cloudDecks = SyncService.CachedCloudDecks;
     var pendingConflicts = SyncService.PendingConflicts;
+    var recoveryDrafts = SyncService.RecoveryDrafts;
     <section class="account-storage-panel decklist-transfer" aria-labelledby="account-storage-heading" data-clarity-mask="true">
         <h2 id="account-storage-heading">Account cloud sync and migration</h2>
         <p>
@@ -43,6 +44,32 @@
                     </li>
                 }
             </ul>
+        }
+
+        @if (recoveryDrafts.Count > 0)
+        {
+            <div aria-labelledby="recovery-drafts-heading">
+                <h3 id="recovery-drafts-heading">Pending recovery drafts (@recoveryDrafts.Count)</h3>
+                <p>Retry unfinished cloud saves using their original idempotency key, or export a JSON backup before discarding.</p>
+                @foreach (var draft in recoveryDrafts)
+                {
+                    <div class="note">
+                        <p>
+                            <strong>@draft.Deck.Name</strong> — saved locally @draft.CreatedUtc.ToString("u").
+                        </p>
+                        <div class="toolbar">
+                            <button type="button" disabled="@busy"
+                                    @onclick="() => RetryRecoveryDraftAsync(draft.Key)">
+                                Retry save
+                            </button>
+                            <button type="button" class="secondary" disabled="@busy"
+                                    @onclick="() => DiscardRecoveryDraftAsync(draft.Key)">
+                                Export and discard draft
+                            </button>
+                        </div>
+                    </div>
+                }
+            </div>
         }
 
         @if (pendingConflicts.Count > 0)
@@ -372,6 +399,32 @@
                     statusMessage = $"Resolved conflict for '{conflict.LocalAttempt.Name}'.";
                 else
                     alertMessage = result.ErrorMessage ?? "Could not resolve the conflict. Local decks remain intact.";
+            });
+        });
+
+    private Task RetryRecoveryDraftAsync(string key) =>
+        RunSignedInActionAsync(async (sync, generation) =>
+        {
+            var result = await sync.RetryRecoveryDraftAsync(key);
+            ApplyIfCurrent(generation, () =>
+            {
+                if (result.Succeeded)
+                    statusMessage = "Recovered cloud save completed.";
+                else
+                    alertMessage = result.ErrorMessage ?? "Could not retry the recovery draft. Export a backup before reconciling.";
+            });
+        });
+
+    private Task DiscardRecoveryDraftAsync(string key) =>
+        RunSignedInActionAsync(async (sync, generation) =>
+        {
+            var result = await sync.DiscardRecoveryDraftAsync(key, userConfirmed: true, exportBeforeDiscard: true);
+            ApplyIfCurrent(generation, () =>
+            {
+                if (result.Succeeded)
+                    statusMessage = "Recovery draft backed up and discarded.";
+                else
+                    alertMessage = result.ErrorMessage ?? "Could not discard the recovery draft.";
             });
         });
 
