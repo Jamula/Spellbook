@@ -48,7 +48,7 @@ const MOXFIELD_BOARD_MAP = new Map([
   ['maybeboard', 'Maybeboard']
 ]);
 
-const PROVIDERS = Object.freeze({
+const PROVIDERS = Object.freeze(Object.assign(Object.create(null), {
   moxfield: Object.freeze({
     id: 'moxfield',
     displayName: 'Moxfield',
@@ -76,7 +76,7 @@ const PROVIDERS = Object.freeze({
     buildUpstreamUrl: () => null,
     disabledReason: 'Scryfall does not publish an official public deck API endpoint; export TXT/CSV from Scryfall instead.'
   })
-});
+}));
 
 export function proxyJsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -505,7 +505,7 @@ export async function handleDeckImportRequest({
   }
 
   const providerKey = String(providerParam || '').trim().toLowerCase();
-  const provider = PROVIDERS[providerKey];
+  const provider = Object.hasOwn(PROVIDERS, providerKey) ? PROVIDERS[providerKey] : null;
   if (!provider) {
     return proxyJsonResponse({ error: 'Unsupported deck provider.', code: 'invalid_input' }, 400);
   }

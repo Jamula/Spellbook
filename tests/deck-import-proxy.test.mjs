@@ -217,6 +217,9 @@ test('SSRF and input validation block arbitrary hosts, IPs, credentials, ports, 
 
   for (const badQuery of [
     'provider=unknown&id=AbCdEf_12345',
+    'provider=constructor&id=AbCdEf_12345',
+    'provider=__proto__&id=AbCdEf_12345',
+    'provider=toString&id=AbCdEf_12345',
     'provider=moxfield&id=short',
     'provider=moxfield&id=https://evil.example/deck',
     'provider=moxfield&id=../../secret',
