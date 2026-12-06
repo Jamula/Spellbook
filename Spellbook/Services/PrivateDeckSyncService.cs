@@ -1039,9 +1039,8 @@ public sealed class PrivateDeckSyncService(
         var allCleared = true;
         if (_drafts.TryGetValue(owner.OwnerId, out var drafts))
         {
-            foreach (var entry in drafts.Values.ToList())
+            foreach (var draft in drafts.Values.Select(entry => entry.Draft).ToList())
             {
-                var draft = entry.Draft;
                 if (localStore is IRecoveryDraftBackingStore recoveryStore)
                 {
                     try
