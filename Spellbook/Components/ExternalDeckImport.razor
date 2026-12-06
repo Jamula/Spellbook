@@ -9,7 +9,7 @@
     <h3 id="external-deck-import-heading">Import from deck service URL or ID</h3>
     <p>Enter a public deck URL or ID from a supported service. Spellbook never asks for third-party logins and always previews cards before creating a new local deck.</p>
     <label>Deck service
-        <select aria-label="Deck service" @bind="selectedProvider" @bind:after="ClearPreview">
+        <select aria-label="Deck service" disabled="@importing" @bind="selectedProvider" @bind:after="ClearPreview">
             @foreach (var provider in Providers)
             {
                 <option value="@provider.Kind">@provider.DisplayName</option>
@@ -27,12 +27,12 @@
         }
     </p>
     <label>Public deck URL or ID
-        <input aria-label="Public deck URL or ID" maxlength="512" @bind="deckReference" @bind:after="ClearPreview" />
+        <input aria-label="Public deck URL or ID" maxlength="512" disabled="@importing" @bind="deckReference" @bind:after="ClearPreview" />
     </label>
     <label>Optional deck name override
-        <input aria-label="Optional deck name override" maxlength="160" @bind="deckNameOverride" @bind:after="ClearPreview" />
+        <input aria-label="Optional deck name override" maxlength="160" disabled="@importing" @bind="deckNameOverride" @bind:after="ClearPreview" />
     </label>
-    <button disabled="@fetching" @onclick="FetchPreviewAsync">@(fetching ? "Fetching deck…" : "Fetch deck preview")</button>
+    <button disabled="@(fetching || importing)" @onclick="FetchPreviewAsync">@(fetching ? "Fetching deck…" : "Fetch deck preview")</button>
     @if (!string.IsNullOrEmpty(message))
     {
         <p role="status" class="note">@message</p>
@@ -80,6 +80,11 @@
 
     private void ClearPreview()
     {
+        if (importing)
+        {
+            return;
+        }
+
         requestVersion++;
         CancelActiveFetch();
         fetching = false;
@@ -97,6 +102,11 @@
 
     private async Task FetchPreviewAsync()
     {
+        if (importing)
+        {
+            return;
+        }
+
         ClearPreview();
         var version = requestVersion;
         using var cts = new CancellationTokenSource();

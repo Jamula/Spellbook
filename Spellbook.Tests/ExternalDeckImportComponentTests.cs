@@ -227,7 +227,12 @@ public sealed class ExternalDeckImportComponentTests
     public async Task DelayedImportDisablesConfirmationPreventsDuplicateInvocationsAndRetainsPreviewOnFailure()
     {
         using var context = new BunitContext();
-        var transport = new StubTransport((_, _) => Task.FromResult(DeckResponse("Delayed Save Deck", "Plains", 4)));
+        var fetchCalls = 0;
+        var transport = new StubTransport((_, _) =>
+        {
+            fetchCalls++;
+            return Task.FromResult(DeckResponse("Delayed Save Deck", "Plains", 4));
+        });
         var service = new ExternalDeckImportService(
             transport,
             [new StubProviderAdapter(DeckProviderKind.Scryfall, enabled: true)]);
@@ -249,6 +254,7 @@ public sealed class ExternalDeckImportComponentTests
         component.Find("[aria-label='Deck service']").Change(nameof(DeckProviderKind.Scryfall));
         component.Find("[aria-label='Public deck URL or ID']").Change(ScryfallUuidOne);
         await FetchButton(component).ClickAsync();
+        TestChecks.AreEqual(1, fetchCalls);
 
         component.Find("input[type=checkbox]").Change(true);
         var importButton = () => component.FindAll("button").Single(button =>
@@ -258,13 +264,21 @@ public sealed class ExternalDeckImportComponentTests
         TestChecks.AreEqual(1, saveAttempts.Count);
         TestChecks.IsTrue(importButton().HasAttribute("disabled"));
         TestChecks.IsTrue(component.Find("input[type=checkbox]").HasAttribute("disabled"));
+        TestChecks.IsTrue(component.Find("[aria-label='Deck service']").HasAttribute("disabled"));
+        TestChecks.IsTrue(component.Find("[aria-label='Public deck URL or ID']").HasAttribute("disabled"));
+        TestChecks.IsTrue(component.Find("[aria-label='Optional deck name override']").HasAttribute("disabled"));
+        TestChecks.IsTrue(FetchButton(component).HasAttribute("disabled"));
         TestChecks.AreEqual("Importing deck…", importButton().TextContent);
 
-        // Repeated click while the async save is pending must not invoke OnImport again.
+        // Repeated clicks or input/fetch attempts while the async save is pending must be ignored.
         await importButton().ClickAsync();
+        component.Find("[aria-label='Public deck URL or ID']").Change(ScryfallUuidTwo);
+        await FetchButton(component).ClickAsync();
         TestChecks.AreEqual(1, saveAttempts.Count);
+        TestChecks.AreEqual(1, fetchCalls);
+        TestChecks.Contains("Review: Delayed Save Deck · 4 cards", component.Markup);
 
-        // Failing the pending save re-enables confirmation and keeps the preview for retry.
+        // Failing the pending save re-enables controls and keeps the preview for retry.
         saveAttempts[0].SetException(new Microsoft.JSInterop.JSException("Quota exceeded"));
         await firstSave;
 
@@ -273,6 +287,10 @@ public sealed class ExternalDeckImportComponentTests
         TestChecks.Contains("Review: Delayed Save Deck · 4 cards", component.Markup);
         TestChecks.IsFalse(importButton().HasAttribute("disabled"));
         TestChecks.IsFalse(component.Find("input[type=checkbox]").HasAttribute("disabled"));
+        TestChecks.IsFalse(component.Find("[aria-label='Deck service']").HasAttribute("disabled"));
+        TestChecks.IsFalse(component.Find("[aria-label='Public deck URL or ID']").HasAttribute("disabled"));
+        TestChecks.IsFalse(component.Find("[aria-label='Optional deck name override']").HasAttribute("disabled"));
+        TestChecks.IsFalse(FetchButton(component).HasAttribute("disabled"));
 
         // Retry succeeds and clears the preview.
         var retrySave = importButton().ClickAsync();
@@ -285,6 +303,7 @@ public sealed class ExternalDeckImportComponentTests
         TestChecks.AreEqual("Delayed Save Deck", saved[0].Name);
         TestChecks.Contains("Service deck imported as a new deck.", component.Markup);
         TestChecks.Empty(component.FindAll("ul[aria-label='Service deck preview']"));
+        TestChecks.IsFalse(FetchButton(component).HasAttribute("disabled"));
     }
 
     private static AngleSharp.Dom.IElement FetchButton(IRenderedComponent<ExternalDeckImport> component) =>
