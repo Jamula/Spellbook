@@ -16,6 +16,7 @@ public sealed class AccountSessionBoundary
     private PkceAuthRequest? pendingRequest;
     private ITimer? expiryTimer;
     private bool pendingPrivateCleanup;
+    private bool pendingTransactionCleanup;
 
     public AccountSessionBoundary(
         OidcClientConfiguration? configuration = null,
@@ -32,6 +33,10 @@ public sealed class AccountSessionBoundary
     public event Action? SessionChanged;
 
     public bool IsSignInConfigured => configuration is not null;
+
+    public Exception? LastCleanupError { get; private set; }
+
+    public Exception? LastNotificationError { get; private set; }
 
     public string? BackupUserIdentifier
     {
@@ -69,7 +74,10 @@ public sealed class AccountSessionBoundary
             timeProvider.GetUtcNow());
 
         if (transactionStore is not null)
+        {
             await transactionStore.SaveAsync(request, cancellationToken);
+            pendingTransactionCleanup = false;
+        }
 
         pendingRequest = request;
         return request;
@@ -79,9 +87,22 @@ public sealed class AccountSessionBoundary
         AuthCallbackParameters callback,
         CancellationToken cancellationToken = default)
     {
-        var currentPending = transactionStore is null
-            ? pendingRequest
-            : await transactionStore.TakeAsync(cancellationToken);
+        PkceAuthRequest? currentPending;
+        if (transactionStore is null)
+        {
+            currentPending = pendingRequest;
+        }
+        else if (pendingTransactionCleanup)
+        {
+            await transactionStore.ClearAsync(cancellationToken);
+            pendingTransactionCleanup = false;
+            currentPending = null;
+        }
+        else
+        {
+            currentPending = await transactionStore.TakeAsync(cancellationToken);
+        }
+
         pendingRequest = null;
         var result = PkceAuthFlow.ValidateCallback(currentPending, callback, timeProvider.GetUtcNow());
         if (!result.Succeeded)
@@ -109,10 +130,7 @@ public sealed class AccountSessionBoundary
             !string.Equals(state.Identity.AccountKey, identity.AccountKey, StringComparison.Ordinal))
         {
             StopExpiryTimer();
-            var priorStatus = state.Status == AccountSessionStatus.Expired
-                ? AccountSessionStatus.Expired
-                : AccountSessionStatus.Guest;
-            state = new AuthSessionState(priorStatus, null, null, priorStatus == AccountSessionStatus.Expired ? ExpiredMessage : GuestDefaultMessage);
+            state = new AuthSessionState(AccountSessionStatus.Guest, null, null, GuestDefaultMessage);
             if (!TryClearPrivateState())
             {
                 NotifySessionChanged();
@@ -126,7 +144,7 @@ public sealed class AccountSessionBoundary
             identity,
             expiresAtUtc,
             $"Signed in as {identity.PublicLabel}.");
-        ScheduleExpiry(expiresAtUtc);
+        ScheduleExpiry(expiresAtUtc - now);
         NotifySessionChanged();
         return state;
     }
@@ -142,12 +160,20 @@ public sealed class AccountSessionBoundary
 
         if (transactionStore is not null)
         {
+            pendingTransactionCleanup = true;
             try
             {
                 await transactionStore.ClearAsync(cancellationToken);
+                pendingTransactionCleanup = false;
             }
-            catch
+            catch (OperationCanceledException)
             {
+                NotifySessionChanged();
+                throw;
+            }
+            catch (Exception ex)
+            {
+                LastCleanupError = ex;
             }
         }
 
@@ -172,14 +198,13 @@ public sealed class AccountSessionBoundary
         return owner;
     }
 
-    private void ScheduleExpiry(DateTimeOffset expiresAtUtc)
+    private void ScheduleExpiry(TimeSpan delay)
     {
         StopExpiryTimer();
-        var delay = expiresAtUtc - timeProvider.GetUtcNow();
         expiryTimer = timeProvider.CreateTimer(
             static boundary => ((AccountSessionBoundary)boundary!).ExpireIfDue(),
             this,
-            delay > TimeSpan.Zero ? delay : TimeSpan.Zero,
+            delay,
             Timeout.InfiniteTimeSpan);
     }
 
@@ -203,10 +228,12 @@ public sealed class AccountSessionBoundary
         {
             onPrivateStateCleared?.Invoke();
             pendingPrivateCleanup = false;
+            LastCleanupError = null;
             return true;
         }
-        catch
+        catch (Exception ex)
         {
+            LastCleanupError = ex;
             return false;
         }
     }
@@ -219,6 +246,7 @@ public sealed class AccountSessionBoundary
 
     private void NotifySessionChanged()
     {
+        LastNotificationError = null;
         if (SessionChanged is not { } changed)
             return;
 
@@ -228,8 +256,9 @@ public sealed class AccountSessionBoundary
             {
                 subscriber();
             }
-            catch
+            catch (Exception ex)
             {
+                LastNotificationError = ex;
             }
         }
     }

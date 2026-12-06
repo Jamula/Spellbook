@@ -98,23 +98,29 @@ public sealed record AccountIdentity
 public sealed record OidcClientConfiguration
 {
     public string Authority { get; }
+    public Uri AuthorizationEndpoint { get; }
     public string ClientId { get; }
     public Uri RedirectUri { get; }
     public Uri PostLogoutRedirectUri { get; }
     public string Scope { get; }
+    public string? Audience { get; }
 
     private OidcClientConfiguration(
         string authority,
+        Uri authorizationEndpoint,
         string clientId,
         Uri redirectUri,
         Uri postLogoutRedirectUri,
-        string scope)
+        string scope,
+        string? audience)
     {
         Authority = authority;
+        AuthorizationEndpoint = authorizationEndpoint;
         ClientId = clientId;
         RedirectUri = redirectUri;
         PostLogoutRedirectUri = postLogoutRedirectUri;
         Scope = scope;
+        Audience = audience;
     }
 
     // Intentionally omits any client secret: Blazor WebAssembly is a public client
@@ -124,9 +130,12 @@ public sealed record OidcClientConfiguration
         string clientId,
         string redirectUri,
         string postLogoutRedirectUri,
-        string scope = "openid")
+        string scope = "openid",
+        string? authorizationEndpoint = null,
+        string? audience = null)
     {
         var normalizedAuthority = AccountIdentity.NormalizeIssuer(authority);
+        var parsedAuthorizationEndpoint = ParseAuthorizationEndpoint(authorizationEndpoint, normalizedAuthority);
 
         if (string.IsNullOrWhiteSpace(clientId))
             throw new ArgumentException("Client ID is required.", nameof(clientId));
@@ -147,12 +156,47 @@ public sealed record OidcClientConfiguration
             throw new ArgumentException("Post-logout redirect URI must share the exact origin of the redirect URI.", nameof(postLogoutRedirectUri));
 
         var normalizedScope = NormalizeScope(scope);
+        var normalizedAudience = ParseOptionalAudience(audience);
         return new OidcClientConfiguration(
             normalizedAuthority,
+            parsedAuthorizationEndpoint,
             trimmedClientId,
             parsedRedirect,
             parsedPostLogout,
-            normalizedScope);
+            normalizedScope,
+            normalizedAudience);
+    }
+
+    private static Uri ParseAuthorizationEndpoint(string? authorizationEndpoint, string normalizedAuthority)
+    {
+        if (authorizationEndpoint is null)
+            return new Uri($"{normalizedAuthority}/authorize", UriKind.Absolute);
+
+        if (string.IsNullOrWhiteSpace(authorizationEndpoint) ||
+            !Uri.TryCreate(authorizationEndpoint.Trim(), UriKind.Absolute, out var uri) ||
+            uri.Scheme != Uri.UriSchemeHttps ||
+            !string.IsNullOrEmpty(uri.UserInfo) ||
+            !string.IsNullOrEmpty(uri.Query) ||
+            !string.IsNullOrEmpty(uri.Fragment) ||
+            uri.AbsoluteUri.Contains('*'))
+            throw new ArgumentException("Authorization endpoint must be an exact HTTPS URL without wildcards, credentials, query, or fragment.", nameof(authorizationEndpoint));
+
+        return uri;
+    }
+
+    private static string? ParseOptionalAudience(string? audience)
+    {
+        if (audience is null)
+            return null;
+
+        var trimmed = audience.Trim();
+        if (trimmed.Length == 0 ||
+            trimmed.Length > 200 ||
+            AccountIdentity.ContainsControlCharacters(trimmed) ||
+            trimmed.Any(char.IsWhiteSpace))
+            throw new ArgumentException("Audience must be a non-empty value of at most 200 characters without whitespace or control characters.", nameof(audience));
+
+        return trimmed;
     }
 
     private static Uri ParseExactAppUri(string value, string paramName)

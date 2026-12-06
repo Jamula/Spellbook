@@ -215,19 +215,112 @@ test('missing server configuration and JWKS outages fail closed with 503', async
 });
 
 test('nonnumeric time settings fail closed before token verification', async () => {
-  const token = await signJwt(rsaKey, {
+  const validToken = await signJwt(rsaKey, {
     iss: ISSUER, aud: AUDIENCE, sub: 'user-alice', exp: NOW_SEC + 600
   });
+  const expiredToken = await signJwt(rsaKey, {
+    iss: ISSUER, aud: AUDIENCE, sub: 'user-alice', exp: NOW_SEC - 600
+  });
+  const futureNbfToken = await signJwt(rsaKey, {
+    iss: ISSUER, aud: AUDIENCE, sub: 'user-alice', nbf: NOW_SEC + 600, exp: NOW_SEC + 1200
+  });
 
-  for (const options of [
-    { ...baseOptions, clockSkewSeconds: 'not-a-number' },
-    { ...baseOptions, nowMs: 'not-a-number' },
-    { ...baseOptions, clockSkewSeconds: Number.NaN },
-    { ...baseOptions, nowMs: Number.POSITIVE_INFINITY }
+  const invalidValues = [
+    '',
+    '   ',
+    null,
+    true,
+    false,
+    'abc',
+    'not-a-number',
+    [],
+    {},
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY
+  ];
+
+  for (const invalidValue of invalidValues) {
+    for (const optionKey of ['clockSkewSeconds', 'nowMs']) {
+      for (const token of [validToken, expiredToken, futureNbfToken]) {
+        let jwksFetched = 0;
+        const result = await verifyAccessToken(token, {
+          ...baseOptions,
+          [optionKey]: invalidValue,
+          getJwks: async () => { jwksFetched += 1; return jwks; }
+        });
+        assert.equal(result.ok, false, `Expected 503 for ${optionKey}=${String(invalidValue)}`);
+        assert.equal(result.status, 503);
+        assert.equal(jwksFetched, 0);
+      }
+    }
+  }
+
+  // Finite numeric strings still convert and enforce expiry cleanly.
+  const validNumericString = await verifyAccessToken(validToken, {
+    ...baseOptions,
+    nowMs: String(NOW_MS),
+    clockSkewSeconds: '15'
+  });
+  assert.equal(validNumericString.ok, true);
+
+  const expiredWithNumericString = await verifyAccessToken(expiredToken, {
+    ...baseOptions,
+    nowMs: String(NOW_MS),
+    clockSkewSeconds: '15'
+  });
+  assert.equal(expiredWithNumericString.ok, false);
+  assert.equal(expiredWithNumericString.status, 401);
+});
+
+test('bearer scheme matching is case-insensitive and WWW-Authenticate challenges distinguish missing vs invalid tokens', async () => {
+  const validToken = await signJwt(rsaKey, {
+    iss: ISSUER, aud: AUDIENCE, sub: 'user-alice', exp: NOW_SEC + 600
+  });
+  const expiredToken = await signJwt(rsaKey, {
+    iss: ISSUER, aud: AUDIENCE, sub: 'user-alice', exp: NOW_SEC - 120
+  });
+  const expectedOwnerId = await deriveOwnerId(ISSUER, 'user-alice');
+
+  for (const scheme of ['Bearer', 'bearer', 'BEARER', 'BeArEr']) {
+    const req = new Request(`${ORIGIN}/api/decks`, {
+      headers: { Authorization: `${scheme} ${validToken}` }
+    });
+    const res = await authorizePrivateRequest(req, baseOptions);
+    assert.equal(res.ok, true, `Expected ${scheme} scheme to be accepted`);
+    assert.equal(res.principal.ownerId, expectedOwnerId);
+  }
+
+  // Missing or non-Bearer credentials receive a bare Bearer challenge without error="invalid_token".
+  for (const headers of [
+    {},
+    { Authorization: '' },
+    { Authorization: 'Basic dXNlcjpwYXNz' },
+    { Authorization: 'Bearer' },
+    { Authorization: 'Bearer   ' },
+    { Authorization: `Bearer ${validToken} extra` }
   ]) {
-    const result = await verifyAccessToken(token, options);
-    assert.equal(result.ok, false);
-    assert.equal(result.status, 503);
+    const res = await authorizePrivateRequest(new Request(`${ORIGIN}/api/decks`, { headers }), baseOptions);
+    assert.equal(res.ok, false);
+    assert.equal(res.response.status, 401);
+    assert.equal(res.response.headers.get('www-authenticate'), 'Bearer');
+    assert.equal(res.response.headers.get('cache-control'), 'no-store');
+  }
+
+  // Tokens presented with a Bearer scheme that fail verification receive error="invalid_token".
+  for (const authHeader of [
+    'Bearer not-a-jwt',
+    `bearer ${expiredToken}`,
+    `BEARER ${expiredToken}`
+  ]) {
+    const res = await authorizePrivateRequest(
+      new Request(`${ORIGIN}/api/decks`, { headers: { Authorization: authHeader } }),
+      baseOptions
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.response.status, 401);
+    assert.equal(res.response.headers.get('www-authenticate'), 'Bearer error="invalid_token"');
+    assert.equal(res.response.headers.get('cache-control'), 'no-store');
   }
 });
 

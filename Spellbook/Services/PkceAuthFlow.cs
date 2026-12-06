@@ -36,7 +36,7 @@ public static class PkceAuthFlow
         var nonce = GenerateToken(32);
         var safeReturnUrl = SafeReturnUrl.Normalize(returnUrl);
 
-        var query = string.Join('&', new (string Key, string Value)[]
+        var parameters = new List<(string Key, string Value)>
         {
             ("response_type", "code"),
             ("client_id", configuration.ClientId),
@@ -46,9 +46,14 @@ public static class PkceAuthFlow
             ("nonce", nonce),
             ("code_challenge", codeChallenge),
             ("code_challenge_method", "S256")
-        }.Select(pair => $"{pair.Key}={Uri.EscapeDataString(pair.Value)}"));
+        };
 
-        var authorizationUri = new Uri($"{configuration.Authority}/authorize?{query}", UriKind.Absolute);
+        if (configuration.Audience is not null)
+            parameters.Add(("audience", configuration.Audience));
+
+        var query = string.Join('&', parameters.Select(pair => $"{pair.Key}={Uri.EscapeDataString(pair.Value)}"));
+
+        var authorizationUri = new Uri($"{configuration.AuthorizationEndpoint.AbsoluteUri}?{query}", UriKind.Absolute);
         return new PkceAuthRequest(
             authorizationUri,
             state,

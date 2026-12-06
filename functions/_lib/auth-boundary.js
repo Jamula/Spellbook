@@ -19,11 +19,12 @@ export function authJsonResponse(data, status = 200, extraHeaders = {}) {
   });
 }
 
-function unauthorized(message = 'Authentication required') {
+function unauthorized(message = 'Authentication required', errorCode = null) {
+  const challenge = errorCode ? `Bearer error="${errorCode}"` : 'Bearer';
   return authJsonResponse(
     { error: message },
     401,
-    { 'www-authenticate': 'Bearer error="invalid_token"' }
+    { 'www-authenticate': challenge }
   );
 }
 
@@ -120,12 +121,26 @@ function constantTimeStringEqual(a, b) {
   return diff === 0;
 }
 
+function parseFiniteNumberOption(value, fallback) {
+  if (value === undefined) return fallback;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : Number.NaN;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return Number.NaN;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : Number.NaN;
+  }
+  return Number.NaN;
+}
+
 export async function verifyAccessToken(token, options) {
   const expectedIssuer = validateIssuer(options?.issuer);
   const expectedAudience = typeof options?.audience === 'string' ? options.audience.trim() : '';
   const jwksProvider = options?.getJwks;
-  const nowMs = Number(options?.nowMs ?? Date.now());
-  const configuredClockSkew = Number(options?.clockSkewSeconds ?? 30);
+  const nowMs = parseFiniteNumberOption(options?.nowMs, Date.now());
+  const configuredClockSkew = parseFiniteNumberOption(options?.clockSkewSeconds, 30);
 
   if (!expectedIssuer || !expectedAudience || typeof jwksProvider !== 'function' ||
       !Number.isFinite(nowMs) || !Number.isFinite(configuredClockSkew)) {
@@ -242,8 +257,8 @@ export async function authorizePrivateRequest(request, options) {
     }
   }
 
-  const authorization = request.headers.get('Authorization') || '';
-  const match = authorization.match(/^Bearer\s+([^\s]+)$/);
+  const authorization = (request.headers.get('Authorization') || '').trim();
+  const match = authorization.match(/^Bearer\s+([^\s]+)$/i);
   if (!match) {
     return { ok: false, response: unauthorized('Authentication required') };
   }
@@ -253,7 +268,7 @@ export async function authorizePrivateRequest(request, options) {
     if (verification.status === 503) {
       return { ok: false, response: authJsonResponse({ error: verification.error }, 503) };
     }
-    return { ok: false, response: unauthorized(verification.error) };
+    return { ok: false, response: unauthorized(verification.error, 'invalid_token') };
   }
 
   // Ownership is derived solely from the verified token principal; client-supplied headers,

@@ -1,0 +1,197 @@
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Spellbook.Services;
+
+namespace Spellbook.Tests;
+
+[TestClass]
+public sealed class AccountSessionCleanupTests
+{
+    private static readonly DateTimeOffset BaseTime = DateTimeOffset.Parse("2026-12-05T12:00:00Z");
+
+    private static OidcClientConfiguration CreateTestConfig() =>
+        OidcClientConfiguration.Create(
+            "https://auth.example.test/tenant/",
+            "spellbook-public-spa",
+            "https://spellbook-ag4.pages.dev/authentication/login-callback",
+            "https://spellbook-ag4.pages.dev/settings",
+            "openid profile");
+
+    [TestMethod]
+    public async Task SignOutAsyncRecordsTransactionStoreFailureAndPreventsStaleCallbackValidation()
+    {
+        var clock = new FixedTimeProvider(BaseTime);
+        var store = new FaultyTransactionStore { FailNextClear = true };
+        var boundary = new AccountSessionBoundary(CreateTestConfig(), clock, transactionStore: store);
+
+        var staleRequest = await boundary.BeginSignInAsync("/settings");
+        Assert.IsNotNull(staleRequest);
+
+        var returnPath = await boundary.SignOutAsync("/settings");
+        TestChecks.AreEqual("/settings", returnPath);
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        var cleanupError = TestChecks.IsType<InvalidOperationException>(boundary.LastCleanupError);
+        TestChecks.Contains("sessionStorage unavailable", cleanupError.Message);
+
+        // Stale pre-signout transaction must be cleared and rejected rather than honored.
+        var staleCallback = await boundary.ValidateCallbackAsync(
+            new AuthCallbackParameters("stale-code", staleRequest.State));
+        TestChecks.IsFalse(staleCallback.Succeeded);
+        TestChecks.AreEqual("missing_request", staleCallback.ErrorCode);
+        TestChecks.AreEqual(2, store.ClearAttempts);
+
+        // A fresh sign-in after recovery succeeds normally.
+        var freshRequest = await boundary.BeginSignInAsync("/settings");
+        Assert.IsNotNull(freshRequest);
+        var freshCallback = await boundary.ValidateCallbackAsync(
+            new AuthCallbackParameters("fresh-code", freshRequest.State));
+        TestChecks.IsTrue(freshCallback.Succeeded);
+        TestChecks.AreEqual("fresh-code", freshCallback.Code);
+    }
+
+    [TestMethod]
+    public async Task SignOutAsyncPropagatesCancellationAfterRevokingLocalSession()
+    {
+        var clock = new FixedTimeProvider(BaseTime);
+        var store = new FaultyTransactionStore();
+        var boundary = new AccountSessionBoundary(CreateTestConfig(), clock, transactionStore: store);
+        var alice = AccountIdentity.Create("https://auth.example.test/tenant", "sub-alice", "Alice");
+        boundary.CompleteSignIn(alice, BaseTime.AddMinutes(15));
+
+        var notifications = 0;
+        boundary.SessionChanged += () => notifications++;
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await TestChecks.ThrowsAsync<OperationCanceledException>(
+            () => boundary.SignOutAsync("/settings", cts.Token).AsTask());
+
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        TestChecks.AreEqual(1, notifications);
+        TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner());
+    }
+
+    [TestMethod]
+    public void AccountSwitchCleanupFailureRevokesPriorUserRecordsErrorAndBlocksNewUserUntilCleared()
+    {
+        var clock = new FixedTimeProvider(BaseTime);
+        var failCleanup = false;
+        var boundary = new AccountSessionBoundary(
+            CreateTestConfig(),
+            clock,
+            () =>
+            {
+                if (failCleanup)
+                    throw new InvalidOperationException("private cache write locked");
+            });
+
+        var alice = AccountIdentity.Create("https://auth.example.test/tenant", "sub-alice", "Alice");
+        var bob = AccountIdentity.Create("https://auth.example.test/tenant", "sub-bob", "Bob");
+        boundary.CompleteSignIn(alice, BaseTime.AddMinutes(30));
+
+        var notifications = 0;
+        boundary.SessionChanged += () => notifications++;
+
+        failCleanup = true;
+        TestChecks.Throws<InvalidOperationException>(
+            () => boundary.CompleteSignIn(bob, BaseTime.AddMinutes(30)));
+
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        TestChecks.AreEqual(1, notifications);
+        TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner());
+        var error = TestChecks.IsType<InvalidOperationException>(boundary.LastCleanupError);
+        TestChecks.Contains("private cache write locked", error.Message);
+
+        failCleanup = false;
+        var signedIn = boundary.CompleteSignIn(bob, BaseTime.AddMinutes(30));
+        TestChecks.AreEqual(AccountSessionStatus.Authenticated, signedIn.Status);
+        TestChecks.IsNull(boundary.LastCleanupError);
+        TestChecks.AreEqual(bob.AccountKey, boundary.RequireAuthorizedOwner().AccountKey);
+    }
+
+    [TestMethod]
+    public async Task SessionChangedSubscriberFailureDoesNotBlockOtherSubscribersAndRecordsError()
+    {
+        var clock = new FixedTimeProvider(BaseTime);
+        var boundary = new AccountSessionBoundary(CreateTestConfig(), clock);
+        var alice = AccountIdentity.Create("https://auth.example.test/tenant", "sub-alice", "Alice");
+
+        Action failingSubscriber = () => throw new InvalidOperationException("listener disposed");
+        var healthyNotifications = 0;
+        boundary.SessionChanged += failingSubscriber;
+        boundary.SessionChanged += () => healthyNotifications++;
+
+        boundary.CompleteSignIn(alice, BaseTime.AddMinutes(20));
+
+        TestChecks.AreEqual(1, healthyNotifications);
+        var error = TestChecks.IsType<InvalidOperationException>(boundary.LastNotificationError);
+        TestChecks.Contains("listener disposed", error.Message);
+        TestChecks.AreEqual(AccountSessionStatus.Authenticated, boundary.GetSession().Status);
+
+        boundary.SessionChanged -= failingSubscriber;
+        await boundary.SignOutAsync();
+
+        TestChecks.AreEqual(2, healthyNotifications);
+        TestChecks.IsNull(boundary.LastNotificationError);
+    }
+
+    [TestMethod]
+    public async Task InMemoryCallbackValidationWithoutTransactionStoreConsumesPendingRequestOnce()
+    {
+        var clock = new FixedTimeProvider(BaseTime);
+        var boundary = new AccountSessionBoundary(CreateTestConfig(), clock);
+
+        var request = await boundary.BeginSignInAsync("/settings");
+        Assert.IsNotNull(request);
+
+        var ok = await boundary.ValidateCallbackAsync(new AuthCallbackParameters("code-1", request.State));
+        TestChecks.IsTrue(ok.Succeeded);
+        TestChecks.AreEqual("code-1", ok.Code);
+
+        var replay = await boundary.ValidateCallbackAsync(new AuthCallbackParameters("code-1", request.State));
+        TestChecks.IsFalse(replay.Succeeded);
+        TestChecks.AreEqual("missing_request", replay.ErrorCode);
+    }
+
+    private sealed class FixedTimeProvider(DateTimeOffset currentUtc) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => currentUtc;
+    }
+
+    private sealed class FaultyTransactionStore : IPkceAuthRequestStore
+    {
+        private PkceAuthRequest? stored;
+
+        public bool FailNextClear { get; set; }
+        public int ClearAttempts { get; private set; }
+
+        public ValueTask SaveAsync(PkceAuthRequest request, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            stored = request;
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask<PkceAuthRequest?> TakeAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var value = stored;
+            stored = null;
+            return ValueTask.FromResult(value);
+        }
+
+        public ValueTask ClearAsync(CancellationToken cancellationToken = default)
+        {
+            ClearAttempts++;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (FailNextClear)
+            {
+                FailNextClear = false;
+                throw new InvalidOperationException("sessionStorage unavailable");
+            }
+
+            stored = null;
+            return ValueTask.CompletedTask;
+        }
+    }
+}

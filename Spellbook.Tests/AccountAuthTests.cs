@@ -108,8 +108,10 @@ public sealed class AccountAuthTests
     {
         var config = CreateTestConfig();
         TestChecks.AreEqual("https://auth.example.test/tenant", config.Authority);
+        TestChecks.AreEqual("https://auth.example.test/tenant/authorize", config.AuthorizationEndpoint.AbsoluteUri);
         TestChecks.AreEqual("spellbook-public-spa", config.ClientId);
         TestChecks.AreEqual("openid profile", config.Scope);
+        TestChecks.IsNull(config.Audience);
         TestChecks.IsNull(typeof(OidcClientConfiguration).GetProperty("ClientSecret"));
 
         var localDev = OidcClientConfiguration.Create(
@@ -144,6 +146,38 @@ public sealed class AccountAuthTests
     }
 
     [TestMethod]
+    public void OidcClientConfigurationValidatesOptionalAuthorizationEndpointAndAudience()
+    {
+        const string entraEndpoint = "https://tenant.ciamlogin.com/00000000-0000-0000-0000-000000000000/oauth2/v2.0/authorize";
+        var configured = OidcClientConfiguration.Create(
+            "https://tenant.ciamlogin.com/00000000-0000-0000-0000-000000000000/v2.0",
+            "spellbook-public-spa",
+            "https://spellbook-ag4.pages.dev/authentication/login-callback",
+            "https://spellbook-ag4.pages.dev/settings",
+            "openid profile",
+            authorizationEndpoint: $" {entraEndpoint} ",
+            audience: " https://api.spellbook.example ");
+
+        TestChecks.AreEqual(entraEndpoint, configured.AuthorizationEndpoint.AbsoluteUri);
+        TestChecks.AreEqual("https://api.spellbook.example", configured.Audience);
+
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb", "https://app.test/", authorizationEndpoint: ""));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb", "https://app.test/", authorizationEndpoint: "   "));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb", "https://app.test/", authorizationEndpoint: "not-a-uri"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb", "https://app.test/", authorizationEndpoint: "http://auth.example.test/authorize"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb", "https://app.test/", authorizationEndpoint: "https://u:p@auth.example.test/authorize"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb", "https://app.test/", authorizationEndpoint: "https://auth.example.test/authorize?x=1"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb", "https://app.test/", authorizationEndpoint: "https://auth.example.test/authorize#frag"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb", "https://app.test/", authorizationEndpoint: "https://auth.example.test/authorize*"));
+
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb", "https://app.test/", audience: ""));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb", "https://app.test/", audience: "   "));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb", "https://app.test/", audience: new string('a', 201)));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb", "https://app.test/", audience: "https://api.example\nx"));
+        TestChecks.Throws<ArgumentException>(() => OidcClientConfiguration.Create("https://auth.example.test", "spa", "https://app.test/cb", "https://app.test/", audience: "https://api.example bad"));
+    }
+
+    [TestMethod]
     public void PkceChallengeMatchesRfc7636VectorAndValidatesBounds()
     {
         // RFC 7636 Appendix B test vector.
@@ -161,6 +195,7 @@ public sealed class AccountAuthTests
         var config = CreateTestConfig();
         var request = PkceAuthFlow.CreateAuthorizationRequest(config, "https://evil.example/steal", BaseTime);
 
+        TestChecks.AreEqual("https://auth.example.test/tenant/authorize", request.AuthorizationUri.GetLeftPart(UriPartial.Path));
         TestChecks.AreEqual("/", request.ReturnUrl);
         TestChecks.AreEqual(BaseTime + PkceAuthFlow.DefaultRequestLifetime, request.ExpiresAtUtc);
         var query = request.AuthorizationUri.Query;
@@ -169,11 +204,26 @@ public sealed class AccountAuthTests
         TestChecks.Contains($"code_challenge={Uri.EscapeDataString(request.CodeChallenge)}", query);
         TestChecks.Contains($"state={Uri.EscapeDataString(request.State)}", query);
         TestChecks.Contains($"nonce={Uri.EscapeDataString(request.Nonce)}", query);
+        TestChecks.DoesNotContain("audience=", query);
         TestChecks.DoesNotContain("client_secret", query);
         TestChecks.DoesNotContain(request.CodeVerifier, query);
         TestChecks.DoesNotContain(request.CodeVerifier, request.ToString());
         TestChecks.DoesNotContain(request.State, request.ToString());
         TestChecks.DoesNotContain(request.Nonce, request.ToString());
+
+        const string entraEndpoint = "https://tenant.ciamlogin.com/00000000-0000-0000-0000-000000000000/oauth2/v2.0/authorize";
+        const string apiAudience = "https://api.spellbook.example";
+        var providerConfig = OidcClientConfiguration.Create(
+            "https://tenant.ciamlogin.com/00000000-0000-0000-0000-000000000000/v2.0",
+            "spellbook-public-spa",
+            "https://spellbook-ag4.pages.dev/authentication/login-callback",
+            "https://spellbook-ag4.pages.dev/settings",
+            "openid profile",
+            authorizationEndpoint: entraEndpoint,
+            audience: apiAudience);
+        var providerRequest = PkceAuthFlow.CreateAuthorizationRequest(providerConfig, "/settings", BaseTime);
+        TestChecks.AreEqual(entraEndpoint, providerRequest.AuthorizationUri.GetLeftPart(UriPartial.Path));
+        TestChecks.Contains($"audience={Uri.EscapeDataString(apiAudience)}", providerRequest.AuthorizationUri.Query);
 
         TestChecks.Throws<ArgumentNullException>(() => PkceAuthFlow.CreateAuthorizationRequest(null!, "/", BaseTime));
         TestChecks.Throws<ArgumentOutOfRangeException>(() => PkceAuthFlow.CreateAuthorizationRequest(config, "/", BaseTime, TimeSpan.Zero));
