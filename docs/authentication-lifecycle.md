@@ -2,7 +2,7 @@
 
 Tracking: #29 (Parent roadmap: #1, Milestone: Phase3). Coordinated with #30 (private per-user storage) and #37 (Settings backup/interchange).
 
-**Status:** Groundwork, security boundaries, and provider evaluation are built and tested locally. **No external OIDC provider has been selected, provisioned, or enabled by this document.** Core recurring cost remains **$0**, and guest/local-only usage remains the default.
+**Status:** Owner approved **Auth0 Free** (2026-12-05, $0 / no credit card). Groundwork, security boundaries, and live Cloudflare Pages Function routes (`functions/api/auth/config.js`, `functions/api/decks/*`, `functions/api/account/*`) are built and tested locally. All routes fail closed (`GET /api/auth/config` -> `{ "enabled": false, ... }`) until the owner configures the Auth0 Free SPA/API env vars in Cloudflare Pages using [docs/auth0-d1-setup.md](auth0-d1-setup.md). Core recurring cost remains **$0**, and guest/local-only usage remains the default.
 
 ---
 
@@ -91,8 +91,7 @@ Evaluated on 2026-12-05 against official provider documentation for compatibilit
 
 ## 4. Owner Decisions & Remaining Exit Criteria (Issue #29 Remains Open)
 
-Before #29 can be closed, the following external gates require explicit owner action:
-1. **Provider Selection & Approval:** Confirm the chosen $0 free-tier OIDC provider (recommended: **Auth0 Free** with Refresh Token Rotation, or **Microsoft Entra External ID** if an Azure subscription is explicitly approved).
-2. **Tenant & Redirect Registration (Owner-provisioned):** Register the public SPA client (no client secret) with exact callback/logout origins (`https://spellbook-ag4.pages.dev/authentication/login-callback` and `/settings`) and configure non-secret public client ID, issuer, discovered `authorization_endpoint` (required when the provider does not serve `{issuer}/authorize`, such as Entra's `/oauth2/v2.0/authorize`), and the private API `audience` (or a matching Auth0 tenant Default Audience so access tokens match `verifyAccessToken`) via deployment configuration (never commit credentials/secrets).
-3. **Live Integration PR:** Wire the approved OIDC provider SDK (`Microsoft.AspNetCore.Components.WebAssembly.Authentication` or equivalent reviewed PKCE client, using OIDC discovery `authorization_endpoint` and configured API `audience` / tenant Default Audience) + deployment config + token refresh/logout flow into the existing `AccountSessionBoundary` and `functions/_lib/auth-boundary.js`.
-4. **Live Verification & Physical iPhone Safari Acceptance:** Verify two independent test accounts signing in, signing out, expiring/recovering, and remaining isolated on both desktop and physical iPhone Safari (including standalone Home Screen PWA mode).
+1. **Provider Selection & Approval (Complete — 2026-12-05):** Owner approved **Auth0 Free** ($0, no credit card, OIDC + PKCE with Refresh Token Rotation).
+2. **Server-Side Pages Function Wiring (Built):** `functions/_lib/account-runtime.js` and `functions/api/auth/config.js` compose `functions/_lib/auth-boundary.js` with cached Auth0 JWKS verification (RS256/ES256) and fail closed when env vars are incomplete.
+3. **Tenant & Redirect Registration (Owner-provisioned):** Follow [docs/auth0-d1-setup.md](auth0-d1-setup.md) to register the Auth0 Free public SPA client (no client secret) and API (`https://spellbook-ag4.pages.dev/api`), and set non-secret Cloudflare Pages env vars (`AUTH0_DOMAIN`, `AUTH0_CLIENT_ID`, `AUTH0_AUDIENCE`).
+4. **Client Live OIDC Wiring & Physical iPhone Safari Acceptance:** Connect the Blazor WASM UI flow to `/api/auth/config` + Auth0 PKCE callback/refresh/logout, and verify two independent test accounts signing in, signing out, expiring/recovering, and remaining isolated on both desktop and physical iPhone Safari (including standalone Home Screen PWA mode).

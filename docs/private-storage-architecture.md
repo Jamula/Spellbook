@@ -3,7 +3,7 @@
 Tracking: [#30](https://github.com/Jamula/Spellbook/issues/30) (Phase 3; depends on [#29](https://github.com/Jamula/Spellbook/issues/29) authentication/authorization boundary).
 Contract reference: [account-storage-contract.md](account-storage-contract.md).
 
-**Status:** Groundwork only. **No external database or cloud storage provider has been provisioned or activated**, no credentials are stored in this repository, and core recurring infrastructure cost remains **$0**. Browser-local `localStorage` decks and lossless JSON backup/export remain the default workflow; cloud persistence stays opt-in until the owner selects a provider, approves live provisioning, and verifies acceptance criteria across desktop and physical iPhone Safari.
+**Status:** Owner approved **Cloudflare D1 Free** paired with **Auth0 Free** (2026-12-05, $0 / no credit card). The live Cloudflare Pages Function routes (`functions/api/decks/index.js`, `functions/api/decks/[id].js`, `functions/api/account/export.js`, `functions/api/account/data.js`) and initial D1 schema migration (`migrations/0001_private_decks.sql`) are implemented and tested locally, failing closed (`503`) until the owner provisions D1 and binds `DECKS_DB` + `AUTH0_*` in Cloudflare Pages ([docs/auth0-d1-setup.md](auth0-d1-setup.md)). No credentials are stored in this repository, core recurring cost remains **$0**, and browser-local `localStorage` decks + JSON export remain the default workflow.
 
 ---
 
@@ -123,7 +123,7 @@ Implemented in `functions/_lib/deck-storage-boundary.js` (unmounted library unti
 | `PUT /api/decks/{id}` | Same-origin CSRF check + required `If-Match: "rev-<n>"` (`428` if missing, `400` if malformed). Atomic compare-and-swap (`WHERE owner_id = ? AND deck_id = ? AND revision = ?`). Returns `404` if missing or owned by another user, `409 Conflict` with `{ currentRevision, serverVersion }` if revision is stale (**never silently overwrites**), or `200` with incremented `revision` and `ETag`. Supports owner-scoped `Idempotency-Key` replay. |
 | `DELETE /api/decks/{id}` | Same-origin CSRF check + required `If-Match: "rev-<n>"`. Atomic owner + revision check (`404` for missing/other-user, `409` for stale revision, `200` on delete). |
 | `GET /api/account/export` | Streams a versioned `UserAccountExport` JSON bundle using bounded paged database reads (50 decks/page) for the verified owner (`Cache-Control: no-store`). |
-| `DELETE /api/account/data` | Same-origin CSRF check + explicit `{ "confirm": true }` body (`400` otherwise). Deletes all `private_decks` rows for the verified owner and scrubs `private_deck_idempotency` rows to non-payload tombstones (`response_json = ''`) until 24-hour expiry so delayed create retries cannot recreate deleted decks. |
+| `DELETE /api/account/data` | Same-origin CSRF check + explicit confirmation (`X-Confirm-Delete: true` header or `{ "confirm": true }` JSON body; `400` otherwise). Deletes all `private_decks` rows for the verified owner and scrubs `private_deck_idempotency` rows to non-payload tombstones (`response_json = ''`) until 24-hour expiry so delayed create retries cannot recreate deleted decks. |
 
 Cursor traversal avoids duplicates and omissions caused by updates or deletion before the cursor, but is not a snapshot: decks inserted before the cursor appear on a subsequent refresh.
 
