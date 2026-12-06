@@ -179,19 +179,46 @@ test('iPhone WebKit can find deck-list interchange under Settings Import', async
     assert.match(exports[1].content, /4,"Lightning Bolt","Main"/);
     assert.match(exports[1].content, /2,"Negate","Sideboard"/);
 
-    await deckNameInput.fill('Round Trip Deck');
-    await deckListInput.fill(exports[0].content);
-    await page.getByRole('button', { name: 'Review deck list' }).click();
-    await page.getByText('4 × Lightning Bolt · Main').waitFor();
-    await page.getByText('2 × Negate · Sideboard').waitFor();
+    const expectedDecks = ['Existing mobile deck', 'Mobile Imported Deck'];
+    for (const [roundTripName, content] of [['Round Trip TXT', exports[0].content], ['Round Trip CSV', exports[1].content]]) {
+      await deckNameInput.fill(roundTripName);
+      await deckListInput.fill(content);
+      await page.getByRole('button', { name: 'Review deck list' }).click();
+      await page.getByRole('heading', { name: `Review: ${roundTripName} · 6 cards`, level: 3 }).waitFor();
+      await page.getByText('4 × Lightning Bolt · Main').waitFor();
+      await page.getByText('2 × Negate · Sideboard').waitFor();
+      assert.equal(await page.getByRole('button', { name: 'Import reviewed deck' }).isDisabled(), true);
+      await page.getByRole('checkbox', { name: /I reviewed the card names/ }).check();
+      await page.getByRole('button', { name: 'Import reviewed deck' }).click();
+      await page.locator('.decklist-transfer [role="status"]').getByText('Deck list imported as a new deck.').waitFor();
+      expectedDecks.push(roundTripName);
+      assert.deepEqual(await exportSelect.locator('option').allInnerTexts(), expectedDecks);
+    }
 
     await page.getByRole('button', { name: 'Menu' }).click();
     await page.getByRole('link', { name: 'Decks', exact: true }).click();
     await page.getByRole('heading', { name: 'My decks' }).waitFor();
     assert.equal(await page.locator('.decklist-transfer').count(), 0);
     assert.equal(await page.getByText('Back up your decks').count(), 0);
-    await page.getByRole('textbox', { name: 'Deck name for Existing mobile deck' }).waitFor();
-    await page.getByRole('textbox', { name: 'Deck name for Mobile Imported Deck' }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Export JSON backup' }).count(), 0);
+    for (const deckName of expectedDecks) {
+      await page.getByRole('textbox', { name: `Deck name for ${deckName}` }).waitFor();
+    }
+
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.getByRole('heading', { name: 'My decks' }).waitFor({ timeout: 30000 });
+    for (const [deckName, cardCount] of [
+      ['Existing mobile deck', 0],
+      ['Mobile Imported Deck', 6],
+      ['Round Trip TXT', 6],
+      ['Round Trip CSV', 6],
+    ]) {
+      const tile = page.locator('article.deck-tile', {
+        has: page.getByRole('textbox', { name: `Deck name for ${deckName}` }),
+      });
+      await tile.waitFor({ timeout: 30000 });
+      await tile.getByText(`${cardCount} cards ·`).waitFor();
+    }
   } finally {
     await context.close();
   }
