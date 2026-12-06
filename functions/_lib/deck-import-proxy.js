@@ -9,7 +9,6 @@ export const DEFAULT_UPSTREAM_TIMEOUT_MS = 8_000;
 export const MAX_UPSTREAM_TIMEOUT_MS = 10_000;
 export const DEFAULT_RETRY_AFTER_SECONDS = 30;
 export const MIN_RETRY_AFTER_SECONDS = 1;
-export const MAX_RETRY_AFTER_SECONDS = 3_600;
 export const CLIENT_WINDOW_MS = 60_000;
 export const CLIENT_MAX_REQUESTS_PER_WINDOW = 10;
 export const PROVIDER_MIN_INTERVAL_MS = 1_000;
@@ -231,7 +230,7 @@ export function clampRetryAfterSeconds(seconds) {
   if (typeof seconds !== 'number' || !Number.isFinite(seconds)) {
     return DEFAULT_RETRY_AFTER_SECONDS;
   }
-  return Math.min(MAX_RETRY_AFTER_SECONDS, Math.max(MIN_RETRY_AFTER_SECONDS, Math.ceil(seconds)));
+  return Math.max(MIN_RETRY_AFTER_SECONDS, Math.ceil(seconds));
 }
 
 export function parseRetryAfterHeader(headerValue, nowMs = Date.now()) {
@@ -250,6 +249,7 @@ export function parseRetryAfterHeader(headerValue, nowMs = Date.now()) {
   return DEFAULT_RETRY_AFTER_SECONDS;
 }
 
+// Per-isolate in-memory rate limiter (zero-cost; not shared across separate Cloudflare edge isolates).
 export function createRateLimiter(options = {}) {
   const windowMs = Number.isFinite(options.windowMs) && options.windowMs > 0 ? options.windowMs : CLIENT_WINDOW_MS;
   const maxRequestsPerWindow =
@@ -331,9 +331,15 @@ export function createRateLimiter(options = {}) {
 }
 
 function mapMoxfieldFormat(rawFormat) {
-  if (typeof rawFormat !== 'string') return null;
+  if (rawFormat === undefined || rawFormat === null) return null;
+  if (typeof rawFormat !== 'string') {
+    throw new Error('Upstream deck payload contains an invalid format value.');
+  }
   const trimmed = rawFormat.trim();
-  if (!trimmed || trimmed.length > 80 || hasControlChars(trimmed)) return null;
+  if (!trimmed) return null;
+  if (trimmed.length > 80 || hasControlChars(trimmed)) {
+    throw new Error('Upstream deck payload contains an invalid format value.');
+  }
   return MOXFIELD_FORMAT_MAP.get(trimmed.toLowerCase()) || trimmed;
 }
 

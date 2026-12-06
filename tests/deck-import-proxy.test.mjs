@@ -285,7 +285,7 @@ test('approved Moxfield proxy request strips client credentials, enforces allowl
   assert.ok(!body.cards.some(c => c.name === 'Angel Token'), 'Tokens board must be omitted');
 });
 
-test('normalizer handles Moxfield v2 shape, unknown formats, and rejects invalid payloads', () => {
+test('normalizer handles Moxfield v2 shape, omitted/blank formats, unknown formats, and rejects invalid formats/payloads', async () => {
   const v2 = normalizeMoxfieldDeck({
     name: 'Legacy Brew',
     format: 'pioneer',
@@ -297,17 +297,44 @@ test('normalizer handles Moxfield v2 shape, unknown formats, and rejects invalid
   assert.equal(v2.format, 'pioneer');
   assert.deepEqual(v2.cards, [{ name: 'Opt', quantity: 4, section: 'Main', hasPrintingDetails: false }]);
 
+  // Omitted, null, or blank format is allowed and omitted from normalized output.
+  for (const format of [undefined, null, '   ']) {
+    const deck = normalizeMoxfieldDeck({
+      name: 'No Format',
+      ...(format !== undefined ? { format } : {}),
+      mainboard: { a: { quantity: 1, card: { name: 'Plains' } } }
+    });
+    assert.equal('format' in deck, false);
+  }
+
   for (const bad of [
     null,
     [],
     { name: '', boards: {} },
     { name: 'Bad\nName', boards: {} },
+    { name: 'InvalidNumericFormat', format: 123, mainboard: { a: { quantity: 1, card: { name: 'Opt' } } } },
+    { name: 'InvalidObjectFormat', format: { id: 'modern' }, mainboard: { a: { quantity: 1, card: { name: 'Opt' } } } },
+    { name: 'OverlongFormat', format: 'f'.repeat(81), mainboard: { a: { quantity: 1, card: { name: 'Opt' } } } },
+    { name: 'ControlCharFormat', format: 'Modern\nBad', mainboard: { a: { quantity: 1, card: { name: 'Opt' } } } },
     { name: 'Empty', boards: { mainboard: { cards: {} } } },
     { name: 'BadQty', boards: { mainboard: { cards: { a: { quantity: 0, card: { name: 'Opt' } } } } } },
     { name: 'BadCard', boards: { mainboard: { cards: { a: { quantity: 1, card: { name: '' } } } } } }
   ]) {
     assert.throws(() => normalizeMoxfieldDeck(bad));
   }
+
+  // Invalid format in upstream JSON fails closed with 502 malformed_payload rather than defaulting to Casual 60-card.
+  const badFormatResp = await handleDeckImportRequest({
+    request: makeRequest('provider=moxfield&id=AbCdEf_12345', sameOriginHeaders()),
+    env: ENABLED_ENV,
+    fetchImpl: async () => new Response(JSON.stringify({
+      name: 'Malformed Format Deck',
+      format: 123,
+      mainboard: { a: { quantity: 1, card: { name: 'Plains' } } }
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+  });
+  assert.equal(badFormatResp.status, 502);
+  assert.equal((await badFormatResp.json()).code, 'malformed_payload');
 });
 
 test('upstream redirects, non-JSON WAF responses, 404/403, 5xx, timeout, and >2MB streaming responses fail safely', async () => {
@@ -523,10 +550,40 @@ test('rate limiter enforces provider pacing, per-client window, and upstream 429
   assert.equal(blockedOtherClient.headers.get('retry-after'), '35');
   assert.equal(upstreamCalls, 3);
 
-  // Retry-After parser handles HTTP-date, zero, invalid, and default values.
+  // Retry-After parser preserves full valid upstream cooldowns (e.g. 7200s / multi-hour HTTP-date) without truncating.
   assert.equal(parseRetryAfterHeader('0', nowMs), 1);
+  assert.equal(parseRetryAfterHeader('7200', nowMs), 7200);
+  assert.equal(parseRetryAfterHeader(new Date(nowMs + 7_200_000).toUTCString(), nowMs), 7200);
   assert.equal(parseRetryAfterHeader(new Date(nowMs + 12_000).toUTCString(), nowMs), 12);
   assert.equal(parseRetryAfterHeader('not-valid', nowMs), 30);
+
+  // Full 7200s upstream Retry-After cooldown blocks requests even after 3600s have elapsed.
+  nowMs += 60_000;
+  const long429 = await handleDeckImportRequest({
+    request: makeRequest('provider=moxfield&id=AbCdEf_12345', sameOriginHeaders({ 'CF-Connecting-IP': '203.0.113.7' })),
+    env: ENABLED_ENV,
+    fetchImpl: async () => {
+      upstreamCalls += 1;
+      return new Response(null, { status: 429, headers: { 'retry-after': '7200' } });
+    },
+    now: () => nowMs,
+    rateLimiter: limiter
+  });
+  assert.equal(long429.status, 429);
+  assert.equal(long429.headers.get('retry-after'), '7200');
+  assert.equal(upstreamCalls, 4);
+
+  nowMs += 4_000_000; // 4000s > 3600s, still 3200s left in the 7200s cooldown.
+  const stillCooling = await handleDeckImportRequest({
+    request: makeRequest('provider=moxfield&id=AbCdEf_12345', sameOriginHeaders({ 'CF-Connecting-IP': '203.0.113.8' })),
+    env: ENABLED_ENV,
+    fetchImpl: okFetch,
+    now: () => nowMs,
+    rateLimiter: limiter
+  });
+  assert.equal(stillCooling.status, 429);
+  assert.equal(stillCooling.headers.get('retry-after'), '3200');
+  assert.equal(upstreamCalls, 4);
 });
 
 test('approved User-Agent validation rejects control characters, short strings, and spoofed browser/library UAs', () => {
