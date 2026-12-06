@@ -221,6 +221,8 @@ jobs:
         run: node --test tests/scryfall-search.test.mjs
       - name: Test browser storage download and share boundary
         run: node --test tests/storage-backup.test.mjs
+      - name: Test branded shortlinks contract
+        run: node --test tests/shortlinks.test.mjs
       - name: Test with Cobertura coverage
         id: tests
         run: >-
