@@ -107,8 +107,16 @@ public sealed class DeckNavigationTests
         var page = context.Render<Decks>();
         page.WaitForAssertion(() => TestChecks.Contains("Alpha", page.Markup));
         TestChecks.Empty(page.FindAll(".decklist-transfer"));
-        TestChecks.IsTrue(page.Find(".deck-tile button[aria-label='Open deck Alpha']").TextContent.Length > 0);
-        TestChecks.AreEqual("Delete deck Alpha", page.Find(".deck-tile button[aria-label='Delete deck Alpha']").GetAttribute("aria-label"));
+        var openButton = page.Find(".deck-tile button[aria-label='Open deck Alpha']");
+        var deleteButton = page.Find(".deck-tile button[aria-label='Delete deck Alpha']");
+        TestChecks.Contains("icon-action", openButton.GetAttribute("class") ?? "");
+        TestChecks.AreEqual("Open deck", openButton.GetAttribute("title"));
+        TestChecks.AreEqual("↗", openButton.TextContent);
+        TestChecks.AreEqual("true", openButton.QuerySelector("span")?.GetAttribute("aria-hidden"));
+        TestChecks.Contains("icon-action", deleteButton.GetAttribute("class") ?? "");
+        TestChecks.AreEqual("Delete deck", deleteButton.GetAttribute("title"));
+        TestChecks.AreEqual("×", deleteButton.TextContent);
+        TestChecks.AreEqual("true", deleteButton.QuerySelector("span")?.GetAttribute("aria-hidden"));
         page.Find("input[aria-label='Deck name for Alpha']").Change("Beta");
         TestChecks.Contains("Deck name saved", page.Markup);
         page.Find("button.danger").Click();
