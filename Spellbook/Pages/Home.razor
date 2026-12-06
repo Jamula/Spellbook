@@ -271,7 +271,7 @@ else
         confirmDeleteDeck = false;
         ClearScan();
         decks.Remove(selected); selected = null; lastSavedName = "";
-        await Persist();
+        if (!await Persist()) return;
         Navigation.NavigateTo("/");
     }
     private async Task CardTyping(ChangeEventArgs e)
@@ -348,9 +348,9 @@ else
         }
     }
 
-    private async Task AddCard()
+    private async Task<bool> AddCard()
     {
-        if (selected is null || string.IsNullOrWhiteSpace(cardName) || quantity < 1 || quantity > 250) return;
+        if (selected is null || string.IsNullOrWhiteSpace(cardName) || quantity < 1 || quantity > 250) return false;
         var existing = selected.Cards.FirstOrDefault(c => string.Equals(c.Section.Trim(), "Main", StringComparison.OrdinalIgnoreCase) && string.Equals(c.Name, cardName.Trim(), StringComparison.OrdinalIgnoreCase));
         if (existing is not null)
         {
@@ -365,8 +365,9 @@ else
                 card.Details = MergeScryfallDetails(null, selectedCardMetadata);
             selected.Cards.Add(card);
         }
-        cardName = ""; quantity = 1; suggestions.Clear(); activeSuggestionIndex = -1; searchGeneration++; await Persist();
+        cardName = ""; quantity = 1; suggestions.Clear(); activeSuggestionIndex = -1; searchGeneration++;
         selectedCardMetadata = null;
+        return await Persist();
     }
     private async Task HandleCardKeyDown(KeyboardEventArgs e)
     {
@@ -465,7 +466,7 @@ else
             }
             card.Name = verified.Name;
             card.Details = MergeScryfallDetails(card.Details, verified);
-            await Persist();
+            if (!await Persist()) return;
             editingCard = null;
             editCardName = "";
             message = "Card name verified and saved.";
@@ -531,16 +532,16 @@ else
         symbol.Contains("G", StringComparison.OrdinalIgnoreCase) ? "mana-green" : "mana-generic";
 
     private static string ManaSymbolText(string symbol) => symbol.Length > 5 ? "…" : symbol;
-    private async Task Persist()
+    private async Task<bool> Persist()
     {
-        if (loadFailed) return;
+        if (loadFailed) return false;
         if (selected is not null)
         {
             if (string.IsNullOrWhiteSpace(selected.Name) || selected.Name.Trim().Length > 160)
             {
                 selected.Name = lastSavedName;
                 message = "Deck name must be 1–160 characters. The previous name was restored.";
-                return;
+                return false;
             }
             selected.Name = selected.Name.Trim();
             selected.UpdatedUtc = DateTimeOffset.UtcNow;
@@ -549,13 +550,24 @@ else
         {
             await Store.SaveAsync(decks);
             lastSavedName = selected?.Name ?? "";
+            return true;
         }
         catch (Exception ex) when (ex is InvalidDataException or JSException)
         {
-            decks = await Store.LoadAsync();
-            selected = decks.FirstOrDefault(d => d.Id == selectedDeckId);
-            lastSavedName = selected?.Name ?? "";
-            message = $"Could not save changes: {ex.Message}";
+            try
+            {
+                decks = await Store.LoadAsync();
+                selected = decks.FirstOrDefault(d => d.Id == selectedDeckId);
+                lastSavedName = selected?.Name ?? "";
+                message = $"Could not save changes: {ex.Message}";
+            }
+            catch (InvalidDataException loadEx)
+            {
+                loadFailed = true;
+                selected = null;
+                message = loadEx.Message;
+            }
+            return false;
         }
     }
     private static string CardLabel(DeckCard card) => card.Section == "Main" ? card.Name : $"{card.Name} ({card.Section})";
@@ -713,7 +725,7 @@ else
             if (existing is null) selected.Cards.Add(new DeckCard { Name = name, Quantity = candidate.Quantity });
             else existing.Quantity = Math.Min(250, existing.Quantity + candidate.Quantity);
         }
-        await Persist();
+        if (!await Persist()) return;
         videoCandidates.Clear();
         mediaMessage = "Reviewed video cards were added to the deck.";
     }
@@ -760,7 +772,7 @@ else
         cardName = verifiedScan is not null && string.Equals(lastVerifiedName, candidateName.Trim(), StringComparison.Ordinal)
             ? verifiedScan.Name : candidateName.Trim();
         quantity = 1;
-        await AddCard();
+        if (!await AddCard()) return;
         mediaMessage = "Confirmed card added to the selected deck.";
         candidateName = "";
         recognizedText = "";

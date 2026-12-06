@@ -111,6 +111,17 @@ public sealed class DeckStoreTests
     }
 
     [TestMethod]
+    [DataRow("a.b.c", "a.b.c")]
+    [DataRow("YWJj.ZGVm.Z2hp", "YWJj.ZGVm.Z2hp")]
+    [DataRow("WzFd.WzJd.c2ln", "WzFd.WzJd.c2ln")]
+    public void BackupFileNamePreservesDottedHandlesThatAreNotJwts(string handle, string expected)
+    {
+        var localDate = new DateTime(2026, 2, 3, 12, 0, 0, DateTimeKind.Local);
+        TestChecks.AreEqual($"2026-02-03-{expected}-decks-0.1.1.json",
+            DeckBackupFileName.Create(handle, "0.1.1", localDate));
+    }
+
+    [TestMethod]
     [DataRow("alice@example.com")]
     [DataRow("Bearer secret-token-123")]
     [DataRow("bearer another-token")]

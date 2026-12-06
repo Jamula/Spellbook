@@ -164,6 +164,10 @@
             deckNameOverride = "";
             message = "Service deck imported as a new deck.";
         }
+        catch (InvalidDataException ex)
+        {
+            message = $"Could not save the imported deck: {ex.Message}";
+        }
         catch (JSException)
         {
             message = "Could not save the imported deck. Your review is still available; free browser storage and retry.";
