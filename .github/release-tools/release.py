@@ -38,6 +38,16 @@ def _validate_archive_path(filename):
     )
 
 
+def _is_routable_function_path(arcname):
+    parts = PurePosixPath(arcname).parts
+    return (
+        len(parts) >= 2
+        and parts[0] == "functions"
+        and arcname.endswith(FUNCTION_EXTENSIONS)
+        and not any(part.startswith("_") for part in parts[1:])
+    )
+
+
 def _collect_files(directory, prefix=None):
     directory = Path(directory)
     require(directory.is_dir() and not directory.is_symlink(), f"Expected directory: {directory}")
@@ -91,8 +101,11 @@ def package(site, output, commit, run_id, app_version, functions=None):
         function_files = _collect_files(functions, prefix="functions")
         require(len(function_files) > 0, "Pages Functions directory is empty")
         require(
-            any(arcname.endswith(FUNCTION_EXTENSIONS) for _, arcname in function_files),
-            "Missing Pages Function handler files",
+            any(
+                _is_routable_function_path(arcname) and p.stat().st_size > 0 and bool(p.read_bytes().strip())
+                for p, arcname in function_files
+            ),
+            "Missing non-empty routable Pages Function handler",
         )
         site_digests = {arcname: sha256(p) for p, arcname in site_files}
         function_digests = {arcname: sha256(p) for p, arcname in function_files}
@@ -182,8 +195,8 @@ def verify(archive_path, expected_sha, expected_digest=None, destination=None, v
             )
             require(all(k.startswith("functions/") for k in functions), "Invalid Pages Functions path in manifest")
             require(
-                any(k.endswith(FUNCTION_EXTENSIONS) for k in functions),
-                "Missing Pages Function handler files",
+                any(_is_routable_function_path(k) for k in functions),
+                "Missing non-empty routable Pages Function handler",
             )
             require(
                 {"site/index.html", "site/_framework/blazor.webassembly.js"} <= set(files),
@@ -195,8 +208,14 @@ def verify(archive_path, expected_sha, expected_digest=None, destination=None, v
             require(set(names) == expected_names, "Untracked/missing files")
             tracked = {**files, **functions}
 
+        has_routable_function = False
         for name, digest in tracked.items():
-            require(hashlib.sha256(archive.read(name)).hexdigest() == digest, f"File checksum mismatch: {name}")
+            data = archive.read(name)
+            require(hashlib.sha256(data).hexdigest() == digest, f"File checksum mismatch: {name}")
+            if schema == 2 and _is_routable_function_path(name) and len(data) > 0 and bool(data.strip()):
+                has_routable_function = True
+        if schema == 2:
+            require(has_routable_function, "Missing non-empty routable Pages Function handler")
         if destination:
             destination = Path(destination)
             require(not destination.exists(), "Extraction destination must be new")

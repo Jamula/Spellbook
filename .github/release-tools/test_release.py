@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import subprocess
@@ -189,6 +190,20 @@ class ReleaseContracts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 package(site, root / "out3", SHA, 1, "0.1.0", functions=readme_fn)
 
+            # Helper-only (_lib/) or underscore-prefixed files are not routable Pages handlers
+            for label, rel, content in (
+                ("helper-only", "_lib/auth-boundary.js", "export const verifyToken = () => false;\n"),
+                ("private-handler", "api/_helper.js", "export const helper = () => 1;\n"),
+                ("zero-byte-handler", "api/feedback.js", ""),
+                ("whitespace-handler", "api/feedback.js", "   \n\t  "),
+            ):
+                bad_fn = root / f"fn-{label}"
+                target = bad_fn / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content)
+                with self.subTest(case=label), self.assertRaises(ValueError):
+                    package(site, root / f"out-{label}", SHA, 1, "0.1.0", functions=bad_fn)
+
             # Overlapping functions inside site
             nested_fn = site / "nested-functions"
             _write_sample_functions(nested_fn)
@@ -216,6 +231,49 @@ class ReleaseContracts(unittest.TestCase):
                 _write_sample_site(clean_site2)
                 with self.assertRaises(ValueError):
                     package(clean_site2, root / "out6", SHA, 1, "0.1.0", functions=sym_fn)
+
+    def test_schema2_verify_rejects_helper_only_and_empty_handlers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            site_entries = {
+                "site/index.html": b"old known-good UI",
+                "site/_framework/blazor.webassembly.js": b"runtime",
+            }
+            cases = {
+                "helper-only": {
+                    "functions/_lib/auth-boundary.js": b"export const verifyToken = () => false;\n",
+                },
+                "private-handler": {
+                    "functions/api/_helper.js": b"export const helper = () => 1;\n",
+                },
+                "zero-byte-handler": {
+                    "functions/_lib/auth-boundary.js": b"export const verifyToken = () => false;\n",
+                    "functions/api/feedback.js": b"",
+                },
+                "whitespace-handler": {
+                    "functions/api/feedback.js": b"   \n\t  ",
+                },
+            }
+            for name, fn_entries in cases.items():
+                archive = root / f"{name}.zip"
+                manifest = {
+                    "schema": 2,
+                    "commit": SHA,
+                    "run_id": "321",
+                    "app_version": "0.1.0",
+                    "files": {k: hashlib.sha256(v).hexdigest() for k, v in site_entries.items()},
+                    "functions": {k: hashlib.sha256(v).hexdigest() for k, v in fn_entries.items()},
+                }
+                manifest_text = json.dumps(manifest, sort_keys=True, indent=2)
+                with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+                    for k, v in {**site_entries, **fn_entries}.items():
+                        z.writestr(k, v)
+                    z.writestr("release-manifest.json", manifest_text)
+                    z.writestr("site/release-manifest.json", manifest_text)
+                dest = root / f"dest-{name}"
+                with self.subTest(case=name), self.assertRaises(ValueError):
+                    verify(archive, SHA, destination=dest, require_functions=True)
+                self.assertFalse(dest.exists())
 
     def test_cli_packages_and_verifies_functions_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmp:
