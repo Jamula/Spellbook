@@ -258,6 +258,75 @@ public sealed class ExternalDeckImportTests
     }
 
     [TestMethod]
+    public async Task HttpTransportCancelsStalledHeadersOnTimeoutAndCallerCancellation()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken observedToken = default;
+        using var handler = new AsyncStubHttpMessageHandler(async (_, ct) =>
+        {
+            observedToken = ct;
+            started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            return CreateStatusResponse(HttpStatusCode.OK);
+        });
+        using var client = new HttpClient(handler, disposeHandler: false);
+        var transport = new HttpDeckProviderTransport(client);
+
+        using var nonCancelledCaller = new CancellationTokenSource();
+        await TestChecks.ThrowsAsync<TaskCanceledException>(() =>
+            transport.GetAsync(new Uri("https://api.example.com/stalled-headers"), 1024, TimeSpan.FromMilliseconds(40), nonCancelledCaller.Token));
+        TestChecks.IsTrue(started.Task.IsCompleted);
+        TestChecks.IsTrue(observedToken.IsCancellationRequested);
+        TestChecks.IsFalse(nonCancelledCaller.IsCancellationRequested);
+
+        started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        observedToken = default;
+        using var callerCts = new CancellationTokenSource();
+        var pending = transport.GetAsync(new Uri("https://api.example.com/stalled-headers"), 1024, TimeSpan.FromSeconds(10), callerCts.Token);
+        await started.Task;
+        TestChecks.IsFalse(observedToken.IsCancellationRequested);
+        callerCts.Cancel();
+
+        await TestChecks.ThrowsAsync<TaskCanceledException>(() => pending);
+        TestChecks.IsTrue(observedToken.IsCancellationRequested);
+        TestChecks.IsTrue(callerCts.IsCancellationRequested);
+    }
+
+    [TestMethod]
+    public async Task HttpTransportCancelsStalledSuccessBodyOnTimeoutAndCallerCancellation()
+    {
+        var readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken observedReadToken = default;
+        using var handler = new AsyncStubHttpMessageHandler((_, _) =>
+            Task.FromResult(CreateStalledSuccessResponse(token =>
+            {
+                observedReadToken = token;
+                readStarted.TrySetResult();
+            })));
+        using var client = new HttpClient(handler, disposeHandler: false);
+        var transport = new HttpDeckProviderTransport(client);
+
+        using var nonCancelledCaller = new CancellationTokenSource();
+        await TestChecks.ThrowsAsync<TaskCanceledException>(() =>
+            transport.GetAsync(new Uri("https://api.example.com/stalled-body"), 1024, TimeSpan.FromMilliseconds(40), nonCancelledCaller.Token));
+        TestChecks.IsTrue(readStarted.Task.IsCompleted);
+        TestChecks.IsTrue(observedReadToken.IsCancellationRequested);
+        TestChecks.IsFalse(nonCancelledCaller.IsCancellationRequested);
+
+        readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        observedReadToken = default;
+        using var callerCts = new CancellationTokenSource();
+        var pending = transport.GetAsync(new Uri("https://api.example.com/stalled-body"), 1024, TimeSpan.FromSeconds(10), callerCts.Token);
+        await readStarted.Task;
+        TestChecks.IsFalse(observedReadToken.IsCancellationRequested);
+        callerCts.Cancel();
+
+        await TestChecks.ThrowsAsync<TaskCanceledException>(() => pending);
+        TestChecks.IsTrue(observedReadToken.IsCancellationRequested);
+        TestChecks.IsTrue(callerCts.IsCancellationRequested);
+    }
+
+    [TestMethod]
     public async Task DefaultServiceReportsUnavailableProvidersWithoutMakingNetworkRequests()
     {
         var transportCalls = 0;
@@ -535,6 +604,12 @@ public sealed class ExternalDeckImportTests
     private static HttpResponseMessage CreateStatusResponse(HttpStatusCode statusCode) =>
         new(statusCode);
 
+    private static HttpResponseMessage CreateStalledSuccessResponse(Action<CancellationToken> onRead) =>
+        new(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new StallingReadStream(onRead))
+        };
+
     private static HttpResponseMessage CreateRedirectResponse(string location)
     {
         var response = new HttpResponseMessage(HttpStatusCode.Found);
@@ -562,6 +637,44 @@ public sealed class ExternalDeckImportTests
     {
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
             ValueTask.FromException<int>(new InvalidOperationException("The response body must not be read."));
+    }
+
+    private sealed class StallingReadStream(Action<CancellationToken> onRead) : MemoryStream
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            onRead(cancellationToken);
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
+        }
+    }
+
+    private sealed class AsyncStubHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)
+        : HttpMessageHandler
+    {
+        private readonly List<HttpResponseMessage> responses = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var response = await handler(request, cancellationToken);
+            responses.Add(response);
+            return response;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                foreach (var response in responses)
+                {
+                    response.Dispose();
+                }
+
+                responses.Clear();
+            }
+
+            base.Dispose(disposing);
+        }
     }
 
     private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, HttpResponseMessage> handler)
