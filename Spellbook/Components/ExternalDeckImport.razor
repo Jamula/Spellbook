@@ -50,8 +50,8 @@
                 <li>@card.Quantity × @card.Name · @card.Section</li>
             }
         </ul>
-        <label><input type="checkbox" @bind="confirmed" /> I reviewed the imported cards, quantities, and zones.</label>
-        <button disabled="@(!confirmed)" @onclick="ConfirmImportAsync">Import reviewed service deck</button>
+        <label><input type="checkbox" disabled="@importing" @bind="confirmed" /> I reviewed the imported cards, quantities, and zones.</label>
+        <button disabled="@(!confirmed || importing)" @onclick="ConfirmImportAsync">@(importing ? "Importing deck…" : "Import reviewed service deck")</button>
     }
 </section>
 
@@ -64,6 +64,7 @@
     private string deckNameOverride = "";
     private string message = "";
     private bool fetching;
+    private bool importing;
     private bool confirmed;
     private DeckListImport? preview;
     private long requestVersion;
@@ -138,26 +139,29 @@
 
     private async Task ConfirmImportAsync()
     {
-        if (!confirmed || preview is null)
+        if (!confirmed || preview is null || importing)
         {
             return;
         }
 
+        importing = true;
         try
         {
             await OnImport.InvokeAsync(preview.Deck);
+            preview = null;
+            confirmed = false;
+            deckReference = "";
+            deckNameOverride = "";
+            message = "Service deck imported as a new deck.";
         }
         catch (JSException)
         {
             message = "Could not save the imported deck. Your review is still available; free browser storage and retry.";
-            return;
         }
-
-        preview = null;
-        confirmed = false;
-        deckReference = "";
-        deckNameOverride = "";
-        message = "Service deck imported as a new deck.";
+        finally
+        {
+            importing = false;
+        }
     }
 
     public void Dispose()

@@ -223,6 +223,70 @@ public sealed class ExternalDeckImportComponentTests
         TestChecks.IsTrue(tcs.Task.IsCanceled);
     }
 
+    [TestMethod]
+    public async Task DelayedImportDisablesConfirmationPreventsDuplicateInvocationsAndRetainsPreviewOnFailure()
+    {
+        using var context = new BunitContext();
+        var transport = new StubTransport((_, _) => Task.FromResult(DeckResponse("Delayed Save Deck", "Plains", 4)));
+        var service = new ExternalDeckImportService(
+            transport,
+            [new StubProviderAdapter(DeckProviderKind.Scryfall, enabled: true)]);
+        context.Services.AddSingleton(service);
+
+        var saveAttempts = new List<TaskCompletionSource>();
+        var saved = new List<Spellbook.Models.Deck>();
+        var component = context.Render<ExternalDeckImport>(ps => ps
+            .Add(p => p.OnImport, Microsoft.AspNetCore.Components.EventCallback.Factory.Create<Spellbook.Models.Deck>(
+                this,
+                async deck =>
+                {
+                    var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    saveAttempts.Add(tcs);
+                    await tcs.Task;
+                    saved.Add(deck);
+                })));
+
+        component.Find("[aria-label='Deck service']").Change(nameof(DeckProviderKind.Scryfall));
+        component.Find("[aria-label='Public deck URL or ID']").Change(ScryfallUuidOne);
+        await FetchButton(component).ClickAsync();
+
+        component.Find("input[type=checkbox]").Change(true);
+        var importButton = () => component.FindAll("button").Single(button =>
+            button.TextContent is "Import reviewed service deck" or "Importing deck…");
+
+        var firstSave = importButton().ClickAsync();
+        TestChecks.AreEqual(1, saveAttempts.Count);
+        TestChecks.IsTrue(importButton().HasAttribute("disabled"));
+        TestChecks.IsTrue(component.Find("input[type=checkbox]").HasAttribute("disabled"));
+        TestChecks.AreEqual("Importing deck…", importButton().TextContent);
+
+        // Repeated click while the async save is pending must not invoke OnImport again.
+        await importButton().ClickAsync();
+        TestChecks.AreEqual(1, saveAttempts.Count);
+
+        // Failing the pending save re-enables confirmation and keeps the preview for retry.
+        saveAttempts[0].SetException(new Microsoft.JSInterop.JSException("Quota exceeded"));
+        await firstSave;
+
+        TestChecks.Empty(saved);
+        TestChecks.Contains("Could not save the imported deck", component.Markup);
+        TestChecks.Contains("Review: Delayed Save Deck · 4 cards", component.Markup);
+        TestChecks.IsFalse(importButton().HasAttribute("disabled"));
+        TestChecks.IsFalse(component.Find("input[type=checkbox]").HasAttribute("disabled"));
+
+        // Retry succeeds and clears the preview.
+        var retrySave = importButton().ClickAsync();
+        TestChecks.AreEqual(2, saveAttempts.Count);
+        TestChecks.IsTrue(importButton().HasAttribute("disabled"));
+        saveAttempts[1].SetResult();
+        await retrySave;
+
+        TestChecks.Single(saved);
+        TestChecks.AreEqual("Delayed Save Deck", saved[0].Name);
+        TestChecks.Contains("Service deck imported as a new deck.", component.Markup);
+        TestChecks.Empty(component.FindAll("ul[aria-label='Service deck preview']"));
+    }
+
     private static AngleSharp.Dom.IElement FetchButton(IRenderedComponent<ExternalDeckImport> component) =>
         component.FindAll("button").Single(button =>
             button.TextContent is "Fetch deck preview" or "Fetching deck…");
