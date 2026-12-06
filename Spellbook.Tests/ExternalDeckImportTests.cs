@@ -591,6 +591,173 @@ public sealed class ExternalDeckImportTests
         TestChecks.DoesNotContain("Old name", component.Markup);
     }
 
+    [TestMethod]
+    public void PagesProxyAdapterEnforcesOriginSafetyProviderAllowlistAndStatusParsing()
+    {
+        var origin = new Uri("https://spellbook-ag4.pages.dev/");
+        TestChecks.IsTrue(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(origin));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(null));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("/api", UriKind.Relative)));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("http://spellbook-ag4.pages.dev/")));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://user@spellbook-ag4.pages.dev/")));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://spellbook-ag4.pages.dev:8443/")));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://localhost/")));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://127.0.0.1/")));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://printer.local/")));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://metadata.internal/")));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://app.localhost/")));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://intranet/")));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://spellbook-ag4.pages.dev./")));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://spellbook-ag4.pages.dev/sub")));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://spellbook-ag4.pages.dev/?a=1")));
+        TestChecks.IsFalse(PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(new Uri("https://spellbook-ag4.pages.dev/#frag")));
+
+        TestChecks.Throws<ArgumentException>(() =>
+            new PagesProxyDeckProviderAdapter(DeckProviderKind.Moxfield, new Uri("http://spellbook-ag4.pages.dev/"), true));
+
+        var moxfield = new PagesProxyDeckProviderAdapter(DeckProviderKind.Moxfield, origin, isEnabled: true);
+        var archidekt = new PagesProxyDeckProviderAdapter(DeckProviderKind.Archidekt, origin, isEnabled: true);
+        var scryfall = new PagesProxyDeckProviderAdapter(DeckProviderKind.Scryfall, origin, isEnabled: true);
+
+        TestChecks.IsTrue(moxfield.IsEnabled);
+        TestChecks.IsFalse(archidekt.IsEnabled);
+        TestChecks.IsFalse(scryfall.IsEnabled);
+        TestChecks.AreEqual("spellbook-ag4.pages.dev", moxfield.AllowedApiHosts.Single());
+
+        var reference = new DeckProviderReference(DeckProviderKind.Moxfield, "AbCdEf_12345", "https://moxfield.com/decks/AbCdEf_12345");
+        var endpoint = moxfield.BuildEndpoint(reference);
+        TestChecks.AreEqual("https://spellbook-ag4.pages.dev/api/deck-import?provider=moxfield&id=AbCdEf_12345", endpoint.AbsoluteUri);
+        TestChecks.Throws<ArgumentException>(() =>
+            moxfield.BuildEndpoint(new DeckProviderReference(DeckProviderKind.Archidekt, "123456", "https://archidekt.com/decks/123456")));
+
+        var parsedEnabled = PagesProxyDeckProviderAdapter.ParseProxyAvailability("""
+            {
+              "proxyEnabled": true,
+              "providers": {
+                "moxfield": { "enabled": true },
+                "archidekt": { "enabled": true },
+                "scryfall": { "enabled": true }
+              }
+            }
+            """);
+        TestChecks.AreEqual(DeckProviderKind.Moxfield, parsedEnabled.Single());
+
+        foreach (var disabledJson in new[]
+        {
+            "",
+            "not-json",
+            "[]",
+            """{"proxyEnabled":false,"providers":{"moxfield":{"enabled":true}}}""",
+            """{"proxyEnabled":true,"providers":"bad"}""",
+            """{"proxyEnabled":true,"providers":{"moxfield":false}}""",
+            """{"proxyEnabled":true,"providers":{"moxfield":{"enabled":false}}}"""
+        })
+        {
+            TestChecks.Empty(PagesProxyDeckProviderAdapter.ParseProxyAvailability(disabledJson));
+        }
+    }
+
+    [TestMethod]
+    public async Task ServicePagesProxyFactoryAndAvailabilityRefreshFailClosedAndFetchThroughProxy()
+    {
+        var origin = new Uri("https://spellbook-ag4.pages.dev/");
+
+        // Default CreateWithPagesProxy with no enabledProviders keeps all providers disabled.
+        var defaultProxy = ExternalDeckImportService.CreateWithPagesProxy(null, origin);
+        TestChecks.All(defaultProxy.GetProviders(), p => TestChecks.IsFalse(p.IsDirectImportAvailable));
+
+        // Explicit Moxfield enable routes through /api/deck-import; Archidekt remains disabled.
+        Uri? requestedUri = null;
+        using var handler = new StubHttpMessageHandler((request, _) =>
+        {
+            requestedUri = request.RequestUri;
+            return CreateJsonResponse("""
+                {
+                  "name": "Proxy Angels",
+                  "format": "Commander",
+                  "cards": [
+                    { "name": "Avacyn, Angel of Hope", "quantity": 1, "section": "Commander", "hasPrintingDetails": true }
+                  ]
+                }
+                """);
+        });
+        using var client = new HttpClient(handler, disposeHandler: false);
+        var proxyService = ExternalDeckImportService.CreateWithPagesProxy(
+            client,
+            origin,
+            [DeckProviderKind.Moxfield, DeckProviderKind.Archidekt]);
+
+        var moxDescriptor = proxyService.GetProviders().Single(p => p.Kind == DeckProviderKind.Moxfield);
+        TestChecks.IsTrue(moxDescriptor.IsDirectImportAvailable);
+        TestChecks.Contains("Pages proxy", moxDescriptor.AvailabilitySummary);
+        TestChecks.IsFalse(proxyService.GetProviders().Single(p => p.Kind == DeckProviderKind.Archidekt).IsDirectImportAvailable);
+
+        var fetched = await proxyService.FetchPreviewAsync(DeckProviderKind.Moxfield, "https://moxfield.com/decks/AbCdEf_12345");
+        TestChecks.IsTrue(fetched.Succeeded);
+        TestChecks.AreEqual("Proxy Angels", fetched.Import!.Deck.Name);
+        TestChecks.AreEqual("https://spellbook-ag4.pages.dev/api/deck-import?provider=moxfield&id=AbCdEf_12345", requestedUri!.AbsoluteUri);
+
+        // RefreshProxyAvailabilityAsync enables only approved providers and fails closed on every error mode.
+        var transportCalls = 0;
+        Func<Uri, CancellationToken, Task<DeckProviderHttpResponse>> statusBehavior = (_, _) =>
+            Task.FromResult(new DeckProviderHttpResponse(200, """
+                {
+                  "proxyEnabled": true,
+                  "providers": {
+                    "moxfield": { "enabled": true },
+                    "archidekt": { "enabled": true }
+                  }
+                }
+                """));
+        var refreshService = new ExternalDeckImportService(
+            new StubTransport((uri, ct) =>
+            {
+                transportCalls++;
+                return statusBehavior(uri, ct);
+            }),
+            []);
+
+        var active = await refreshService.RefreshProxyAvailabilityAsync(origin);
+        TestChecks.AreEqual(DeckProviderKind.Moxfield, active.Single());
+        TestChecks.IsTrue(refreshService.GetProviders().Single(p => p.Kind == DeckProviderKind.Moxfield).IsDirectImportAvailable);
+
+        // 404 static-only deploy disables proxy adapters.
+        statusBehavior = (_, _) => Task.FromResult(new DeckProviderHttpResponse(404, null));
+        TestChecks.Empty(await refreshService.RefreshProxyAvailabilityAsync(origin));
+        TestChecks.IsFalse(refreshService.GetProviders().Single(p => p.Kind == DeckProviderKind.Moxfield).IsDirectImportAvailable);
+
+        // Re-enable, then verify truncated response, network error, timeout, and unsafe origin all fail closed.
+        statusBehavior = (_, _) => Task.FromResult(new DeckProviderHttpResponse(200, """{"proxyEnabled":true,"providers":{"moxfield":{"enabled":true}}}"""));
+        TestChecks.Single(await refreshService.RefreshProxyAvailabilityAsync(origin));
+
+        statusBehavior = (_, _) => Task.FromResult(new DeckProviderHttpResponse(200, null, Truncated: true));
+        TestChecks.Empty(await refreshService.RefreshProxyAvailabilityAsync(origin));
+
+        statusBehavior = (_, _) => Task.FromResult(new DeckProviderHttpResponse(200, """{"proxyEnabled":true,"providers":{"moxfield":{"enabled":true}}}"""));
+        TestChecks.Single(await refreshService.RefreshProxyAvailabilityAsync(origin));
+        statusBehavior = (_, _) => throw new HttpRequestException("Offline");
+        TestChecks.Empty(await refreshService.RefreshProxyAvailabilityAsync(origin));
+
+        statusBehavior = (_, _) => Task.FromResult(new DeckProviderHttpResponse(200, """{"proxyEnabled":true,"providers":{"moxfield":{"enabled":true}}}"""));
+        TestChecks.Single(await refreshService.RefreshProxyAvailabilityAsync(origin));
+        statusBehavior = (_, _) => throw new TaskCanceledException("Timeout");
+        TestChecks.Empty(await refreshService.RefreshProxyAvailabilityAsync(origin));
+
+        statusBehavior = (_, _) => Task.FromResult(new DeckProviderHttpResponse(200, """{"proxyEnabled":true,"providers":{"moxfield":{"enabled":true}}}"""));
+        TestChecks.Single(await refreshService.RefreshProxyAvailabilityAsync(origin));
+        var callsBeforeUnsafe = transportCalls;
+        TestChecks.Empty(await refreshService.RefreshProxyAvailabilityAsync(new Uri("http://localhost/")));
+        TestChecks.AreEqual(callsBeforeUnsafe, transportCalls);
+        TestChecks.IsFalse(refreshService.GetProviders().Single(p => p.Kind == DeckProviderKind.Moxfield).IsDirectImportAvailable);
+
+        // Caller cancellation propagates.
+        using var callerCts = new CancellationTokenSource();
+        callerCts.Cancel();
+        statusBehavior = (_, ct) => Task.FromCanceled<DeckProviderHttpResponse>(ct);
+        await TestChecks.ThrowsAsync<TaskCanceledException>(() =>
+            refreshService.RefreshProxyAvailabilityAsync(origin, callerCts.Token));
+    }
+
     private static AngleSharp.Dom.IElement Button<T>(IRenderedComponent<T> component, string text)
         where T : IComponent =>
         component.FindAll("button").Single(b => b.TextContent == text);

@@ -211,6 +211,8 @@ jobs:
         run: node --test scripts/privacy.test.cjs
       - name: Test Cloudflare feedback security boundary
         run: node --test tests/feedback-worker.test.mjs
+      - name: Test Cloudflare deck import proxy security boundary
+        run: node --test tests/deck-import-proxy.test.mjs
       - name: Test OIDC authorization and per-user isolation boundary
         run: node --test tests/auth-boundary.test.mjs
       - name: Test private deck storage security boundary
