@@ -136,11 +136,18 @@ public sealed class AccountStoragePanelTests
         settings.FindAll("button").Single(b => b.TextContent.Trim() == "Keep server version").Click();
         TestChecks.Empty(sync.PendingConflicts);
 
-        // Trigger third conflict and resolve with OverwriteServerWithLocal.
+        // Trigger third conflict and resolve with OverwriteServerWithLocal (first failing when server advances again, then succeeding).
         var revAfter2 = (await repo.GetAsync(owner, existingCloud.DeckId))!;
         await repo.UpdateAsync(owner, revAfter2.DeckId, revAfter2.Revision, CreateDeck("Remote Edit 3", revAfter2.DeckId));
         await sync.SaveCloudDeckAsync(revAfter2.DeckId, revAfter2.Revision, CreateDeck("Local Edit 3", revAfter2.DeckId));
+        // Advance server once more so OverwriteServerWithLocal returns another conflict error.
+        var revAfter3 = (await repo.GetAsync(owner, existingCloud.DeckId))!;
+        await repo.UpdateAsync(owner, revAfter3.DeckId, revAfter3.Revision, CreateDeck("Remote Edit 4", revAfter3.DeckId));
         settings.FindComponent<AccountStoragePanel>().Render();
+        settings.FindAll("button").Single(b => b.TextContent.Trim() == "Overwrite server with local").Click();
+        TestChecks.Contains("another device", settings.Find(".account-storage-panel [role=alert]").TextContent);
+
+        // Now resolve the updated pending conflict cleanly.
         settings.FindAll("button").Single(b => b.TextContent.Trim() == "Overwrite server with local").Click();
         TestChecks.Empty(sync.PendingConflicts);
 

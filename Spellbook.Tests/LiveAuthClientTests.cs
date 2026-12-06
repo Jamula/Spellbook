@@ -170,12 +170,17 @@ public sealed class LiveAuthClientTests
             TestChecks.IsFalse(loaded.Enabled);
         }
 
-        // Caller cancellation propagates and does not cache the failure.
+        // Caller cancellation propagates mid-flight and does not cache the failure.
         var fetchCalls = 0;
+        using var cts = new CancellationTokenSource();
         var cancelClient = new AuthConfigClient(new HttpClient(new StubHandler((_, ct) =>
         {
             fetchCalls++;
-            ct.ThrowIfCancellationRequested();
+            if (fetchCalls == 1)
+            {
+                cts.Cancel();
+                return Task.FromCanceled<HttpResponseMessage>(ct);
+            }
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(enabledJson, Encoding.UTF8, "application/json")
@@ -183,8 +188,6 @@ public sealed class LiveAuthClientTests
         })) { BaseAddress = AppOrigin });
 
         var boundary = new AccountSessionBoundary();
-        using var cts = new CancellationTokenSource();
-        cts.Cancel();
         await TestChecks.ThrowsAsync<OperationCanceledException>(() => cancelClient.EnsureLoadedAsync(boundary, cts.Token));
         TestChecks.IsFalse(boundary.IsSignInConfigured);
 
@@ -304,9 +307,14 @@ public sealed class LiveAuthClientTests
             Task.FromException<HttpResponseMessage>(new TaskCanceledException("timeout")))), new FixedTimeProvider(BaseTime));
         TestChecks.AreEqual("network_error", (await timeoutClient.ExchangeCodeAsync(config, callback)).ErrorCode);
 
-        using var cts = new CancellationTokenSource();
-        cts.Cancel();
-        await TestChecks.ThrowsAsync<OperationCanceledException>(() => offlineClient.ExchangeCodeAsync(config, callback, cts.Token));
+        // Mid-flight cancellation during HTTP request propagates cleanly.
+        using var midFlightCts = new CancellationTokenSource();
+        var midFlightCancelClient = new OidcTokenClient(new HttpClient(new StubHandler((_, ct) =>
+        {
+            midFlightCts.Cancel();
+            return Task.FromCanceled<HttpResponseMessage>(ct);
+        })), new FixedTimeProvider(BaseTime));
+        await TestChecks.ThrowsAsync<OperationCanceledException>(() => midFlightCancelClient.ExchangeCodeAsync(config, callback, midFlightCts.Token));
     }
 
     [TestMethod]
@@ -384,6 +392,12 @@ public sealed class LiveAuthClientTests
             (CreateValidTokenResponseJson(nonce, BaseTime, idSubject: "auth0|bob"), "subject_mismatch"),
             (CreateValidTokenResponseJson("wrong-nonce", BaseTime), "invalid_nonce"),
             (CreateValidTokenResponseJson(nonce, BaseTime, accessAud: "https://other.api"), "invalid_audience"),
+            (CreateValidTokenResponseJson(nonce, BaseTime, accessAud: new[] { "https://other.api" }), "invalid_audience"),
+            (JsonSerializer.Serialize(new
+            {
+                access_token = BuildJwt(new { iss = Issuer, sub = "auth0|1", exp = BaseTime.AddMinutes(10).ToUnixTimeSeconds() }),
+                id_token = BuildJwt(new { iss = Issuer, sub = "auth0|1", aud = ClientId, nonce, exp = BaseTime.AddMinutes(10).ToUnixTimeSeconds() })
+            }), "invalid_audience"),
             (CreateValidTokenResponseJson(nonce, BaseTime, idAud: "wrong-client"), "invalid_id_audience"),
             (CreateValidTokenResponseJson(nonce, BaseTime, accessExpOffsetSeconds: -10), "expired_token"),
             (CreateValidTokenResponseJson(nonce, BaseTime, idExpOffsetSeconds: -10), "expired_token"),

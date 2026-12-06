@@ -311,10 +311,20 @@ public sealed class HttpPrivateDeckRepositoryTests
         TestChecks.AreEqual(DeckWriteStatus.Offline, (await timeoutRepo.CreateAsync(owner, SampleDeck())).Status);
         TestChecks.AreEqual(DeckWriteStatus.Offline, (await timeoutRepo.UpdateAsync(owner, deckId, 1, SampleDeck())).Status);
 
-        using var cts = new CancellationTokenSource();
-        cts.Cancel();
-        await TestChecks.ThrowsAsync<OperationCanceledException>(() => offlineRepo.CreateAsync(owner, SampleDeck(), cancellationToken: cts.Token));
-        await TestChecks.ThrowsAsync<OperationCanceledException>(() => offlineRepo.UpdateAsync(owner, deckId, 1, SampleDeck(), cancellationToken: cts.Token));
+        // Mid-flight HTTP cancellation propagates cleanly without swallowing OperationCanceledException.
+        using var createCts = new CancellationTokenSource();
+        var createCancelRepo = new HttpPrivateDeckRepository(
+            new HttpClient(new StubHandler((_, ct) => { createCts.Cancel(); return Task.FromCanceled<HttpResponseMessage>(ct); }))
+            { BaseAddress = BaseAddress },
+            boundary);
+        await TestChecks.ThrowsAsync<OperationCanceledException>(() => createCancelRepo.CreateAsync(owner, SampleDeck(), cancellationToken: createCts.Token));
+
+        using var updateCts = new CancellationTokenSource();
+        var updateCancelRepo = new HttpPrivateDeckRepository(
+            new HttpClient(new StubHandler((_, ct) => { updateCts.Cancel(); return Task.FromCanceled<HttpResponseMessage>(ct); }))
+            { BaseAddress = BaseAddress },
+            boundary);
+        await TestChecks.ThrowsAsync<OperationCanceledException>(() => updateCancelRepo.UpdateAsync(owner, deckId, 1, SampleDeck(), cancellationToken: updateCts.Token));
     }
 
     [TestMethod]
@@ -447,10 +457,19 @@ public sealed class HttpPrivateDeckRepositoryTests
         TestChecks.AreEqual(DeckWriteStatus.Offline, (await timeoutRepo.DeleteAsync(owner, deckId, 1)).Status);
         TestChecks.IsFalse((await timeoutRepo.DeleteAllForOwnerAsync(owner, confirmed: true)).Succeeded);
 
-        using var cts = new CancellationTokenSource();
-        cts.Cancel();
-        await TestChecks.ThrowsAsync<OperationCanceledException>(() => offlineRepo.DeleteAsync(owner, deckId, 1, cts.Token));
-        await TestChecks.ThrowsAsync<OperationCanceledException>(() => offlineRepo.DeleteAllForOwnerAsync(owner, confirmed: true, cts.Token));
+        using var deleteCts = new CancellationTokenSource();
+        var deleteCancelRepo = new HttpPrivateDeckRepository(
+            new HttpClient(new StubHandler((_, ct) => { deleteCts.Cancel(); return Task.FromCanceled<HttpResponseMessage>(ct); }))
+            { BaseAddress = BaseAddress },
+            boundary);
+        await TestChecks.ThrowsAsync<OperationCanceledException>(() => deleteCancelRepo.DeleteAsync(owner, deckId, 1, deleteCts.Token));
+
+        using var deleteAllCts = new CancellationTokenSource();
+        var deleteAllCancelRepo = new HttpPrivateDeckRepository(
+            new HttpClient(new StubHandler((_, ct) => { deleteAllCts.Cancel(); return Task.FromCanceled<HttpResponseMessage>(ct); }))
+            { BaseAddress = BaseAddress },
+            boundary);
+        await TestChecks.ThrowsAsync<OperationCanceledException>(() => deleteAllCancelRepo.DeleteAllForOwnerAsync(owner, confirmed: true, deleteAllCts.Token));
     }
 
     private sealed class StubHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)
