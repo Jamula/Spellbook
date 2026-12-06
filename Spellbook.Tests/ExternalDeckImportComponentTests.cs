@@ -378,7 +378,7 @@ public sealed class ExternalDeckImportComponentTests
                     """);
             }
 
-            return new HttpResponseMessage(HttpStatusCode.NotFound);
+            return StatusResponse(HttpStatusCode.NotFound);
         });
         using var client = new HttpClient(handler, disposeHandler: false) { BaseAddress = origin };
         using var context = new BunitContext();
@@ -433,7 +433,7 @@ public sealed class ExternalDeckImportComponentTests
         Func<HttpRequestMessage, CancellationToken, HttpResponseMessage>[] failureHandlers =
         [
             (_, _) => JsonResponse("""{"proxyEnabled":false,"providers":{"moxfield":{"enabled":false}}}"""),
-            (_, _) => new HttpResponseMessage(HttpStatusCode.NotFound),
+            (_, _) => StatusResponse(HttpStatusCode.NotFound),
             (_, _) => throw new HttpRequestException("Offline")
         ];
 
@@ -509,7 +509,7 @@ public sealed class ExternalDeckImportComponentTests
                     """));
             }
 
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            return Task.FromResult(StatusResponse(HttpStatusCode.NotFound));
         });
         using var client = new HttpClient(handler, disposeHandler: false) { BaseAddress = origin };
         using var context = new BunitContext();
@@ -589,6 +589,9 @@ public sealed class ExternalDeckImportComponentTests
         {
             Content = new StringContent(json, Encoding.UTF8, "application/json")
         };
+
+    private static HttpResponseMessage StatusResponse(HttpStatusCode statusCode) =>
+        new(statusCode);
 
     private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)
         : HttpMessageHandler
