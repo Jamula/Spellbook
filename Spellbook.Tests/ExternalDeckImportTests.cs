@@ -769,19 +769,18 @@ public sealed class ExternalDeckImportTests
         });
         using var client = new HttpClient(handler, disposeHandler: false);
 
-        foreach (var unsafeOrigin in new Uri?[]
+        foreach (var service in new Uri?[]
         {
             null,
             new Uri("http://localhost:5000/"),
             new Uri("http://127.0.0.1:4173/"),
             new Uri("https://localhost:5001/"),
             new Uri("https://jamula.github.io/Spellbook/")
-        })
+        }.Select(unsafeOrigin => ExternalDeckImportService.CreateWithPagesProxy(
+            client,
+            unsafeOrigin,
+            [DeckProviderKind.Moxfield])))
         {
-            var service = ExternalDeckImportService.CreateWithPagesProxy(
-                client,
-                unsafeOrigin,
-                [DeckProviderKind.Moxfield]);
             TestChecks.IsNull(service.ProxyOrigin);
             TestChecks.All(service.GetProviders(), provider => TestChecks.IsFalse(provider.IsDirectImportAvailable));
             TestChecks.Empty(await service.RefreshProxyAvailabilityAsync());
