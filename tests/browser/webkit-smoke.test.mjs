@@ -114,7 +114,7 @@ test('iPhone WebKit creates a deck, edits a card and persists after reload', asy
     await page.getByRole('button', { name: 'Delete deck', exact: true }).click();
     await page.getByText('Delete this deck permanently? This cannot be undone.').waitFor();
     await page.getByRole('button', { name: 'Cancel', exact: true }).click();
-    await page.goto('/', { waitUntil: 'domcontentloaded' });
+    await openAppReady(page);
     const openDeck = page.getByRole('button', { name: /^Open deck/ });
     await openDeck.waitFor({ timeout: 30000 });
     await openDeck.click();
@@ -495,6 +495,8 @@ for (const profile of [
       // Prepare unsaved edits and scroll context before toggling modes.
       const addInput = page.getByRole('combobox', { name: 'Card name' });
       await addInput.fill('Unsaved Sol Ring');
+      // Wait for the debounced autocomplete status line to settle before measuring scroll.
+      await page.getByText('No suggestions. You can still add the name manually.').waitFor();
       await page.getByRole('button', { name: 'Edit card name for Avacyn, Angel of Hope' }).click();
       const renameInput = page.getByRole('textbox', { name: 'New card name for Avacyn, Angel of Hope' });
       await renameInput.fill('Unsaved Avacyn Draft');
