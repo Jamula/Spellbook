@@ -2,10 +2,12 @@ using Microsoft.JSInterop;
 
 namespace Spellbook.Services;
 
-public sealed class AnalyticsConsentService
+public sealed class AnalyticsConsentService : IAsyncDisposable
 {
     private readonly IJSRuntime js;
     private readonly AnalyticsConfiguration configuration;
+    private DotNetObjectReference<AnalyticsConsentService>? selfReference;
+    private int subscriptionId;
 
     public AnalyticsConsentService(IJSRuntime js, AnalyticsConfiguration? configuration = null)
     {
@@ -38,6 +40,7 @@ public sealed class AnalyticsConsentService
                 configuration.Ga4MeasurementId,
                 configuration.EnhancedMeasurementDisabledConfirmed);
             CurrentState = NormalizeState(reported);
+            await EnsureSubscribedAsync();
         }
         catch (JSException)
         {
@@ -49,6 +52,14 @@ public sealed class AnalyticsConsentService
         return CurrentState;
     }
 
+    [JSInvokable]
+    public void OnConsentStateChanged(AnalyticsConsentState? reported)
+    {
+        CurrentState = NormalizeState(reported);
+        IsInitialized = true;
+        NotifyStateChanged();
+    }
+
     public async Task<AnalyticsConsentUpdateResult> OptInUsageAsync()
     {
         if (!IsGa4Configured)
@@ -58,17 +69,23 @@ public sealed class AnalyticsConsentService
             return new AnalyticsConsentUpdateResult(Saved: false, State: CurrentState, Unavailable: true);
         }
 
+        var wasActive = CurrentState.Active;
         try
         {
             await js.InvokeAsync<AnalyticsConsentState?>(
                 "spellbookPrivacy.configure",
                 configuration.Ga4MeasurementId,
                 configuration.EnhancedMeasurementDisabledConfirmed);
+            await EnsureSubscribedAsync();
             var saved = await js.InvokeAsync<bool>("spellbookPrivacy.setConsent", true, false);
             var reported = await js.InvokeAsync<AnalyticsConsentState?>("spellbookPrivacy.read");
             CurrentState = NormalizeState(reported);
             IsInitialized = true;
             NotifyStateChanged();
+            if (!wasActive && saved && CurrentState.Active)
+            {
+                await TrackEventAsync(AnalyticsEventAllowlist.PageView);
+            }
             return new AnalyticsConsentUpdateResult(Saved: saved, State: CurrentState);
         }
         catch (JSException)
@@ -123,6 +140,33 @@ public sealed class AnalyticsConsentService
         {
             return false;
         }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (subscriptionId > 0)
+        {
+            var id = subscriptionId;
+            subscriptionId = 0;
+            try
+            {
+                await js.InvokeVoidAsync("spellbookPrivacy.unsubscribe", id);
+            }
+            catch (JSException)
+            {
+                // Ignore JS teardown errors when the browser context is already closing.
+            }
+        }
+
+        selfReference?.Dispose();
+        selfReference = null;
+    }
+
+    private async Task EnsureSubscribedAsync()
+    {
+        if (subscriptionId > 0) return;
+        selfReference ??= DotNetObjectReference.Create(this);
+        subscriptionId = await js.InvokeAsync<int>("spellbookPrivacy.subscribe", selfReference);
     }
 
     private AnalyticsConsentState NormalizeState(AnalyticsConsentState? reported)

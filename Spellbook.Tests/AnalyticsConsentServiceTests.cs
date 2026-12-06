@@ -110,6 +110,8 @@ public sealed class AnalyticsConsentServiceTests
         using var context = new BunitContext();
         context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
             .SetResult(new AnalyticsConsentState(Usage: true, Recordings: true, Decided: true, Configured: true, Active: true));
+        context.JSInterop.Setup<int>("spellbookPrivacy.subscribe", _ => true).SetResult(1);
+        context.JSInterop.SetupVoid("spellbookPrivacy.unsubscribe", _ => true).SetVoidResult();
         context.JSInterop.Setup<bool>("spellbookPrivacy.track", AnalyticsEventAllowlist.PageView).SetResult(true);
         context.JSInterop.Setup<bool>("spellbookPrivacy.track", AnalyticsEventAllowlist.DeckCreated)
             .SetException(new JSException("blocked"));
@@ -158,6 +160,9 @@ public sealed class AnalyticsConsentServiceTests
         var afterRevokeCount = context.JSInterop.Invocations.Count;
         TestChecks.IsFalse(await service.TrackEventAsync(AnalyticsEventAllowlist.PageView));
         TestChecks.AreEqual(afterRevokeCount, context.JSInterop.Invocations.Count);
+
+        await service.DisposeAsync();
+        TestChecks.Single(context.JSInterop.Invocations["spellbookPrivacy.unsubscribe"]);
     }
 
     [TestMethod]
@@ -166,12 +171,16 @@ public sealed class AnalyticsConsentServiceTests
         using var nullContext = new BunitContext();
         nullContext.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
             .SetResult(null);
+        nullContext.JSInterop.Setup<int>("spellbookPrivacy.subscribe", _ => true).SetResult(7);
+        nullContext.JSInterop.SetupVoid("spellbookPrivacy.unsubscribe", _ => true).SetException(new JSException("closing"));
         var nullService = new AnalyticsConsentService(
             nullContext.JSInterop.JSRuntime,
             new AnalyticsConfiguration("G-ABC1234567", enhancedMeasurementDisabledConfirmed: true));
         var nullState = await nullService.InitializeAsync();
         TestChecks.IsFalse(nullState.Active);
         TestChecks.IsTrue(nullState.Configured);
+        // Dispose ignores JSException when tearing down subscription.
+        await nullService.DisposeAsync();
 
         using var errorContext = new BunitContext();
         errorContext.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
@@ -190,6 +199,8 @@ public sealed class AnalyticsConsentServiceTests
         using var inactiveContext = new BunitContext();
         inactiveContext.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
             .SetResult(new AnalyticsConsentState(Usage: true, Recordings: false, Decided: true, Configured: true, Active: false));
+        inactiveContext.JSInterop.Setup<int>("spellbookPrivacy.subscribe", _ => true).SetResult(2);
+        inactiveContext.JSInterop.SetupVoid("spellbookPrivacy.unsubscribe", _ => true).SetVoidResult();
         var inactiveService = new AnalyticsConsentService(
             inactiveContext.JSInterop.JSRuntime,
             new AnalyticsConfiguration("G-ABC1234567", enhancedMeasurementDisabledConfirmed: true));
@@ -197,11 +208,13 @@ public sealed class AnalyticsConsentServiceTests
         TestChecks.IsFalse(inactiveState.Usage);
         TestChecks.IsFalse(inactiveState.Active);
         TestChecks.IsTrue(inactiveState.Decided);
+        await inactiveService.DisposeAsync();
 
         var revokeResult = await errorService.DeclineOrRevokeAsync();
         TestChecks.IsTrue(revokeResult.Unavailable);
         TestChecks.IsFalse(revokeResult.Saved);
         TestChecks.IsTrue(revokeResult.State.Decided);
+        await errorService.DisposeAsync();
     }
 
     [TestMethod]
@@ -220,6 +233,8 @@ public sealed class AnalyticsConsentServiceTests
         context.JSInterop.Setup<string[]?>("spellbookTheme.load").SetResult(null);
         context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
             .SetResult(new AnalyticsConsentState(Usage: true, Recordings: false, Decided: true, Configured: true, Active: true));
+        context.JSInterop.Setup<int>("spellbookPrivacy.subscribe", _ => true).SetResult(1);
+        context.JSInterop.SetupVoid("spellbookPrivacy.unsubscribe", _ => true).SetVoidResult();
         context.JSInterop.Setup<bool>("spellbookPrivacy.track", _ => true).SetResult(true);
 
         var analytics = new AnalyticsConsentService(

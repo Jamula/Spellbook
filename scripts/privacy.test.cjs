@@ -310,10 +310,17 @@ test('one-click revocation immediately stops tracking, removes script, clears st
   });
   assert.equal(reloaded.api.track('page_view'), false);
 
-  // User can explicitly opt back in later in the same session.
+  // User can explicitly opt back in later in the same session, sending a granted consent update (ad storage still denied).
   assert.equal(await env.api.setConsent(true, false), true);
   assert.equal(env.window['ga-disable-G-ABC1234567'], false);
   assert.equal(env.dom.appended.length, 1);
+  const reOptInCalls = env.window.dataLayer.map(args => Array.from(args));
+  assert.ok(reOptInCalls.some(call => JSON.stringify(plain(call)) === JSON.stringify(['consent', 'update', {
+    analytics_storage: 'granted',
+    ad_storage: 'denied',
+    ad_user_data: 'denied',
+    ad_personalization: 'denied'
+  }])));
   assert.equal(env.api.track('card_added'), true);
 });
 
@@ -377,12 +384,20 @@ test('revoking consent or clearing storage propagates immediately across other o
   assert.equal(tab2.window.gtag, undefined);
   assert.deepEqual(plain(tab2.api.read()), { usage: false, recordings: false, decided: true, configured: true, active: false });
 
-  // Scenario B: storage event propagates revocation proactively before track() is called.
+  // Scenario B: storage event propagates revocation proactively and notifies .NET subscribers before track() is called.
   const sharedEvents = new Map();
   const tabA = browser({ sharedStore: sharedEvents, withDom: true, withStorageEvents: true });
   const tabB = browser({ sharedStore: sharedEvents, withDom: true, withStorageEvents: true });
   await tabA.api.configure('G-ABC1234567', true);
   await tabB.api.configure('G-ABC1234567', true);
+  const notifications = [];
+  const subId = tabB.api.subscribe({
+    invokeMethodAsync(method, payload) {
+      notifications.push({ method, payload: plain(payload) });
+      return Promise.resolve();
+    }
+  });
+  assert.ok(subId > 0);
   assert.equal(await tabA.api.setConsent(true, false), true);
   assert.equal(await tabB.api.setConsent(true, false), true);
   assert.equal(tabB.dom.appended.length, 1);
@@ -393,8 +408,11 @@ test('revoking consent or clearing storage propagates immediately across other o
   assert.equal(tabB.dom.appended.length, 0);
   assert.equal(tabB.window.gtag, undefined);
   assert.equal(tabB.api.track('card_added'), false);
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].method, 'OnConsentStateChanged');
+  assert.deepEqual(notifications[0].payload, { usage: false, recordings: false, decided: true, configured: true, active: false });
 
-  // Scenario C: localStorage.clear() (storage event with key === null) disables GA4 in open tabs.
+  // Scenario C: localStorage.clear() (storage event with key === null) disables GA4 and resets decided=false in subscribers.
   assert.equal(await tabB.api.setConsent(true, false), true);
   assert.equal(tabB.dom.appended.length, 1);
   sharedEvents.clear();
@@ -402,6 +420,13 @@ test('revoking consent or clearing storage propagates immediately across other o
   assert.equal(tabB.window['ga-disable-G-ABC1234567'], true);
   assert.equal(tabB.dom.appended.length, 0);
   assert.equal(tabB.api.track('page_view'), false);
+  assert.equal(notifications.length, 2);
+  assert.deepEqual(notifications[1].payload, { usage: false, recordings: false, decided: false, configured: true, active: false });
+
+  // Unsubscribing stops further notifications cleanly.
+  tabB.api.unsubscribe(subId);
+  tabB.dispatchStorage({ key: null, newValue: null });
+  assert.equal(notifications.length, 2);
 });
 
 test('returning opted-in user reloads GA4 only when a valid Measurement ID and enhanced-measurement confirmation are configured', async () => {

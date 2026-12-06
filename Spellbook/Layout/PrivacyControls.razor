@@ -12,13 +12,13 @@
     {
         <p>Spellbook does not load Google Analytics or Microsoft Clarity in this release. Google Analytics is not configured for this deployment, and no usage events or session recordings are sent.</p>
     }
-    <p>Optional Google Analytics counts only five basic actions (<code>page_view</code>, <code>deck_created</code>, <code>card_added</code>, <code>backup_exported</code>, <code>feedback_opened</code>) with no deck names, card contents, identifiers, JSON backups, uploads, or feedback text. Google receives standard network information such as your IP address when contacted.</p>
+    <p>When enabled, Spellbook sends only five allowlisted app events (<code>page_view</code>, <code>deck_created</code>, <code>card_added</code>, <code>backup_exported</code>, <code>feedback_opened</code>) with no deck names, card contents, identifiers, JSON backups, uploads, or feedback text. Once loaded, Google Analytics also records its built-in session lifecycle events (<code>first_visit</code>, <code>session_start</code>, <code>user_engagement</code>) and standard network information such as your IP address.</p>
     <p>Microsoft Clarity session recordings remain disabled and omitted until private content masking is independently verified on iPhone Safari. Refusing or revoking analytics does not affect your decks or other app features.</p>
     <label class="privacy-option">
         <input type="checkbox"
-               checked="@Analytics.CurrentState.Usage"
-               disabled="@(!Analytics.IsGa4Configured)"
-               @onchange="OnUsageChanged" />
+               @bind:get="Analytics.CurrentState.Usage"
+               @bind:set="OnUsageChangedAsync"
+               disabled="@(!Analytics.IsGa4Configured)" />
         <span>@(Analytics.IsGa4Configured
             ? "Allow optional Google Analytics usage counts"
             : "Allow optional Google Analytics usage counts (unavailable — not configured)")</span>
@@ -55,9 +55,9 @@
         SyncStatusFromState(service);
     }
 
-    private async Task OnUsageChanged(ChangeEventArgs e)
+    private async Task OnUsageChangedAsync(bool allow)
     {
-        if (e.Value is not true)
+        if (!allow)
         {
             await Reject();
             return;
@@ -104,6 +104,10 @@
         else if (service.IsGa4Configured && service.CurrentState.Decided)
         {
             status = "Optional analytics are off. Your choice is saved in this browser.";
+        }
+        else if (service.IsGa4Configured)
+        {
+            status = "Optional analytics are off.";
         }
     }
 

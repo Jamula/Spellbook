@@ -17,6 +17,9 @@ window.spellbookPrivacy = (() => {
   let pendingResolve = null;
   let pendingTimer = null;
   let loadGeneration = 0;
+  let previouslyDisabled = false;
+  let nextSubscriptionId = 1;
+  const subscribers = new Map();
 
   function normalizeMeasurementId(raw) {
     if (typeof raw !== 'string') return null;
@@ -69,6 +72,29 @@ window.spellbookPrivacy = (() => {
     if (!choice.usage && (ga4Active || loadedId !== null || loadingId !== null)) {
       disableGa4();
     }
+  }
+
+  function notifySubscribers() {
+    if (subscribers.size === 0) return;
+    const state = snapshot();
+    for (const ref of subscribers.values()) {
+      try {
+        if (ref && typeof ref.invokeMethodAsync === 'function') {
+          Promise.resolve(ref.invokeMethodAsync('OnConsentStateChanged', state)).catch(() => {});
+        }
+      } catch { /* Ignore disposed .NET object references. */ }
+    }
+  }
+
+  function subscribe(dotNetRef) {
+    if (!dotNetRef || typeof dotNetRef.invokeMethodAsync !== 'function') return 0;
+    const id = nextSubscriptionId++;
+    subscribers.set(id, dotNetRef);
+    return id;
+  }
+
+  function unsubscribe(id) {
+    subscribers.delete(id);
   }
 
   function clearPendingLoad(result) {
@@ -127,6 +153,7 @@ window.spellbookPrivacy = (() => {
       try { window[`ga-disable-${idToDisable}`] = true; } catch { /* Ignore immutable window properties. */ }
     }
     if (!wasLoaded) return;
+    previouslyDisabled = true;
     try {
       if (typeof window.gtag === 'function') {
         window.gtag('consent', 'update', {
@@ -186,6 +213,16 @@ window.spellbookPrivacy = (() => {
         ad_user_data: 'denied',
         ad_personalization: 'denied'
       });
+      if (previouslyDisabled) {
+        // Restore analytics consent on an already-executed Google tag in the same session
+        // after a prior revocation sent consent update denied, keeping ad storage denied.
+        window.gtag('consent', 'update', {
+          analytics_storage: 'granted',
+          ad_storage: 'denied',
+          ad_user_data: 'denied',
+          ad_personalization: 'denied'
+        });
+      }
       // Lock down gtag-level defaults so raw deck URLs, document.referrer, or enhanced
       // conversions cannot be populated automatically.
       window.gtag('set', {
@@ -233,11 +270,13 @@ window.spellbookPrivacy = (() => {
         script.onerror = () => {
           if (generation !== loadGeneration) return;
           disableGa4();
+          notifySubscribers();
         };
         if (typeof setTimeout === 'function') {
           pendingTimer = setTimeout(() => {
             if (generation !== loadGeneration) return;
             disableGa4();
+            notifySubscribers();
           }, 10000);
         }
         host.appendChild(script);
@@ -348,9 +387,10 @@ window.spellbookPrivacy = (() => {
       window.addEventListener('storage', event => {
         if (event && event.key !== null && event.key !== key) return;
         syncFromStorage();
+        notifySubscribers();
       });
     } catch { /* Ignore listener restrictions in non-standard hosts. */ }
   }
 
-  return Object.freeze({ configure, read, setConsent, revoke, track });
+  return Object.freeze({ configure, read, setConsent, revoke, track, subscribe, unsubscribe });
 })();
