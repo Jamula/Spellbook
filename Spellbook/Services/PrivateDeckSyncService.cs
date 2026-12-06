@@ -25,8 +25,7 @@ public sealed class DeckStoreLocalBackingStore(DeckStore deckStore, IJSRuntime j
 
     private static string Hash(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
     private static string Prefix(string ownerId) => $"spellbook.private-draft.v1.{Hash(ownerId)}.";
-    private static string DraftKey(string ownerId, PrivateDeckSyncService.RecoveryDraft draft) =>
-        Prefix(ownerId) + Hash(JsonSerializer.Serialize(draft, DraftOptions));
+    private static string DraftKey(string ownerId, string retryKey) => Prefix(ownerId) + Hash(retryKey);
 
     public async Task<IReadOnlyList<PrivateDeckSyncService.RecoveryDraft>> LoadRecoveryDraftsAsync(string ownerId, CancellationToken cancellationToken = default)
     {
@@ -39,7 +38,8 @@ public sealed class DeckStoreLocalBackingStore(DeckStore deckStore, IJSRuntime j
             var stored = JsonSerializer.Deserialize<StoredDraft>(json, DraftOptions)
                 ?? throw new InvalidDataException("A recovery draft is invalid.");
             if (!string.Equals(stored.OwnerId, ownerId, StringComparison.Ordinal) || stored.Draft is null ||
-                !string.Equals(key, DraftKey(ownerId, stored.Draft), StringComparison.Ordinal))
+                string.IsNullOrEmpty(stored.Draft.Key) ||
+                !string.Equals(key, DraftKey(ownerId, stored.Draft.Key), StringComparison.Ordinal))
                 throw new InvalidDataException("A recovery draft does not match its owner or storage key.");
             drafts.Add(stored.Draft);
         }
@@ -47,11 +47,11 @@ public sealed class DeckStoreLocalBackingStore(DeckStore deckStore, IJSRuntime j
     }
 
     public Task SaveRecoveryDraftAsync(string ownerId, PrivateDeckSyncService.RecoveryDraft draft, CancellationToken cancellationToken = default) =>
-        js.InvokeVoidAsync("spellbookStorage.set", cancellationToken, DraftKey(ownerId, draft),
+        js.InvokeVoidAsync("spellbookStorage.set", cancellationToken, DraftKey(ownerId, draft.Key),
             JsonSerializer.Serialize(new StoredDraft(ownerId, draft), DraftOptions)).AsTask();
 
     public Task DeleteRecoveryDraftAsync(string ownerId, PrivateDeckSyncService.RecoveryDraft draft, CancellationToken cancellationToken = default) =>
-        js.InvokeVoidAsync("spellbookStorage.remove", cancellationToken, DraftKey(ownerId, draft)).AsTask();
+        js.InvokeVoidAsync("spellbookStorage.remove", cancellationToken, DraftKey(ownerId, draft.Key)).AsTask();
 
     public Task<List<Deck>> LoadDecksAsync(CancellationToken cancellationToken = default)
     {
@@ -92,7 +92,7 @@ public sealed class PrivateDeckSyncService(
 
     private readonly Dictionary<Guid, StoredDeckEnvelope> _cachedCloudDecks = new();
     private readonly Dictionary<Guid, DeckConflictDetails> _pendingConflicts = new();
-    private readonly Dictionary<string, Dictionary<string, RecoveryDraft>> _drafts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Dictionary<string, DraftEntry>> _drafts = new(StringComparer.Ordinal);
     private readonly HashSet<Task> _inFlightMutations = [];
     private readonly Lock _mutationLock = new();
     private static readonly ConditionalWeakTable<MigrationPreview, PreviewIdentity> PreviewIdentities = new();
@@ -100,11 +100,14 @@ public sealed class PrivateDeckSyncService(
     private CancellationTokenSource _sessionCts = new();
     private long _generation;
     private long _mutationVersion;
+    private long _refreshSequence;
+    private long _appliedRefreshSequence;
     private bool _recoveryReady;
     private bool _deletionInProgress;
     private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
 
     public sealed record RecoveryDraft(string Key, Guid? DeckId, long? ExpectedRevision, Deck Deck, DateTimeOffset CreatedUtc);
+    private sealed record DraftEntry(RecoveryDraft Draft, bool Persisted);
     private sealed class PreviewIdentity(
         object service,
         long generation,
@@ -140,7 +143,7 @@ public sealed class PrivateDeckSyncService(
 
     public IReadOnlyList<RecoveryDraft> RecoveryDrafts =>
         ActiveOwner is not null && _drafts.TryGetValue(ActiveOwner.OwnerId, out var drafts)
-            ? drafts.Values.Select(CloneDraft).ToList() : [];
+            ? drafts.Values.Select(entry => CloneDraft(entry.Draft)).ToList() : [];
 
     public async Task<IReadOnlyList<StoredDeckEnvelope>> SignInAsync(
         VerifiedOwnerContext owner,
@@ -161,8 +164,9 @@ public sealed class PrivateDeckSyncService(
             {
                 var loaded = await recoveryStore.LoadRecoveryDraftsAsync(owner.OwnerId, cancellationToken);
                 EnsureCurrent(owner, generation);
-                if (!_drafts.TryGetValue(owner.OwnerId, out var drafts))
-                    _drafts[owner.OwnerId] = drafts = new(StringComparer.Ordinal);
+                // Rehydrate from durable storage so externally retired drafts are removed, while preserving
+                // any genuinely unpersisted local drafts from failed writes in this instance.
+                var rehydrated = new Dictionary<string, DraftEntry>(StringComparer.Ordinal);
                 foreach (var draft in loaded)
                 {
                     if (draft is null || DeckValidation.ValidateIdempotencyKey(draft.Key) is not null ||
@@ -170,12 +174,17 @@ public sealed class PrivateDeckSyncService(
                         (draft.DeckId.HasValue != draft.ExpectedRevision.HasValue) ||
                         (draft.DeckId.HasValue && (draft.DeckId == Guid.Empty || draft.ExpectedRevision < 1)))
                         throw new InvalidDataException("A recovery draft is invalid; no data was changed.");
-                    if (drafts.TryGetValue(draft.Key, out var existing) &&
-                        (existing.CreatedUtc != draft.CreatedUtc || existing.DeckId != draft.DeckId ||
-                         existing.ExpectedRevision != draft.ExpectedRevision || PayloadHash(existing.Deck) != PayloadHash(draft.Deck)))
-                        throw new InvalidDataException("Conflicting recovery drafts share a retry key; no data was changed.");
-                    drafts[draft.Key] = CloneDraft(draft);
+
+                    MergeRehydratedDraft(rehydrated, new DraftEntry(CloneDraft(draft), Persisted: true));
                 }
+
+                if (_drafts.TryGetValue(owner.OwnerId, out var previousDrafts))
+                {
+                    foreach (var entry in previousDrafts.Values.Where(e => !e.Persisted))
+                        MergeRehydratedDraft(rehydrated, new DraftEntry(CloneDraft(entry.Draft), Persisted: false));
+                }
+
+                _drafts[owner.OwnerId] = rehydrated;
                 _recoveryReady = true;
             }
             catch (Exception ex) when (IsLocalStorageFailure(ex))
@@ -206,6 +215,7 @@ public sealed class PrivateDeckSyncService(
         {
             for (var attempt = 0; attempt < 3; attempt++)
             {
+                var refreshSequence = Interlocked.Increment(ref _refreshSequence);
                 var startMutationVersion = Volatile.Read(ref _mutationVersion);
                 var all = await LoadAllCloudDecksAsync(owner, generation, cancellationToken);
                 EnsureCurrent(owner, generation);
@@ -215,7 +225,10 @@ public sealed class PrivateDeckSyncService(
                         continue;
                     return CachedCloudDecks;
                 }
+                if (refreshSequence < Volatile.Read(ref _appliedRefreshSequence))
+                    return CachedCloudDecks;
 
+                Volatile.Write(ref _appliedRefreshSequence, refreshSequence);
                 _cachedCloudDecks.Clear();
                 foreach (var envelope in all)
                     _cachedCloudDecks[envelope.DeckId] = DeckValidation.CloneEnvelope(envelope);
@@ -295,11 +308,11 @@ public sealed class PrivateDeckSyncService(
         var owner = ActiveOwner;
         if (owner is null)
             return Task.FromResult(DeckWriteResult.Unauthorized("Sign in to retry a cloud save."));
-        if (!_drafts.TryGetValue(owner.OwnerId, out var drafts) || !drafts.TryGetValue(key, out var draft))
+        if (!_drafts.TryGetValue(owner.OwnerId, out var drafts) || !drafts.TryGetValue(key, out var entry))
             return Task.FromResult(DeckWriteResult.NotFound("Recovery draft not found."));
-        if (IsRetryExpired(draft.CreatedUtc))
+        if (IsRetryExpired(entry.Draft.CreatedUtc))
             return Task.FromResult(DeckWriteResult.Invalid("The retry safety window has expired. Keep this draft and reconcile it with cloud data before saving again."));
-        return WriteDraftAsync(owner, _generation, CloneDraft(draft), cancellationToken);
+        return WriteDraftAsync(owner, _generation, CloneDraft(entry.Draft), cancellationToken);
     }
 
     public async Task<DeckDeleteResult> DiscardRecoveryDraftAsync(
@@ -313,9 +326,10 @@ public sealed class PrivateDeckSyncService(
             return new DeckDeleteResult(DeckWriteStatus.Unauthorized, ErrorMessage: "Sign in to manage recovery drafts.");
         if (!userConfirmed)
             return new DeckDeleteResult(DeckWriteStatus.InvalidInput, ErrorMessage: "Explicit confirmation is required before discarding a recovery draft.");
-        if (!_drafts.TryGetValue(owner.OwnerId, out var drafts) || !drafts.TryGetValue(key, out var draft))
+        if (!_drafts.TryGetValue(owner.OwnerId, out var drafts) || !drafts.TryGetValue(key, out var entry))
             return new DeckDeleteResult(DeckWriteStatus.NotFound, ErrorMessage: "Recovery draft not found.");
 
+        var draft = entry.Draft;
         var generation = _generation;
         if (exportBeforeDiscard)
         {
@@ -373,20 +387,24 @@ public sealed class PrivateDeckSyncService(
             return DeckWriteResult.Invalid(keyError);
         if (!_drafts.TryGetValue(owner.OwnerId, out var drafts))
             _drafts[owner.OwnerId] = drafts = new(StringComparer.Ordinal);
-        if (drafts.TryGetValue(draft.Key, out var previous))
+        var wasPersisted = false;
+        if (drafts.TryGetValue(draft.Key, out var previousEntry))
         {
+            var previous = previousEntry.Draft;
             if (previous.DeckId != draft.DeckId || previous.ExpectedRevision != draft.ExpectedRevision ||
                 PayloadHash(previous.Deck) != PayloadHash(draft.Deck))
                 return DeckWriteResult.Invalid("Recovery key is already associated with a different save.");
             if (IsRetryExpired(previous.CreatedUtc))
                 return DeckWriteResult.Invalid("The retry safety window has expired. Keep this draft and reconcile it with cloud data before saving again.");
             draft = CloneDraft(previous);
+            wasPersisted = previousEntry.Persisted;
         }
-        drafts[draft.Key] = CloneDraft(draft);
+        drafts[draft.Key] = new DraftEntry(CloneDraft(draft), wasPersisted);
         try
         {
             await recoveryStore.SaveRecoveryDraftAsync(owner.OwnerId, draft, cancellationToken);
             EnsureCurrent(owner, generation);
+            drafts[draft.Key] = new DraftEntry(CloneDraft(draft), Persisted: true);
         }
         catch (Exception ex) when (IsLocalStorageFailure(ex))
         {
@@ -410,7 +428,7 @@ public sealed class PrivateDeckSyncService(
         EnsureCurrent(owner, generation);
         result = NormalizeWriteResult(result, owner);
         if (result.Succeeded && drafts.TryGetValue(draft.Key, out var stored) &&
-            PayloadHash(stored.Deck) == PayloadHash(draft.Deck))
+            PayloadHash(stored.Draft.Deck) == PayloadHash(draft.Deck))
         {
             try
             {
@@ -480,15 +498,25 @@ public sealed class PrivateDeckSyncService(
         }
     }
 
-    public async Task<DeckWriteResult> ResolveConflictAsync(
+    public Task<DeckWriteResult> ResolveConflictAsync(
         DeckConflictDetails conflict,
         ConflictResolutionChoice choice,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(conflict);
+        return TrackMutationAsync(() => ResolveConflictCoreAsync(conflict, choice, cancellationToken));
+    }
+
+    private async Task<DeckWriteResult> ResolveConflictCoreAsync(
+        DeckConflictDetails conflict,
+        ConflictResolutionChoice choice,
+        CancellationToken cancellationToken)
+    {
         var owner = ActiveOwner;
         if (owner is null)
             return DeckWriteResult.Unauthorized("Sign in to resolve sync conflicts.");
+        if (_deletionInProgress)
+            return DeckWriteResult.Invalid("Account deletion is in progress; conflict resolution is paused.");
 
         var generation = _generation;
         if (!string.Equals(conflict.ServerVersion.OwnerId, owner.OwnerId, StringComparison.Ordinal))
@@ -798,6 +826,8 @@ public sealed class PrivateDeckSyncService(
             return new AccountDeletionResult(false, 0, LocalGuestDataPreserved: true, "Sign in to delete account data.");
         if (!userConfirmed)
             return new AccountDeletionResult(false, 0, LocalGuestDataPreserved: true, "Explicit confirmation is required before deleting account data.");
+        if (_deletionInProgress)
+            return new AccountDeletionResult(false, 0, LocalGuestDataPreserved: true, "Account deletion is already in progress.");
 
         _deletionInProgress = true;
         Interlocked.Increment(ref _mutationVersion);
@@ -962,6 +992,7 @@ public sealed class PrivateDeckSyncService(
 
         var attemptHash = PayloadHash(conflict.LocalAttempt);
         var matching = drafts.Values
+            .Select(e => e.Draft)
             .Where(d => d.DeckId == conflict.DeckId &&
                         d.ExpectedRevision == conflict.ExpectedRevision &&
                         PayloadHash(d.Deck) == attemptHash)
@@ -994,8 +1025,9 @@ public sealed class PrivateDeckSyncService(
         var allCleared = true;
         if (_drafts.TryGetValue(owner.OwnerId, out var drafts))
         {
-            foreach (var draft in drafts.Values.ToList())
+            foreach (var entry in drafts.Values.ToList())
             {
+                var draft = entry.Draft;
                 if (localStore is IRecoveryDraftBackingStore recoveryStore)
                 {
                     try
@@ -1016,6 +1048,27 @@ public sealed class PrivateDeckSyncService(
                 _drafts.Remove(owner.OwnerId);
         }
         return allCleared;
+    }
+
+    private static void MergeRehydratedDraft(Dictionary<string, DraftEntry> target, DraftEntry incoming)
+    {
+        if (target.TryGetValue(incoming.Draft.Key, out var existing))
+        {
+            if (existing.Draft.DeckId != incoming.Draft.DeckId ||
+                existing.Draft.ExpectedRevision != incoming.Draft.ExpectedRevision ||
+                PayloadHash(existing.Draft.Deck) != PayloadHash(incoming.Draft.Deck))
+                throw new InvalidDataException("Conflicting recovery drafts share a retry key; no data was changed.");
+
+            var earliest = incoming.Draft.CreatedUtc < existing.Draft.CreatedUtc
+                ? incoming.Draft.CreatedUtc
+                : existing.Draft.CreatedUtc;
+            target[incoming.Draft.Key] = new DraftEntry(
+                CloneDraft(existing.Draft) with { CreatedUtc = earliest },
+                existing.Persisted || incoming.Persisted);
+            return;
+        }
+
+        target[incoming.Draft.Key] = incoming;
     }
 
     private bool HasInFlightMutations()

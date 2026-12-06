@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using Spellbook.Models;
 
@@ -6,7 +7,29 @@ namespace Spellbook.Services;
 
 public static class DeckValidation
 {
-    private static readonly JsonSerializerOptions PayloadOptions = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions PayloadOptions = new(JsonSerializerDefaults.Web)
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    public static int GetPersistedPayloadByteCount(Deck deck)
+    {
+        var persisted = new
+        {
+            deck.Id,
+            deck.Name,
+            deck.Format,
+            deck.UpdatedUtc,
+            Cards = deck.Cards.Select(c => new
+            {
+                c.Name,
+                c.Quantity,
+                c.Section,
+                c.Details
+            })
+        };
+        return Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(persisted, PayloadOptions));
+    }
 
     public static string? ValidateDeck(Deck? deck)
     {
@@ -43,7 +66,7 @@ public static class DeckValidation
                 return "Duplicate card entries were found in a deck.";
         }
 
-        var byteCount = Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(deck, PayloadOptions));
+        var byteCount = GetPersistedPayloadByteCount(deck);
         if (byteCount > PrivateStorageLimits.MaxDeckPayloadBytes)
             return $"Deck payload exceeds the {PrivateStorageLimits.MaxDeckPayloadBytes} byte limit.";
 
