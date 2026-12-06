@@ -45,18 +45,19 @@ else if (selected is not null)
                 <p class="muted">Suggestions powered by <a href="https://scryfall.com" target="_blank" rel="noopener noreferrer">Scryfall</a>. Typing sends only your search text to Scryfall. Manual entry works offline.</p>
                 <h3>Deck · @selected.CardCount cards (all zones)</h3>
                 <div class="card-display-controls" role="group" aria-label="Deck card display mode">
-                    <button class="secondary" aria-pressed="@(!visualMode)" @onclick="() => visualMode = false">List</button>
-                    <button class="secondary" aria-pressed="@visualMode" @onclick="() => visualMode = true">Visual</button>
+                    <button type="button" class="secondary" aria-pressed="@(!visualMode ? "true" : "false")" @onclick="() => visualMode = false">List</button>
+                    <button type="button" class="secondary" aria-pressed="@(visualMode ? "true" : "false")" @onclick="() => visualMode = true">Visual</button>
                 </div>
                 <div class="card-rows @(visualMode ? "visual-mode" : "list-mode")" aria-label="Cards in @selected.Name">
                 @foreach (var card in selected.Cards.OrderBy(c => c.Name).ToList())
                 {
-                    <article class="card-row @(visualMode ? "visual-card" : "list-card")">
+                    <article @key="card" class="card-row @(visualMode ? "visual-card" : "list-card")">
                         @if (visualMode)
                         {
-                            @if (IsScryfallImageUrl(card.Details?.ImageUrl))
+                            @if (HasDisplayableImage(card.Details?.ImageUrl))
                             {
-                                <img class="visual-card-art" alt="Card image for @card.Name" loading="lazy" referrerpolicy="no-referrer" src="@card.Details!.ImageUrl" />
+                                var imageUrl = card.Details!.ImageUrl!;
+                                <img class="visual-card-art" alt="Card image for @card.Name" loading="lazy" referrerpolicy="no-referrer" src="@imageUrl" @onerror="() => MarkImageFailed(imageUrl)" />
                             }
                             else
                             {
@@ -64,6 +65,10 @@ else if (selected is not null)
                             }
                         }
                         <div class="visual-card-info">
+                            @if (visualMode && card.Details?.ImageUrl is string failedUrl && failedImageUrls.Contains(failedUrl))
+                            {
+                                <button type="button" class="small secondary" aria-label="Retry card image for @CardLabel(card)" @onclick="() => failedImageUrls.Remove(failedUrl)">Retry image</button>
+                            }
                             @if (editingCard == card)
                             {
                                 <label class="muted">New card name
@@ -225,6 +230,7 @@ else
     private List<VideoCardCandidate> videoCandidates = [];
     private ScryfallCard? selectedCardMetadata;
     private bool visualMode = true;
+    private readonly HashSet<string> failedImageUrls = new(StringComparer.OrdinalIgnoreCase);
     private DeckCard? editingCard;
     private string editCardName = "";
     private bool renameBusy;
@@ -481,6 +487,11 @@ else
         details.Colors = result.Colors.Length > 0 ? string.Concat(result.Colors) : "C";
         return details;
     }
+
+    private bool HasDisplayableImage(string? url) =>
+        IsScryfallImageUrl(url) && !failedImageUrls.Contains(url!);
+
+    private void MarkImageFailed(string url) => failedImageUrls.Add(url);
 
     private static bool IsScryfallImageUrl(string? url) =>
         Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
