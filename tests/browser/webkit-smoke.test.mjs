@@ -582,3 +582,139 @@ for (const profile of [
     }
   });
 }
+
+test('desktop and iPhone WebKit render mana symbols, malformed fallbacks, and accessible icon actions', async () => {
+  const seededDecks = [
+    {
+      id: '11111111-1111-1111-1111-111111111111',
+      name: 'Mana & Icons Deck',
+      format: 'Modern',
+      cards: [
+        {
+          name: 'Avacyn, Angel of Hope',
+          quantity: 2,
+          section: 'Main',
+          details: { manaCost: '{5}{W}{W}{W}', manaValue: 8, typeLine: 'Legendary Creature — Angel', colors: 'W' }
+        },
+        {
+          name: 'Broken Mana Card',
+          quantity: 1,
+          section: 'Sideboard',
+          details: { manaCost: 'not-a-mana-cost' }
+        },
+        {
+          name: 'Blank Braces Card',
+          quantity: 3,
+          section: 'Main',
+          details: { manaCost: '{   }' }
+        },
+        {
+          name: 'Missing Metadata Card',
+          quantity: 4,
+          section: 'Main'
+        }
+      ]
+    },
+    {
+      id: '22222222-2222-2222-2222-222222222222',
+      name: 'Disposable Deck',
+      format: 'Casual 60-card',
+      cards: []
+    }
+  ];
+
+  async function expectAccessibleIconAction(page, locator, expectedGlyph) {
+    await locator.waitFor();
+    const box = await locator.boundingBox();
+    assert.ok(box && box.width >= 44 && box.height >= 44,
+      `Expected >=44x44 touch target, got ${JSON.stringify(box)}`);
+    const glyph = await locator.evaluate(el => ({
+      text: el.textContent?.trim(),
+      ariaHidden: el.querySelector('span')?.getAttribute('aria-hidden')
+    }));
+    assert.equal(glyph.text, expectedGlyph);
+    assert.equal(glyph.ariaHidden, 'true');
+
+    // Verify keyboard focus produces a visible focus ring via :focus-visible.
+    await locator.focus();
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Shift+Tab');
+    const focusStyle = await locator.evaluate(el => {
+      const style = getComputedStyle(el);
+      return {
+        isFocused: document.activeElement === el,
+        outlineStyle: style.outlineStyle,
+        outlineWidth: Number.parseFloat(style.outlineWidth)
+      };
+    });
+    assert.equal(focusStyle.isFocused, true);
+    assert.notEqual(focusStyle.outlineStyle, 'none');
+    assert.ok(focusStyle.outlineWidth >= 2, `Expected visible focus outline, got ${JSON.stringify(focusStyle)}`);
+  }
+
+  for (const [label, contextOptions] of [
+    ['desktop', { viewport: { width: 1280, height: 800 }, baseURL: origin }],
+    ['iPhone', { ...devices['iPhone 13'], baseURL: origin }]
+  ]) {
+    const context = await browser.newContext(contextOptions);
+    const page = await context.newPage();
+    try {
+      await page.addInitScript(data => {
+        if (!localStorage.getItem('spellbook.decks.v1')) {
+          localStorage.setItem('spellbook.decks.v1', JSON.stringify(data));
+        }
+      }, seededDecks);
+      await openAppReady(page);
+
+      const openBtn = page.getByRole('button', { name: 'Open deck Mana & Icons Deck' });
+      const deleteDisposableBtn = page.getByRole('button', { name: 'Delete deck Disposable Deck' });
+      await expectAccessibleIconAction(page, openBtn, '↗');
+      await expectAccessibleIconAction(page, deleteDisposableBtn, '×');
+
+      await deleteDisposableBtn.click();
+      assert.equal(await page.getByRole('button', { name: 'Delete deck Disposable Deck' }).count(), 0);
+
+      await openBtn.click();
+      await page.getByRole('heading', { name: 'Mana & Icons Deck', level: 1 }).waitFor({ timeout: 30000 });
+      await expectAccessibleIconAction(page, page.getByRole('button', { name: 'Delete deck', exact: true }), '×');
+
+      for (const mode of ['Visual', 'List']) {
+        await page.getByRole('button', { name: mode, exact: true }).click();
+        await page.locator(mode === 'Visual' ? '.card-rows.visual-mode' : '.card-rows.list-mode').waitFor();
+
+        const validRow = page.locator('.card-row', { hasText: 'Avacyn, Angel of Hope' });
+        const manaContainer = validRow.locator('.mana-cost');
+        assert.equal(await manaContainer.getAttribute('aria-label'), 'Mana cost {5}{W}{W}{W}');
+        const pips = validRow.locator('.mana-symbol');
+        assert.equal(await pips.count(), 4);
+        assert.deepEqual(await pips.allTextContents(), ['5', 'W', 'W', 'W']);
+        const pipBox = await pips.first().boundingBox();
+        assert.ok(pipBox && pipBox.width >= 20 && pipBox.height >= 20,
+          `Expected legible mana symbol on ${label} (${mode}), got ${JSON.stringify(pipBox)}`);
+
+        for (const fallbackName of ['Broken Mana Card', 'Blank Braces Card', 'Missing Metadata Card']) {
+          const fallbackRow = page.locator('.card-row', { hasText: fallbackName });
+          await fallbackRow.waitFor();
+          assert.equal(await fallbackRow.locator('.mana-cost').count(), 0,
+            `${fallbackName} should not render empty .mana-cost on ${label} (${mode})`);
+          assert.equal(await fallbackRow.locator('.mana-symbol').count(), 0);
+        }
+      }
+
+      const removeBrokenBtn = page.getByRole('button', { name: 'Remove Broken Mana Card (Sideboard)' });
+      await expectAccessibleIconAction(page, removeBrokenBtn, '×');
+      await removeBrokenBtn.click();
+      assert.equal(await page.locator('.card-row').count(), 3);
+
+      // Verify saved deck state persists cleanly after reloading the app root.
+      await openAppReady(page);
+      assert.equal(await page.getByRole('button', { name: 'Delete deck Disposable Deck' }).count(), 0);
+      await page.getByRole('button', { name: 'Open deck Mana & Icons Deck' }).click();
+      await page.getByRole('heading', { name: 'Mana & Icons Deck', level: 1 }).waitFor({ timeout: 30000 });
+      assert.equal(await page.locator('.card-row').count(), 3);
+      assert.equal(await page.locator('.card-row', { hasText: 'Avacyn, Angel of Hope' }).locator('.mana-symbol').count(), 4);
+    } finally {
+      await context.close();
+    }
+  }
+});
