@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { buildPlayableMov, buildUnplayableHevcMov } from './helpers/playable-mov.mjs';
 
 const mediaScript = await readFile(new URL('../Spellbook/wwwroot/js/media.js', import.meta.url), 'utf8');
+const committedMovFixture = await readFile(new URL('./fixtures/synthetic-ios-sample.mov', import.meta.url));
 
 function createVideo() {
   const listeners = new Map();
@@ -38,12 +40,33 @@ function createVideo() {
   };
 }
 
-function createMedia(video, recognize = async () => ({ data: { text: '' } })) {
-  const canvas = {
-    width: 0,
-    height: 0,
-    getContext: () => ({ drawImage() {}, getImageData: () => ({ data: new Uint8ClampedArray(0) }) }),
-    toDataURL: () => 'data:image/jpeg;base64,AA=='
+function createMedia(video, recognize = async () => ({ data: { text: '' } }), options = {}) {
+  const createdCanvases = [];
+  const canvasDimensionsAtDraw = [];
+  const makeCanvas = () => {
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        drawImage(_src, _x, _y, w, h) {
+          canvasDimensionsAtDraw.push({ width: w, height: h });
+        },
+        getImageData: options.getImageData ?? (() => ({ data: new Uint8ClampedArray(0) }))
+      }),
+      toDataURL: () => 'data:image/jpeg;base64,AA=='
+    };
+    createdCanvases.push(canvas);
+    return canvas;
+  };
+  const elements = new Map([['video-preview', video], ...(options.elements ?? [])]);
+  const revokedUrls = [];
+  let blobCounter = 0;
+  const mockUrl = {
+    createObjectURL: file => {
+      blobCounter++;
+      return `blob:mock-${blobCounter}-${file?.name ?? ''}`;
+    },
+    revokeObjectURL: url => { revokedUrls.push(url); }
   };
   const window = {
     addEventListener() {},
@@ -52,19 +75,20 @@ function createMedia(video, recognize = async () => ({ data: { text: '' } })) {
   const sandbox = {
     window,
     document: {
-      getElementById: id => id === 'video-preview' ? video : null,
-      createElement: name => name === 'canvas' ? canvas : null
+      getElementById: id => elements.get(id) ?? null,
+      createElement: name => name === 'canvas' ? makeCanvas() : null
     },
     Image: class {
       set src(_) { this.onerror?.(); }
     },
-    URL,
+    URL: options.mockUrl ? mockUrl : URL,
     AbortController,
     setTimeout,
     clearTimeout,
     console
   };
   vm.runInNewContext(mediaScript, sandbox, { filename: 'media.js' });
+  window.spellbookMedia.__debug = { createdCanvases, canvasDimensionsAtDraw, revokedUrls };
   return window.spellbookMedia;
 }
 
@@ -171,4 +195,258 @@ test('active video scan still reports OCR failures', async () => {
   const media = createMedia(video, async () => { throw failure; });
 
   await assert.rejects(media.scanVideo('video-preview'), error => error === failure);
+});
+
+test('committed synthetic iOS MOV fixture matches deterministic ftypqt H.264 generator and stays tiny', () => {
+  const generated = buildPlayableMov(1.5, 15, { portrait: true });
+  assert.ok(committedMovFixture.byteLength < 4096, 'synthetic fixture must remain privacy-safe and tiny');
+  assert.equal(Buffer.from(committedMovFixture.subarray(4, 12)).toString('ascii'), 'ftypqt  ');
+  assert.deepEqual(new Uint8Array(committedMovFixture), generated);
+});
+
+test('prepareVideo accepts iOS uppercase .MOV with blank MIME type, preserves QuickTime MIME on blob, and rejects empty files', () => {
+  const video = createVideo();
+  const sliced = [];
+  const picker = {
+    files: [{
+      name: '20261107_031908000_iOS.MOV',
+      type: '',
+      size: committedMovFixture.byteLength,
+      slice(start, end, type) {
+        sliced.push({ start, end, type });
+        return { name: '20261107_031908000_iOS.MOV', type, size: end - start };
+      },
+      arrayBuffer: async () => committedMovFixture.buffer.slice(committedMovFixture.byteOffset, committedMovFixture.byteOffset + committedMovFixture.byteLength)
+    }]
+  };
+  const media = createMedia(video, undefined, { elements: [['card-media-picker', picker]], mockUrl: true });
+
+  const blobUrl = media.prepareVideo('card-media-picker');
+  assert.match(blobUrl, /^blob:mock-1-20261107_031908000_iOS\.MOV$/);
+  assert.deepEqual(sliced, [{ start: 0, end: committedMovFixture.byteLength, type: 'video/quicktime' }]);
+
+  picker.files = [{ name: 'empty_iOS.MOV', type: 'video/quicktime', size: 0 }];
+  assert.throws(() => media.prepareVideo('card-media-picker'), /\[VIDEO_EMPTY\]/);
+});
+
+test('iOS HAVE_METADATA video primes first frame via muted play/pause, releases canvases, and preserves portrait ratio', async () => {
+  const video = createVideo();
+  video.duration = 0.05;
+  video.readyState = 1;
+  video.preload = 'metadata';
+  video.videoWidth = 1080;
+  video.videoHeight = 1920;
+  let playCalls = 0;
+  let pauseCalls = 0;
+  video.pause = () => { pauseCalls++; };
+  video.play = () => {
+    playCalls++;
+    queueMicrotask(() => {
+      video.readyState = 2;
+      video.dispatch('loadeddata');
+    });
+    return Promise.resolve();
+  };
+  const media = createMedia(video, async () => ({ data: { text: 'Lightning Bolt\n{R}', confidence: 64.2 } }), {
+    getImageData: (x, y) => ({ data: new Uint8ClampedArray([x % 255, y % 255, 80, 255]) })
+  });
+
+  const result = await media.scanVideo('video-preview');
+  assert.equal(playCalls, 1, 'muted play() primes iOS WebKit decoder at t=0 when readyState is HAVE_METADATA');
+  assert.ok(pauseCalls >= 2, 'video is paused after priming and on completion');
+  assert.equal(video.muted, true);
+  assert.equal(video.playsInline, true);
+  assert.equal(video.preload, 'auto');
+  assert.equal(result.cancelled, false);
+  assert.equal(result.uniformFrames, 0);
+  assert.equal(result.frames.length, 1);
+  assert.equal(result.frames[0].ocrConfidence, 64.2);
+  assert.deepEqual(media.__debug.canvasDimensionsAtDraw[0], { width: 900, height: 1600 });
+  assert.ok(media.__debug.createdCanvases.every(c => c.width === 0 && c.height === 0), 'temporary canvases are released for iOS Safari memory safety');
+});
+
+test('scanVideo calls video.load() when iOS Safari starts in NETWORK_EMPTY and reports uniform frames', async () => {
+  const video = createVideo();
+  video.src = 'blob:local-mov';
+  video.networkState = 0;
+  video.readyState = 0;
+  let loadCalls = 0;
+  video.load = () => {
+    loadCalls++;
+    queueMicrotask(() => {
+      video.duration = 0.05;
+      video.readyState = 2;
+      video.dispatch('loadeddata');
+    });
+  };
+  const media = createMedia(video, async () => ({ data: { text: '', confidence: 0 } }), {
+    getImageData: () => ({ data: new Uint8ClampedArray([16, 16, 16, 255]) })
+  });
+
+  const result = await media.scanVideo('video-preview');
+  assert.equal(loadCalls, 1);
+  assert.equal(result.frames.length, 1);
+  assert.equal(result.uniformFrames, 1);
+});
+
+test('cancelling during a stalled seek aborts immediately and cleans up video listeners', async () => {
+  const video = createVideo();
+  video.duration = 2.0;
+  video.readyState = 1;
+  Object.defineProperty(video, 'currentTime', {
+    get() { return 0; },
+    set() { /* simulate iOS seek stall where seeked never fires */ }
+  });
+  const media = createMedia(video);
+  const scan = media.scanVideo('video-preview');
+
+  await new Promise(resolve => setTimeout(resolve, 10));
+  media.cancelVideoScan();
+  const result = await scan;
+
+  assert.equal(result.cancelled, true);
+  assert.equal(result.frames.length, 0);
+  assert.equal(video.listenerCount('seeked'), 0);
+  assert.equal(video.listenerCount('loadeddata'), 0);
+  assert.equal(video.listenerCount('canplay'), 0);
+  assert.equal(video.listenerCount('error'), 0);
+});
+
+test('zero-dimension HEVC .MOV and MediaError reject immediately with actionable codec code', async () => {
+  const hevcBytes = buildUnplayableHevcMov(1.5);
+  const video = createVideo();
+  video.duration = 1.5;
+  video.readyState = 2;
+  video.videoWidth = 0;
+  video.videoHeight = 0;
+  const picker = {
+    files: [{
+      name: '20261107_031908000_iOS.MOV',
+      type: 'video/quicktime',
+      size: hevcBytes.byteLength,
+      arrayBuffer: async () => hevcBytes.buffer.slice(hevcBytes.byteOffset, hevcBytes.byteOffset + hevcBytes.byteLength)
+    }]
+  };
+  const media = createMedia(video, undefined, { elements: [['card-media-picker', picker]], mockUrl: true });
+  media.prepareVideo('card-media-picker');
+
+  await assert.rejects(
+    media.scanVideo('video-preview'),
+    /\[VIDEO_CODEC_UNSUPPORTED\].*HEVC/i
+  );
+
+  // Audio-only / zero-dimension non-HEVC clip reports VIDEO_NO_VISUAL_TRACK.
+  picker.files = [{
+    name: 'audio-only.mp4',
+    type: 'video/mp4',
+    size: 16,
+    arrayBuffer: async () => new Uint8Array(16).buffer
+  }];
+  media.prepareVideo('card-media-picker');
+  await assert.rejects(
+    media.scanVideo('video-preview'),
+    /\[VIDEO_NO_VISUAL_TRACK\]/
+  );
+  assert.throws(() => media.captureFrame('video-preview'), /\[VIDEO_NO_VISUAL_TRACK\]/);
+
+  // Immediate MediaError rejects without waiting for timeout.
+  video.readyState = 0;
+  video.error = { code: 4 };
+  await assert.rejects(media.scanVideo('video-preview'), /\[VIDEO_CODEC_UNSUPPORTED\]/);
+});
+
+test('video.load() from NETWORK_IDLE ignores expected replacement abort while subsequent abort still fails', async () => {
+  const video = createVideo();
+  video.src = 'blob:local-mov';
+  video.networkState = 1; // NETWORK_IDLE
+  video.readyState = 0;
+  let loadCalls = 0;
+  video.load = () => {
+    loadCalls++;
+    queueMicrotask(() => {
+      // Spec-compliant queued abort from the superseded idle load, followed by new metadata/data.
+      video.dispatch('abort');
+      video.duration = 0.05;
+      video.readyState = 2;
+      video.dispatch('loadedmetadata');
+      video.dispatch('loadeddata');
+    });
+  };
+  const media = createMedia(video, async () => ({ data: { text: 'Island', confidence: 92 } }));
+
+  const result = await media.scanVideo('video-preview');
+  assert.equal(loadCalls, 1);
+  assert.equal(result.cancelled, false);
+  assert.equal(result.frames.length, 1);
+  assert.equal(result.frames[0].text, 'Island');
+  assert.equal(video.listenerCount('abort'), 0);
+
+  // A second abort after the expected load-kick abort still rejects cleanly.
+  const failingVideo = createVideo();
+  failingVideo.src = 'blob:local-mov';
+  failingVideo.networkState = 1;
+  failingVideo.readyState = 0;
+  failingVideo.load = () => {
+    queueMicrotask(() => {
+      failingVideo.dispatch('abort');
+      failingVideo.dispatch('abort');
+    });
+  };
+  const failingMedia = createMedia(failingVideo);
+  await assert.rejects(failingMedia.scanVideo('video-preview'), /\[VIDEO_CODEC_UNSUPPORTED\]/);
+  assert.equal(failingVideo.listenerCount('abort'), 0);
+});
+
+test('cancelling while awaiting async codec inspection returns cancelled instead of throwing', async () => {
+  const hevcBytes = buildUnplayableHevcMov(1.5);
+  const makeDeferredFile = () => {
+    let entered, release;
+    const started = new Promise(resolve => { entered = resolve; });
+    const file = {
+      name: '20261107_031908000_iOS.MOV',
+      type: 'video/quicktime',
+      size: hevcBytes.byteLength,
+      arrayBuffer: () => {
+        entered();
+        return new Promise(resolve => { release = resolve; });
+      }
+    };
+    return { file, started, release: () => release(hevcBytes.buffer.slice(hevcBytes.byteOffset, hevcBytes.byteOffset + hevcBytes.byteLength)) };
+  };
+
+  // Case 1: catch-block async codec probe cancelled mid-flight after MediaError.
+  const video1 = createVideo();
+  video1.readyState = 0;
+  video1.error = { code: 4 };
+  const deferred1 = makeDeferredFile();
+  const picker1 = { files: [deferred1.file] };
+  const media1 = createMedia(video1, undefined, { elements: [['card-media-picker', picker1]], mockUrl: true });
+  media1.prepareVideo('card-media-picker');
+
+  const scan1 = media1.scanVideo('video-preview');
+  await deferred1.started;
+  media1.cancelVideoScan();
+  deferred1.release();
+  const res1 = await scan1;
+  assert.equal(res1.cancelled, true);
+  assert.equal(res1.frames.length, 0);
+
+  // Case 2: zero-dimension async codec probe cancelled mid-flight.
+  const video2 = createVideo();
+  video2.duration = 1.5;
+  video2.readyState = 2;
+  video2.videoWidth = 0;
+  video2.videoHeight = 0;
+  const deferred2 = makeDeferredFile();
+  const picker2 = { files: [deferred2.file] };
+  const media2 = createMedia(video2, undefined, { elements: [['card-media-picker', picker2]], mockUrl: true });
+  media2.prepareVideo('card-media-picker');
+
+  const scan2 = media2.scanVideo('video-preview');
+  await deferred2.started;
+  media2.cancelVideoScan();
+  deferred2.release();
+  const res2 = await scan2;
+  assert.equal(res2.cancelled, true);
+  assert.equal(res2.frames.length, 0);
 });
