@@ -209,6 +209,8 @@ public sealed class PrivateDeckSyncService(
     public async Task<IReadOnlyList<StoredDeckEnvelope>> RefreshFromCloudAsync(CancellationToken cancellationToken = default)
     {
         var owner = ActiveOwner ?? throw new UnauthorizedAccessException("Sign in to load cloud decks.");
+        if (_deletionInProgress)
+            return CachedCloudDecks;
         var generation = _generation;
 
         try
@@ -535,7 +537,7 @@ public sealed class PrivateDeckSyncService(
         if (choice == ConflictResolutionChoice.KeepServer)
         {
             var currentServer = await SyncCurrentServerDeckAsync(owner, generation, conflict.DeckId, cancellationToken);
-            _pendingConflicts.Remove(conflict.DeckId);
+            RemoveMatchingPendingConflict(conflict);
             await RetireConflictDraftsAsync(owner, generation, conflict, cancellationToken);
             LastError = null;
             State = _pendingConflicts.Count > 0 ? StorageSyncState.ConflictPending : StorageSyncState.SignedInSynced;
@@ -571,7 +573,7 @@ public sealed class PrivateDeckSyncService(
         if (copyResult.Succeeded)
         {
             await SyncCurrentServerDeckAsync(owner, generation, conflict.DeckId, cancellationToken);
-            _pendingConflicts.Remove(conflict.DeckId);
+            RemoveMatchingPendingConflict(conflict);
             await RetireConflictDraftsAsync(owner, generation, conflict, cancellationToken);
             State = _pendingConflicts.Count > 0 ? StorageSyncState.ConflictPending : StorageSyncState.SignedInSynced;
         }
@@ -863,6 +865,7 @@ public sealed class PrivateDeckSyncService(
         }
         finally
         {
+            Interlocked.Increment(ref _mutationVersion);
             _deletionInProgress = false;
         }
     }
@@ -954,6 +957,17 @@ public sealed class PrivateDeckSyncService(
 
         LastError = result.ErrorMessage;
         State = StorageSyncState.ErrorPreservingLocal;
+    }
+
+    private void RemoveMatchingPendingConflict(DeckConflictDetails resolved)
+    {
+        if (_pendingConflicts.TryGetValue(resolved.DeckId, out var current) &&
+            current.CurrentRevision == resolved.CurrentRevision &&
+            current.ExpectedRevision == resolved.ExpectedRevision &&
+            PayloadHash(current.LocalAttempt) == PayloadHash(resolved.LocalAttempt))
+        {
+            _pendingConflicts.Remove(resolved.DeckId);
+        }
     }
 
     private void UpsertCachedEnvelopeMonotonic(StoredDeckEnvelope envelope)

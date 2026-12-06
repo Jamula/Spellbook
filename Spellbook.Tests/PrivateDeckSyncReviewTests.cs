@@ -995,9 +995,13 @@ public sealed class PrivateDeckSyncReviewTests
         Assert.IsFalse(secondDelete.Succeeded);
         StringAssert.Contains(secondDelete.ErrorMessage, "already in progress");
 
-        // Barrier remains active while first deletion is still in flight
+        // Barrier remains active while first deletion is still in flight: saves AND refreshes are blocked/skipped
         var blockedSave = await service.CreateCloudDeckAsync(new Deck { Name = "Must Be Blocked" });
         Assert.AreEqual(DeckWriteStatus.InvalidInput, blockedSave.Status);
+        var listCalledDuringDelete = false;
+        repo.ListHook = (o, p, ct) => { listCalledDuringDelete = true; return repo.Inner.ListAsync(o, p, ct); };
+        await service.RefreshFromCloudAsync();
+        Assert.IsFalse(listCalledDuringDelete);
 
         // Release first deletion -> succeeds cleanly and re-enables session
         deleteGate.SetResult();
@@ -1005,6 +1009,53 @@ public sealed class PrivateDeckSyncReviewTests
         Assert.IsTrue(firstResult.Succeeded);
         Assert.AreEqual(1, firstResult.DeletedDeckCount);
         Assert.AreEqual(0, (await repo.Inner.ListAsync(Alice)).TotalCount);
+        Assert.AreEqual(0, service.CachedCloudDecks.Count);
+    }
+
+    [TestMethod]
+    public async Task ConflictResolutionPreservesNewerConflictRecordedWhileAwaitingServer()
+    {
+        var repo = new TestRepository();
+        var service = new PrivateDeckSyncService(repo, new LocalStore(), 0);
+        await service.SignInAsync(Alice);
+        var created = (await service.CreateCloudDeckAsync(new Deck { Name = "V1" })).Envelope!;
+        await repo.Inner.UpdateAsync(Alice, created.DeckId, 1, new Deck { Name = "V2" });
+
+        // KeepServer: while GetAsync is awaiting, another save records a newer conflict with a different local attempt
+        var firstConflict = (await service.SaveCloudDeckAsync(created.DeckId, 1, new Deck { Name = "Attempt A" })).ConflictDetails!;
+        var getStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var getGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        repo.GetHook = async (o, id, ct) =>
+        {
+            getStarted.SetResult();
+            await getGate.Task;
+            return await repo.Inner.GetAsync(o, id, ct);
+        };
+        var keepTask = service.ResolveConflictAsync(firstConflict, ConflictResolutionChoice.KeepServer);
+        await getStarted.Task;
+        var secondConflict = (await service.SaveCloudDeckAsync(created.DeckId, 1, new Deck { Name = "Attempt B" })).ConflictDetails!;
+        getGate.SetResult();
+        await keepTask;
+        Assert.AreEqual(StorageSyncState.ConflictPending, service.State);
+        Assert.AreEqual("Attempt B", service.PendingConflicts.Single().LocalAttempt.Name);
+
+        // SaveLocalAsCopy: while CreateAsync is awaiting, another save records Attempt C -> Attempt C must remain pending
+        repo.GetHook = null;
+        var createStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var createGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        repo.CreateHook = async (o, d, k, ct) =>
+        {
+            createStarted.SetResult();
+            await createGate.Task;
+            return await repo.Inner.CreateAsync(o, d, k, ct);
+        };
+        var copyTask = service.ResolveConflictAsync(secondConflict, ConflictResolutionChoice.SaveLocalAsCopy);
+        await createStarted.Task;
+        await service.SaveCloudDeckAsync(created.DeckId, 1, new Deck { Name = "Attempt C" });
+        createGate.SetResult();
+        await copyTask;
+        Assert.AreEqual(StorageSyncState.ConflictPending, service.State);
+        Assert.AreEqual("Attempt C", service.PendingConflicts.Single().LocalAttempt.Name);
     }
 
     private sealed class LocalStore : ILocalDeckBackingStore, IRecoveryDraftBackingStore
@@ -1077,12 +1128,14 @@ public sealed class PrivateDeckSyncReviewTests
         public InMemoryPrivateDeckRepository Inner { get; } = new();
         public List<(string? Owner, string? Key)> Keys { get; } = [];
         public Func<VerifiedOwnerContext?, DeckPageRequest?, CancellationToken, Task<DeckPageResult>>? ListHook { get; set; }
+        public Func<VerifiedOwnerContext?, Guid, CancellationToken, Task<StoredDeckEnvelope?>>? GetHook { get; set; }
         public Func<VerifiedOwnerContext?, Deck, string?, CancellationToken, Task<DeckWriteResult>>? CreateHook { get; set; }
         public Func<VerifiedOwnerContext?, Guid, long, Deck, string?, CancellationToken, Task<DeckWriteResult>>? UpdateHook { get; set; }
         public Func<VerifiedOwnerContext?, bool, CancellationToken, Task<AccountDeletionResult>>? DeleteAllHook { get; set; }
         public Task<DeckPageResult> ListAsync(VerifiedOwnerContext? owner, DeckPageRequest? page = null, CancellationToken cancellationToken = default) =>
             ListHook?.Invoke(owner, page, cancellationToken) ?? Inner.ListAsync(owner, page, cancellationToken);
-        public Task<StoredDeckEnvelope?> GetAsync(VerifiedOwnerContext? owner, Guid deckId, CancellationToken cancellationToken = default) => Inner.GetAsync(owner, deckId, cancellationToken);
+        public Task<StoredDeckEnvelope?> GetAsync(VerifiedOwnerContext? owner, Guid deckId, CancellationToken cancellationToken = default) =>
+            GetHook?.Invoke(owner, deckId, cancellationToken) ?? Inner.GetAsync(owner, deckId, cancellationToken);
         public Task<DeckWriteResult> CreateAsync(VerifiedOwnerContext? owner, Deck deck, string? idempotencyKey = null, CancellationToken cancellationToken = default)
         {
             Keys.Add((owner?.OwnerId, idempotencyKey));
