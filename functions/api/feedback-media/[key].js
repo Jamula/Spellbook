@@ -35,6 +35,9 @@ function parseRangeHeader(header, totalSize) {
   return { offset: start, length: end - start + 1, start, end };
 }
 
+export const MEDIA_CONTENT_SECURITY_POLICY =
+  "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
 function mediaHeaders(contentType, key, length, extra = {}) {
   return {
     "content-type": contentType,
@@ -43,7 +46,7 @@ function mediaHeaders(contentType, key, length, extra = {}) {
     "accept-ranges": "bytes",
     "cache-control": "public, max-age=86400, immutable",
     "x-content-type-options": "nosniff",
-    "content-security-policy": "default-src 'none'; sandbox",
+    "content-security-policy": MEDIA_CONTENT_SECURITY_POLICY,
     ...extra
   };
 }

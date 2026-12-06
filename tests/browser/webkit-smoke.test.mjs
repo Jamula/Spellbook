@@ -966,3 +966,70 @@ test('iPhone WebKit Settings preserves decks on negative inputs and storage erro
     );
   } finally { await context.close(); }
 });
+
+test('iPhone WebKit direct navigation to feedback-media endpoint renders MediaDocument without CSP blocks', async () => {
+  const { onRequestGet: onMediaGet } = await import('../../functions/api/feedback-media/[key].js');
+  const key = 'fv-12345678-1234-4234-8234-123456789abc.mp4';
+  const mp4Bytes = new Uint8Array([
+    0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x00, 0x00,
+    0x69, 0x73, 0x6f, 0x6d
+  ]);
+  const fakeR2 = {
+    async head(k) { return k === key ? { key, size: mp4Bytes.byteLength } : null; },
+    async get(k, opts = {}) {
+      if (k !== key) return null;
+      let slice = mp4Bytes;
+      if (opts.range) {
+        const start = opts.range.offset ?? 0;
+        slice = mp4Bytes.subarray(start, start + (opts.range.length ?? (mp4Bytes.byteLength - start)));
+      }
+      return {
+        key,
+        size: mp4Bytes.byteLength,
+        body: new ReadableStream({
+          start(controller) { controller.enqueue(slice); controller.close(); }
+        })
+      };
+    }
+  };
+
+  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin });
+  const page = await context.newPage();
+  const cspConsoleErrors = [];
+  page.on('console', msg => {
+    const text = msg.text();
+    if (/content security policy|refused to load/i.test(text)) cspConsoleErrors.push(text);
+  });
+  await page.addInitScript(() => {
+    window.__cspViolations = [];
+    document.addEventListener('securitypolicyviolation', event => {
+      window.__cspViolations.push({
+        violatedDirective: event.violatedDirective,
+        effectiveDirective: event.effectiveDirective,
+        blockedURI: event.blockedURI
+      });
+    });
+  });
+
+  await page.route(`**/api/feedback-media/${key}`, async route => {
+    const reqHeaders = route.request().headers();
+    const workerReq = new Request(route.request().url(), { headers: reqHeaders });
+    const workerRes = await onMediaGet({ request: workerReq, params: { key }, env: { FEEDBACK_VIDEOS: fakeR2 } });
+    const headers = Object.fromEntries(workerRes.headers.entries());
+    const body = Buffer.from(await workerRes.arrayBuffer());
+    await route.fulfill({ status: workerRes.status, headers, body });
+  });
+
+  try {
+    const response = await page.goto(`/api/feedback-media/${key}`, { waitUntil: 'domcontentloaded' });
+    assert.ok(response && (response.status() === 200 || response.status() === 206));
+    assert.ok(response.headers()['content-security-policy']?.includes("media-src 'self'"));
+    await page.locator('video').waitFor({ state: 'attached', timeout: 10000 });
+    await page.waitForTimeout(300);
+    const violations = await page.evaluate(() => window.__cspViolations ?? []);
+    assert.deepEqual(violations, [], `Unexpected CSP violations on direct media navigation: ${JSON.stringify(violations)}`);
+    assert.deepEqual(cspConsoleErrors, [], `Unexpected CSP console errors: ${JSON.stringify(cspConsoleErrors)}`);
+  } finally {
+    await context.close();
+  }
+});

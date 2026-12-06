@@ -353,7 +353,6 @@ export function validateVideoUpload({ bytes, mimeType, reportedDurationSeconds }
     return { ok: false, status: 413, error: "Video attachment exceeds the 10 MiB limit." };
   }
 
-  let parsedReported = null;
   if (reportedDurationSeconds !== undefined && reportedDurationSeconds !== null && reportedDurationSeconds !== "") {
     const numeric = Number(reportedDurationSeconds);
     if (!Number.isFinite(numeric) || numeric <= 0) {
@@ -366,7 +365,6 @@ export function validateVideoUpload({ bytes, mimeType, reportedDurationSeconds }
         error: `Video attachment exceeds the ${MAX_VIDEO_DURATION_SECONDS}-second duration limit.`
       };
     }
-    parsedReported = numeric;
   }
 
   let containerDuration = null;
@@ -391,28 +389,29 @@ export function validateVideoUpload({ bytes, mimeType, reportedDurationSeconds }
     containerDuration = extractIsoBmffDurationSeconds(bytes);
   }
 
-  if (containerDuration !== null) {
-    if (!Number.isFinite(containerDuration) || containerDuration <= 0) {
-      return { ok: false, status: 400, error: "Video duration is invalid." };
-    }
-    if (containerDuration > MAX_VIDEO_DURATION_SECONDS) {
-      return {
-        ok: false,
-        status: 400,
-        error: `Video attachment exceeds the ${MAX_VIDEO_DURATION_SECONDS}-second duration limit.`
-      };
-    }
-  } else if (parsedReported === null) {
+  // Never trust the caller-supplied duration field as proof of clip length:
+  // require verified container metadata (MP4/MOV mvhd or WebM Info/Duration).
+  if (containerDuration === null) {
     return {
       ok: false,
       status: 400,
-      error: `Video duration could not be verified. Attach a clip that is ${MAX_VIDEO_DURATION_SECONDS} seconds or shorter.`
+      error: `Video duration could not be verified from the file metadata. Attach a supported MP4, MOV, or WebM clip that is ${MAX_VIDEO_DURATION_SECONDS} seconds or shorter.`
+    };
+  }
+  if (!Number.isFinite(containerDuration) || containerDuration <= 0) {
+    return { ok: false, status: 400, error: "Video duration is invalid." };
+  }
+  if (containerDuration > MAX_VIDEO_DURATION_SECONDS) {
+    return {
+      ok: false,
+      status: 400,
+      error: `Video attachment exceeds the ${MAX_VIDEO_DURATION_SECONDS}-second duration limit.`
     };
   }
 
   return {
     ok: true,
     mimeType: normalizedMime,
-    durationSeconds: containerDuration ?? parsedReported
+    durationSeconds: containerDuration
   };
 }

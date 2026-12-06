@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { onRequestGet, onRequestPost } from '../functions/api/feedback.js';
 import {
+  MEDIA_CONTENT_SECURITY_POLICY,
   onRequestGet as onMediaGet,
   onRequestHead as onMediaHead
 } from '../functions/api/feedback-media/[key].js';
@@ -337,6 +338,7 @@ test('video validation rejects missing consent, bad MIME, magic-byte spoofing, o
 
   const validMp4 = buildIsoBmffVideo({ brand: 'isom', durationSeconds: 10 });
   const validMov = buildIsoBmffVideo({ brand: 'qt  ', durationSeconds: 10 });
+  const stubMp4NoMoov = buildIsoBmffVideo({ brand: 'isom', includeMoov: false });
   const heicBytes = buildIsoBmffVideo({ brand: 'heic', durationSeconds: 10 });
   const tooLongMp4 = buildIsoBmffVideo({ brand: 'isom', durationSeconds: 61 });
   const tooLongWebm = buildWebmVideo({ docType: 'webm', durationSeconds: 75 });
@@ -410,6 +412,18 @@ test('video validation rejects missing consent, bad MIME, magic-byte spoofing, o
       name: 'webm missing both durations',
       fields: { ...payload, publicAttachmentConsent: 'true', video: { bytes: noDurationWebm, type: 'video/webm' } },
       expectedStatus: 400
+    },
+    // WebM without container duration MUST still be rejected even if caller supplies videoDurationSeconds
+    {
+      name: 'duration-less webm with caller-reported duration',
+      fields: { ...payload, publicAttachmentConsent: 'true', videoDurationSeconds: '10', video: { bytes: noDurationWebm, type: 'video/webm' } },
+      expectedStatus: 400
+    },
+    // 20-byte MP4 ftyp stub without moov/mvhd MUST be rejected even if caller supplies videoDurationSeconds=1
+    {
+      name: '20-byte mp4 ftyp stub with caller-reported duration',
+      fields: { ...payload, publicAttachmentConsent: 'true', videoDurationSeconds: '1', video: { bytes: stubMp4NoMoov, type: 'video/mp4' } },
+      expectedStatus: 400
     }
   ];
 
@@ -480,7 +494,7 @@ test('valid MP4, MOV, and WebM uploads store opaque R2 keys after Turnstile and 
   const variants = [
     { mime: 'video/mp4', ext: 'mp4', bytes: buildIsoBmffVideo({ brand: 'mp42', durationSeconds: 14, version: 1 }), baseUrl: undefined },
     { mime: 'video/quicktime', ext: 'mov', bytes: buildIsoBmffVideo({ brand: 'qt  ', durationSeconds: 8 }), baseUrl: 'https://media.spellbook.example/' },
-    { mime: 'video/webm', ext: 'webm', bytes: buildWebmVideo({ docType: 'webm', includeDuration: false }), baseUrl: undefined }
+    { mime: 'video/webm', ext: 'webm', bytes: buildWebmVideo({ docType: 'webm', durationSeconds: 15, includeDuration: true }), baseUrl: undefined }
   ];
 
   for (const variant of variants) {
@@ -600,13 +614,15 @@ test('feedback-media retrieval endpoint enforces opaque keys, security headers, 
   // Unbound R2 returns 404.
   assert.equal((await onMediaGet({ request: new Request(`${origin}/api/feedback-media/${key}`), params: { key }, env: {} })).status, 404);
 
-  // HEAD request succeeds with strict security headers.
+  // HEAD request succeeds with playback-compatible security headers (allows same-origin media load without sandbox).
   const headRes = await onMediaHead({ params: { key }, env: { FEEDBACK_VIDEOS: r2 } });
   assert.equal(headRes.status, 200);
   assert.equal(headRes.headers.get('content-type'), 'video/mp4');
   assert.equal(headRes.headers.get('content-length'), String(mp4.byteLength));
   assert.equal(headRes.headers.get('x-content-type-options'), 'nosniff');
-  assert.equal(headRes.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+  assert.equal(headRes.headers.get('content-security-policy'), MEDIA_CONTENT_SECURITY_POLICY);
+  assert.ok(headRes.headers.get('content-security-policy').includes("media-src 'self'"));
+  assert.ok(!headRes.headers.get('content-security-policy').includes('sandbox'));
   assert.equal(headRes.headers.get('accept-ranges'), 'bytes');
 
   // Full GET returns full video bytes.
