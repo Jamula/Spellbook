@@ -86,7 +86,7 @@ public sealed class DeckEditorTests
     {
         var options = new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true };
         var filler = new string('X', 160);
-        var typeFiller = new string('T', 480);
+        var typeFiller = new string('T', 400);
         var target = new Deck { Name = "Editable Target", Cards = [new DeckCard { Name = "Island", Quantity = 1 }] };
         var nearLimitDecks = new List<Deck> { target };
         var fullDeck = () => new Deck
@@ -99,7 +99,7 @@ public sealed class DeckEditorTests
                 Details = new CardDetails { TypeLine = typeFiller, ManaCost = "{1}{W}" }
             }).ToList()
         };
-        // Compute deck count dynamically so the fixture matches both LF (Linux) and CRLF (Windows) JSON indentation.
+        // Compute deck count dynamically so the fixture works identically on Linux (LF) and Windows (CRLF).
         var oneDeckBytes = System.Text.Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(new[] { fullDeck() }, options));
         var fullCount = (DeckStore.MaxBackupBytes - 100_000) / oneDeckBytes;
         for (var d = 0; d < fullCount; d++) nearLimitDecks.Add(fullDeck());
@@ -111,11 +111,13 @@ public sealed class DeckEditorTests
             Quantity = 1,
             Details = new CardDetails { TypeLine = typeFiller, ManaCost = "{1}{W}" }
         }, options)) + 60;
+        var padDecks = new List<Deck>();
         while (DeckStore.MaxBackupBytes - currentBytes > 5_000)
         {
             var padDeck = new Deck { Name = $"Padding Deck {nearLimitDecks.Count}" };
             nearLimitDecks.Add(padDeck);
-            var batch = Math.Clamp((DeckStore.MaxBackupBytes - currentBytes - 3_000) / sampleCardBytes, 1, 990);
+            padDecks.Add(padDeck);
+            var batch = Math.Clamp((DeckStore.MaxBackupBytes - currentBytes - 2_000) / sampleCardBytes, 1, 990);
             for (var c = 0; c < batch; c++)
             {
                 padDeck.Cards.Add(new DeckCard
@@ -133,43 +135,18 @@ public sealed class DeckEditorTests
             }
             if (batch == 1) break;
         }
-        var topDeck = new Deck { Name = "TopOff Deck" };
-        nearLimitDecks.Add(topDeck);
+        // Fine-tune existing padding cards' TypeLine (400 -> up to 500 chars) to hit MaxBackupBytes exactly.
         var finalSerialized = JsonSerializer.Serialize(nearLimitDecks, options);
-        var topIndex = 0;
-        while (DeckStore.MaxBackupBytes - System.Text.Encoding.UTF8.GetByteCount(finalSerialized) > 500)
+        foreach (var card in padDecks.SelectMany(deck => deck.Cards))
         {
-            var card = new DeckCard
-            {
-                Name = $"Top-{topIndex++:D4}",
-                Quantity = 1,
-                Details = new CardDetails { TypeLine = "" }
-            };
-            topDeck.Cards.Add(card);
-            var candidate = JsonSerializer.Serialize(nearLimitDecks, options);
-            if (System.Text.Encoding.UTF8.GetByteCount(candidate) > DeckStore.MaxBackupBytes)
-            {
-                topDeck.Cards.RemoveAt(topDeck.Cards.Count - 1);
-                break;
-            }
-            finalSerialized = candidate;
-            var remaining = DeckStore.MaxBackupBytes - System.Text.Encoding.UTF8.GetByteCount(finalSerialized);
-            if (remaining > 0)
-            {
-                card.Details.TypeLine = new string('L', Math.Min(remaining, 500));
-                finalSerialized = JsonSerializer.Serialize(nearLimitDecks, options);
-            }
-        }
-        // Extend the last card's TypeLine to land at the exact MaxBackupBytes boundary on both LF and CRLF platforms.
-        var lastTop = topDeck.Cards.LastOrDefault();
-        var exactGap = DeckStore.MaxBackupBytes - System.Text.Encoding.UTF8.GetByteCount(finalSerialized);
-        if (lastTop?.Details is not null && exactGap > 0 && (lastTop.Details.TypeLine?.Length ?? 0) + exactGap <= 500)
-        {
-            lastTop.Details.TypeLine = new string('L', (lastTop.Details.TypeLine?.Length ?? 0) + exactGap);
+            var gap = DeckStore.MaxBackupBytes - System.Text.Encoding.UTF8.GetByteCount(finalSerialized);
+            if (gap <= 0) break;
+            var add = Math.Min(gap, 500 - card.Details!.TypeLine!.Length);
+            if (add <= 0) continue;
+            card.Details.TypeLine += new string('L', add);
             finalSerialized = JsonSerializer.Serialize(nearLimitDecks, options);
         }
-        TestChecks.IsTrue(System.Text.Encoding.UTF8.GetByteCount(finalSerialized) <= DeckStore.MaxBackupBytes);
-        TestChecks.IsTrue(DeckStore.MaxBackupBytes - System.Text.Encoding.UTF8.GetByteCount(finalSerialized) <= 50);
+        TestChecks.AreEqual(DeckStore.MaxBackupBytes, System.Text.Encoding.UTF8.GetByteCount(finalSerialized));
 
         using var context = CreateContext(finalSerialized);
         var page = context.Render<Home>(p => p.Add(c => c.DeckId, target.Id));

@@ -904,9 +904,10 @@ test('iPhone WebKit Settings preserves decks on negative inputs and storage erro
     });
 
     // Cross-tab edit updates Settings before Share without needing an extra async load on click.
+    // Open a lightweight same-origin document in a second tab to trigger a real browser storage event without booting a second WASM instance.
     const otherTab = await context.newPage();
     try {
-      await openAppReady(otherTab);
+      await otherTab.goto('/manifest.webmanifest', { waitUntil: 'domcontentloaded' });
       await otherTab.evaluate(() => {
         const decks = JSON.parse(localStorage.getItem('spellbook.decks.v1') ?? '[]');
         decks.push({
@@ -935,8 +936,9 @@ test('iPhone WebKit Settings preserves decks on negative inputs and storage erro
 
     // Damaged storage: editor redirects to Settings without duplicated recovery controls;
     // Settings requires confirmation before restoring.
-    await openAppReady(page);
-    await page.getByRole('button', { name: 'Open deck Existing Deck' }).waitFor();
+    await page.getByRole('button', { name: 'Menu' }).click();
+    await page.getByRole('link', { name: 'Decks' }).click();
+    await page.getByRole('button', { name: 'Open deck Existing Deck' }).waitFor({ timeout: 30000 });
     await page.evaluate(() => localStorage.setItem('spellbook.decks.v1', '{damaged'));
     await page.getByRole('button', { name: 'Open deck Existing Deck' }).click();
     await page.getByRole('link', { name: 'Open Settings' }).waitFor({ timeout: 30000 });
