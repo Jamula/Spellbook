@@ -83,6 +83,7 @@ public sealed class HttpDeckProviderTransport(HttpClient httpClient, TimeProvide
 public sealed class ExternalDeckImportService
 {
     public const int MaxResponseBytes = 2_000_000;
+    public const int MaxStatusResponseBytes = 16_384;
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(10);
     public static readonly TimeSpan DefaultRateLimitCooldown = TimeSpan.FromSeconds(30);
     private static readonly HttpClient FallbackHttpClient = new();
@@ -104,16 +105,85 @@ public sealed class ExternalDeckImportService
     public static ExternalDeckImportService CreateDefault(HttpClient? httpClient = null) =>
         new(new HttpDeckProviderTransport(httpClient ?? FallbackHttpClient), []);
 
+    public static ExternalDeckImportService CreateWithPagesProxy(
+        HttpClient? httpClient,
+        Uri proxyOrigin,
+        IEnumerable<DeckProviderKind>? enabledProviders = null,
+        TimeProvider? timeProvider = null)
+    {
+        var enabledSet = enabledProviders is null
+            ? new HashSet<DeckProviderKind>()
+            : new HashSet<DeckProviderKind>(enabledProviders);
+        var proxyAdapters = DeckProviderUrlParser.DefaultProviders
+            .Select(descriptor => (IDeckProviderAdapter)new PagesProxyDeckProviderAdapter(
+                descriptor.Kind,
+                proxyOrigin,
+                enabledSet.Contains(descriptor.Kind)))
+            .ToArray();
+        return new ExternalDeckImportService(
+            new HttpDeckProviderTransport(httpClient ?? FallbackHttpClient, timeProvider),
+            proxyAdapters,
+            timeProvider);
+    }
+
+    public async Task<IReadOnlySet<DeckProviderKind>> RefreshProxyAvailabilityAsync(
+        Uri proxyOrigin,
+        CancellationToken cancellationToken = default)
+    {
+        var empty = new HashSet<DeckProviderKind>();
+        if (!PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(proxyOrigin))
+        {
+            DisableProxyAdapters();
+            return empty;
+        }
+
+        var statusEndpoint = new Uri(proxyOrigin, PagesProxyDeckProviderAdapter.ProxyPath);
+        DeckProviderHttpResponse response;
+        try
+        {
+            response = await transport.GetAsync(statusEndpoint, MaxStatusResponseBytes, DefaultTimeout, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException)
+        {
+            DisableProxyAdapters();
+            return empty;
+        }
+
+        if (response.StatusCode != 200 || response.Truncated)
+        {
+            DisableProxyAdapters();
+            return empty;
+        }
+
+        var enabled = PagesProxyDeckProviderAdapter.ParseProxyAvailability(response.Body ?? string.Empty);
+        foreach (var descriptor in DeckProviderUrlParser.DefaultProviders)
+        {
+            adapters[descriptor.Kind] = new PagesProxyDeckProviderAdapter(
+                descriptor.Kind,
+                proxyOrigin,
+                enabled.Contains(descriptor.Kind));
+        }
+
+        return enabled;
+    }
+
     public IReadOnlyList<DeckProviderDescriptor> GetProviders() =>
         DeckProviderUrlParser.DefaultProviders
             .Select(descriptor =>
             {
                 if (adapters.TryGetValue(descriptor.Kind, out var adapter) && adapter.IsEnabled)
                 {
+                    var summary = adapter is PagesProxyDeckProviderAdapter
+                        ? $"Read-only public deck import is enabled via the Spellbook Pages proxy for {descriptor.DisplayName}. Spellbook previews cards before saving and never requests credentials."
+                        : $"Read-only public deck import is enabled for {descriptor.DisplayName}. Spellbook previews cards before saving and never requests credentials.";
                     return descriptor with
                     {
                         IsDirectImportAvailable = true,
-                        AvailabilitySummary = $"Read-only public deck import is enabled for {descriptor.DisplayName}. Spellbook previews cards before saving and never requests credentials."
+                        AvailabilitySummary = summary
                     };
                 }
 
@@ -248,4 +318,15 @@ public sealed class ExternalDeckImportService
         string message,
         TimeSpan? retryAfter = null) =>
         new(null, kind, message, retryAfter);
+
+    private void DisableProxyAdapters()
+    {
+        foreach (var key in adapters
+            .Where(pair => pair.Value is PagesProxyDeckProviderAdapter)
+            .Select(pair => pair.Key)
+            .ToList())
+        {
+            adapters.Remove(key);
+        }
+    }
 }
