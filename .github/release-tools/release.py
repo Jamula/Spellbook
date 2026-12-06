@@ -7,6 +7,12 @@ import stat
 import zipfile
 from pathlib import Path, PurePosixPath
 
+SHA_RE = r"[a-f0-9]{40}"
+SHA256_RE = r"[a-f0-9]{64}"
+APP_VERSION_RE = r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+RELEASE_VERSION_RE = rf"v{APP_VERSION_RE}(-rc\.[1-9]\d*)?"
+FUNCTION_EXTENSIONS = (".js", ".mjs", ".cjs", ".ts")
+
 
 def require(condition, message):
     if not condition:
@@ -18,28 +24,120 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def package(site, output, commit, run_id, app_version):
+def _validate_archive_path(filename):
+    require(isinstance(filename, str) and filename != "", "Unsafe archive path")
+    require("\\" not in filename and not filename.endswith("/"), "Unsafe archive path")
+    p = PurePosixPath(filename)
+    require(
+        not p.is_absolute()
+        and ".." not in p.parts
+        and "." not in p.parts
+        and p.as_posix() == filename
+        and (not p.parts or ":" not in p.parts[0]),
+        "Unsafe archive path",
+    )
+
+
+def _is_routable_function_path(arcname):
+    parts = PurePosixPath(arcname).parts
+    return (
+        len(parts) >= 2
+        and parts[0] == "functions"
+        and arcname.endswith(FUNCTION_EXTENSIONS)
+        and not any(part.startswith("_") for part in parts[1:])
+    )
+
+
+def _collect_files(directory, prefix=None):
+    directory = Path(directory)
+    require(directory.is_dir() and not directory.is_symlink(), f"Expected directory: {directory}")
+    entries = list(directory.rglob("*"))
+    require(not any(p.is_symlink() for p in entries), "Symlinks are forbidden")
+    files = sorted(p for p in entries if p.is_file())
+    collected = []
+    for p in files:
+        rel = p.relative_to(directory).as_posix()
+        arcname = f"{prefix}/{rel}" if prefix else rel
+        _validate_archive_path(arcname)
+        collected.append((p, arcname))
+    return collected
+
+
+def package(site, output, commit, run_id, app_version, functions=None):
     site, output = Path(site), Path(output)
-    require(re.fullmatch(r"[a-f0-9]{40}", commit), "Expected full commit SHA")
+    require(re.fullmatch(SHA_RE, commit), "Expected full commit SHA")
     require(str(run_id).isdigit(), "Expected numeric CI run ID")
-    require(re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", app_version), "Expected app MAJOR.MINOR.PATCH version")
+    require(re.fullmatch(APP_VERSION_RE, app_version), "Expected app MAJOR.MINOR.PATCH version")
+    require(site.is_dir() and not site.is_symlink(), "Missing site directory")
     require((site / "index.html").is_file(), "Missing index.html")
     require((site / "_framework/blazor.webassembly.js").is_file(), "Missing Blazor runtime")
-    files = sorted(p for p in site.rglob("*") if p.is_file())
-    require(not any(p.is_symlink() for p in site.rglob("*")), "Symlinks are forbidden")
-    manifest = {"schema": 1, "commit": commit, "run_id": str(run_id), "app_version": app_version,
-                "files": {p.relative_to(site).as_posix(): sha256(p) for p in files}}
-    require("release-manifest.json" not in manifest["files"], "Reserved manifest filename")
-    output.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(output / "spellbook-site.zip", "w", zipfile.ZIP_DEFLATED) as archive:
-        for p in files:
-            archive.write(p, p.relative_to(site).as_posix())
-        archive.writestr("release-manifest.json", json.dumps(manifest, sort_keys=True, indent=2))
+
+    if functions is None:
+        site_files = _collect_files(site)
+        manifest = {
+            "schema": 1,
+            "commit": commit,
+            "run_id": str(run_id),
+            "app_version": app_version,
+            "files": {arcname: sha256(p) for p, arcname in site_files},
+        }
+        require("release-manifest.json" not in manifest["files"], "Reserved manifest filename")
+        manifest_text = json.dumps(manifest, sort_keys=True, indent=2)
+        output.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(output / "spellbook-site.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+            for p, arcname in site_files:
+                archive.write(p, arcname)
+            archive.writestr("release-manifest.json", manifest_text)
+    else:
+        functions = Path(functions)
+        require(functions.is_dir() and not functions.is_symlink(), "Missing functions directory")
+        site_resolved, functions_resolved = site.resolve(), functions.resolve()
+        require(
+            not functions_resolved.is_relative_to(site_resolved)
+            and not site_resolved.is_relative_to(functions_resolved),
+            "Site and functions directories must be separate",
+        )
+        site_files = _collect_files(site, prefix="site")
+        function_files = _collect_files(functions, prefix="functions")
+        require(len(function_files) > 0, "Pages Functions directory is empty")
+        require(
+            any(
+                _is_routable_function_path(arcname) and p.stat().st_size > 0 and bool(p.read_bytes().strip())
+                for p, arcname in function_files
+            ),
+            "Missing non-empty routable Pages Function handler",
+        )
+        site_digests = {arcname: sha256(p) for p, arcname in site_files}
+        function_digests = {arcname: sha256(p) for p, arcname in function_files}
+        require("site/release-manifest.json" not in site_digests, "Reserved manifest filename")
+        require(
+            not any(k == "site/_worker.js" or k.startswith("site/_worker.js/") for k in site_digests),
+            "site/_worker.js conflicts with Pages Functions",
+        )
+        manifest = {
+            "schema": 2,
+            "commit": commit,
+            "run_id": str(run_id),
+            "app_version": app_version,
+            "files": site_digests,
+            "functions": function_digests,
+        }
+        manifest_text = json.dumps(manifest, sort_keys=True, indent=2)
+        output.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(output / "spellbook-site.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+            for p, arcname in site_files:
+                archive.write(p, arcname)
+            for p, arcname in function_files:
+                archive.write(p, arcname)
+            archive.writestr("release-manifest.json", manifest_text)
+            archive.writestr("site/release-manifest.json", manifest_text)
+
     digest = sha256(output / "spellbook-site.zip")
     (output / "SHA256SUMS").write_text(f"{digest}  spellbook-site.zip\n")
 
 
-def verify(archive_path, expected_sha, expected_digest=None, destination=None, version=None):
+def verify(archive_path, expected_sha, expected_digest=None, destination=None, version=None, require_functions=False):
+    require(isinstance(expected_sha, str) and re.fullmatch(SHA_RE, expected_sha), "Expected full commit SHA")
     if expected_digest:
         require(sha256(archive_path) == expected_digest.removeprefix("sha256:"), "Archive checksum mismatch")
     with zipfile.ZipFile(archive_path) as archive:
@@ -48,24 +146,83 @@ def verify(archive_path, expected_sha, expected_digest=None, destination=None, v
         require(len(names) < 10000 and sum(i.file_size for i in archive.infolist()) < 500_000_000,
                 "Archive exceeds static site limits")
         for info in archive.infolist():
-            p = PurePosixPath(info.filename)
-            require(not p.is_absolute() and ".." not in p.parts and "\\" not in info.filename,
-                    "Unsafe archive path")
+            _validate_archive_path(info.filename)
             require(stat.S_IFMT(info.external_attr >> 16) != stat.S_IFLNK, "Archive symlink")
-        manifest = json.loads(archive.read("release-manifest.json"))
-        require(manifest["schema"] == 1 and manifest["commit"] == expected_sha, "Manifest commit/schema mismatch")
-        require(str(manifest["run_id"]).isdigit(), "Missing source CI run")
-        require(re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", manifest["app_version"]), "Missing app version")
+        require("release-manifest.json" in names, "Missing release-manifest.json")
+        manifest_raw = archive.read("release-manifest.json")
+        manifest = json.loads(manifest_raw)
+        require(isinstance(manifest, dict), "Invalid manifest")
+        schema = manifest.get("schema")
+        require(type(schema) is int and schema in {1, 2}, "Manifest commit/schema mismatch")
+        if require_functions:
+            require(schema == 2, "Release archive must include packaged Pages Functions (schema 2)")
+        require(manifest.get("commit") == expected_sha, "Manifest commit/schema mismatch")
+        require(str(manifest.get("run_id", "")).isdigit(), "Missing source CI run")
+        require(isinstance(manifest.get("app_version"), str) and re.fullmatch(APP_VERSION_RE, manifest["app_version"]),
+                "Missing app version")
         if version:
-            require(re.fullmatch(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-rc\.[1-9]\d*)?", version), "Invalid release version")
-            require(version.removeprefix("v").split("-rc.")[0] == manifest["app_version"], "Release tag must match compiled app version")
-        require(set(names) == set(manifest["files"]) | {"release-manifest.json"}, "Untracked/missing files")
-        require({"index.html", "_framework/blazor.webassembly.js"} <= set(manifest["files"]), "Missing app entry points")
-        for name, digest in manifest["files"].items():
-            require(hashlib.sha256(archive.read(name)).hexdigest() == digest, f"File checksum mismatch: {name}")
+            require(re.fullmatch(RELEASE_VERSION_RE, version), "Invalid release version")
+            require(version.removeprefix("v").split("-rc.")[0] == manifest["app_version"],
+                    "Release tag must match compiled app version")
+
+        files = manifest.get("files")
+        require(
+            isinstance(files, dict)
+            and all(isinstance(k, str) and isinstance(v, str) and re.fullmatch(SHA256_RE, v) for k, v in files.items()),
+            "Invalid manifest file digests",
+        )
+
+        if schema == 1:
+            require("functions" not in manifest, "Unexpected functions in schema 1 manifest")
+            require(set(names) == set(files) | {"release-manifest.json"}, "Untracked/missing files")
+            require({"index.html", "_framework/blazor.webassembly.js"} <= set(files), "Missing app entry points")
+            tracked = files
+        else:
+            functions = manifest.get("functions")
+            require(
+                isinstance(functions, dict)
+                and len(functions) > 0
+                and all(isinstance(k, str) and isinstance(v, str) and re.fullmatch(SHA256_RE, v) for k, v in functions.items()),
+                "Missing or invalid Pages Functions manifest",
+            )
+            require(
+                all(k.startswith("site/") and k != "site/release-manifest.json" for k in files),
+                "Invalid static site path in manifest",
+            )
+            require(
+                not any(k == "site/_worker.js" or k.startswith("site/_worker.js/") for k in files),
+                "site/_worker.js conflicts with Pages Functions",
+            )
+            require(all(k.startswith("functions/") for k in functions), "Invalid Pages Functions path in manifest")
+            require(
+                any(_is_routable_function_path(k) for k in functions),
+                "Missing non-empty routable Pages Function handler",
+            )
+            require(
+                {"site/index.html", "site/_framework/blazor.webassembly.js"} <= set(files),
+                "Missing app entry points",
+            )
+            require("site/release-manifest.json" in names, "Missing site/release-manifest.json")
+            require(archive.read("site/release-manifest.json") == manifest_raw, "Site manifest copy mismatch")
+            expected_names = set(files) | set(functions) | {"release-manifest.json", "site/release-manifest.json"}
+            require(set(names) == expected_names, "Untracked/missing files")
+            tracked = {**files, **functions}
+
+        has_routable_function = False
+        for name, digest in tracked.items():
+            data = archive.read(name)
+            require(hashlib.sha256(data).hexdigest() == digest, f"File checksum mismatch: {name}")
+            if schema == 2 and _is_routable_function_path(name) and len(data) > 0 and bool(data.strip()):
+                has_routable_function = True
+        if schema == 2:
+            require(has_routable_function, "Missing non-empty routable Pages Function handler")
         if destination:
             destination = Path(destination)
             require(not destination.exists(), "Extraction destination must be new")
+            dest_resolved = destination.resolve()
+            for name in names:
+                target = (destination / name).resolve()
+                require(target.is_relative_to(dest_resolved), "Unsafe extraction target")
             archive.extractall(destination)
     return manifest
 
@@ -125,10 +282,12 @@ def main():
     p = sub.add_parser("package")
     for name in ("site", "output", "commit", "run_id", "app_version"):
         p.add_argument(name)
+    p.add_argument("--functions")
     p = sub.add_parser("verify")
     p.add_argument("archive"); p.add_argument("commit")
     p.add_argument("--digest"); p.add_argument("--destination")
     p.add_argument("--version")
+    p.add_argument("--require-functions", action="store_true")
     p = sub.add_parser("candidate")
     p.add_argument("run"); p.add_argument("checks"); p.add_argument("version")
     p = sub.add_parser("environment")
@@ -138,7 +297,14 @@ def main():
     if command == "package":
         package(**args)
     elif command == "verify":
-        print(json.dumps(verify(args["archive"], args["commit"], args["digest"], args["destination"], args["version"])))
+        print(json.dumps(verify(
+            args["archive"],
+            args["commit"],
+            args["digest"],
+            args["destination"],
+            args["version"],
+            args["require_functions"],
+        )))
     elif command == "candidate":
         print(candidate(json.loads(Path(args["run"]).read_text()), json.loads(Path(args["checks"]).read_text()), args["version"]))
     elif command == "environment":

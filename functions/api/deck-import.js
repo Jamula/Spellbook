@@ -2,8 +2,7 @@
 // Fail-closed by default: requires explicit provider approval and server-only
 // MOXFIELD_APPROVED_USER_AGENT + DECK_PROXY_MOXFIELD_ENABLED=true environment variables.
 // Never expose approved User-Agent strings or secrets to browser code.
-// Note: isolateRateLimiter applies per Cloudflare isolate (not globally across isolates),
-// and static-only release promotion does not bundle functions/ until release packaging is updated.
+// Note: isolateRateLimiter applies per Cloudflare isolate (not globally across isolates).
 
 import {
   createRateLimiter,
