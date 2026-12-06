@@ -346,22 +346,39 @@ test('loader awaits onload before reporting active, cleans up on offline/ad-bloc
   assert.equal(env.dom.appended.length, 1);
   assert.equal(env.api.track('page_view'), true);
 
-  // Scenario B: active stays false while script is still in flight; revoking mid-flight cancels activation.
+  // Scenario B: active stays false while script is still in flight; revoking mid-flight cancels activation,
+  // and overlapping setConsent(true) -> revoke() -> setConsent(true) keeps the newer load active even when
+  // the cancelled first continuation resumes and the stale first onload arrives late.
   const pendingEnv = browser({ withDom: true, scriptOutcome: 'manual' });
   await pendingEnv.api.configure('G-ABC1234567', true);
-  const optInPromise = pendingEnv.api.setConsent(true, false);
+  const firstPending = pendingEnv.api.setConsent(true, false);
   assert.equal(pendingEnv.dom.appended.length, 1);
   assert.equal(pendingEnv.api.read().active, false);
   assert.equal(pendingEnv.api.track('page_view'), false);
 
-  const scriptEl = pendingEnv.dom.appended[0];
+  const firstScript = pendingEnv.dom.appended[0];
   assert.equal(pendingEnv.api.revoke(), true);
-  assert.equal(await optInPromise, false);
-  assert.equal(pendingEnv.dom.appended.length, 0);
-  // Stale onload arriving after revocation must not re-enable GA4.
-  scriptEl.onload();
-  assert.equal(pendingEnv.api.read().active, false);
-  assert.equal(pendingEnv.api.track('page_view'), false);
+  // Start a newer opt-in synchronously before firstPending's continuation has resumed.
+  const secondPending = pendingEnv.api.setConsent(true, false);
+  assert.equal(pendingEnv.dom.appended.length, 1);
+  const secondScript = pendingEnv.dom.appended[0];
+  assert.notEqual(secondScript, firstScript);
+
+  // First cancelled opt-in settles false without overwriting the newer opt-in's storage/state.
+  assert.equal(await firstPending, false);
+  assert.equal(pendingEnv.api.read().usage, true);
+  assert.equal(pendingEnv.dom.appended.length, 1);
+
+  // Complete load B, then fire load A's stale onload late: load B must remain active and untouched.
+  secondScript.onload();
+  assert.equal(await secondPending, true);
+  assert.equal(pendingEnv.api.read().active, true);
+
+  firstScript.onload();
+  assert.equal(pendingEnv.window['ga-disable-G-ABC1234567'], false);
+  assert.equal(pendingEnv.dom.appended.length, 1);
+  assert.equal(pendingEnv.api.read().active, true);
+  assert.equal(pendingEnv.api.track('page_view'), true);
 });
 
 test('revoking consent or clearing storage propagates immediately across other open tabs', async () => {

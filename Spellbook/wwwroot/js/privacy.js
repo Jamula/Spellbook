@@ -17,6 +17,7 @@ window.spellbookPrivacy = (() => {
   let pendingResolve = null;
   let pendingTimer = null;
   let loadGeneration = 0;
+  let consentVersion = 0;
   let previouslyDisabled = false;
   let nextSubscriptionId = 1;
   const subscribers = new Map();
@@ -68,7 +69,12 @@ window.spellbookPrivacy = (() => {
   }
 
   function syncFromStorage() {
+    const prevUsage = choice.usage;
+    const prevDecided = choice.decided;
     readFromStorage();
+    if (choice.usage !== prevUsage || choice.decided !== prevDecided) {
+      consentVersion++;
+    }
     if (!choice.usage && (ga4Active || loadedId !== null || loadingId !== null)) {
       disableGa4();
     }
@@ -258,6 +264,8 @@ window.spellbookPrivacy = (() => {
       pendingLoad = new Promise(resolve => {
         pendingResolve = resolve;
         script.onload = () => {
+          // Ignore callbacks from cancelled/superseded loads so a late onload never disables a newer loader.
+          if (generation !== loadGeneration) return;
           syncFromStorage();
           if (generation !== loadGeneration || !choice.usage || measurementId !== targetId) {
             disableGa4();
@@ -311,6 +319,7 @@ window.spellbookPrivacy = (() => {
   }
 
   async function setConsent(usage, _recordings) {
+    const opVersion = ++consentVersion;
     const allowUsage = usage === true;
     if (allowUsage && !measurementId) {
       choice = { usage: false, recordings: false, decided: choice.decided };
@@ -325,6 +334,7 @@ window.spellbookPrivacy = (() => {
       unsavedChoice = false;
       if (allowUsage) {
         const enabled = await enableGa4();
+        if (opVersion !== consentVersion) return false;
         if (!enabled && choice.usage) {
           // Loader failed offline or was blocked; revert to undecided so UI stays accurate and retries remain possible.
           choice = { usage: false, recordings: false, decided: false };
@@ -335,6 +345,7 @@ window.spellbookPrivacy = (() => {
       disableGa4();
       return true;
     } catch {
+      if (opVersion !== consentVersion) return false;
       if (allowUsage) {
         // Fail closed on opt-in when preference storage cannot be persisted.
         choice = { usage: false, recordings: false, decided: false };
@@ -350,6 +361,7 @@ window.spellbookPrivacy = (() => {
   }
 
   function revoke() {
+    consentVersion++;
     choice = { usage: false, recordings: false, decided: true };
     disableGa4();
     try {

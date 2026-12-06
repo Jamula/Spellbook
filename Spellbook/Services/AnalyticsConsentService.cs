@@ -8,6 +8,7 @@ public sealed class AnalyticsConsentService : IAsyncDisposable
     private readonly AnalyticsConfiguration configuration;
     private DotNetObjectReference<AnalyticsConsentService>? selfReference;
     private int subscriptionId;
+    private long operationVersion;
 
     public AnalyticsConsentService(IJSRuntime js, AnalyticsConfiguration? configuration = null)
     {
@@ -33,17 +34,26 @@ public sealed class AnalyticsConsentService : IAsyncDisposable
 
     public async Task<AnalyticsConsentState> InitializeAsync()
     {
+        var version = operationVersion;
         try
         {
             var reported = await js.InvokeAsync<AnalyticsConsentState?>(
                 "spellbookPrivacy.configure",
                 configuration.Ga4MeasurementId,
                 configuration.EnhancedMeasurementDisabledConfirmed);
+            if (version != operationVersion)
+                return CurrentState;
+
             CurrentState = NormalizeState(reported);
             await EnsureSubscribedAsync();
+            if (version != operationVersion)
+                return CurrentState;
         }
         catch (JSException)
         {
+            if (version != operationVersion)
+                return CurrentState;
+
             CurrentState = new AnalyticsConsentState(Configured: IsGa4Configured);
         }
 
@@ -55,6 +65,7 @@ public sealed class AnalyticsConsentService : IAsyncDisposable
     [JSInvokable]
     public void OnConsentStateChanged(AnalyticsConsentState? reported)
     {
+        operationVersion++;
         CurrentState = NormalizeState(reported);
         IsInitialized = true;
         NotifyStateChanged();
@@ -62,6 +73,7 @@ public sealed class AnalyticsConsentService : IAsyncDisposable
 
     public async Task<AnalyticsConsentUpdateResult> OptInUsageAsync()
     {
+        var version = ++operationVersion;
         if (!IsGa4Configured)
         {
             CurrentState = new AnalyticsConsentState(Decided: CurrentState.Decided, Configured: false);
@@ -76,9 +88,21 @@ public sealed class AnalyticsConsentService : IAsyncDisposable
                 "spellbookPrivacy.configure",
                 configuration.Ga4MeasurementId,
                 configuration.EnhancedMeasurementDisabledConfirmed);
+            if (version != operationVersion)
+                return new AnalyticsConsentUpdateResult(Saved: false, State: CurrentState);
+
             await EnsureSubscribedAsync();
+            if (version != operationVersion)
+                return new AnalyticsConsentUpdateResult(Saved: false, State: CurrentState);
+
             var saved = await js.InvokeAsync<bool>("spellbookPrivacy.setConsent", true, false);
+            if (version != operationVersion)
+                return new AnalyticsConsentUpdateResult(Saved: false, State: CurrentState);
+
             var reported = await js.InvokeAsync<AnalyticsConsentState?>("spellbookPrivacy.read");
+            if (version != operationVersion)
+                return new AnalyticsConsentUpdateResult(Saved: false, State: CurrentState);
+
             CurrentState = NormalizeState(reported);
             IsInitialized = true;
             NotifyStateChanged();
@@ -90,6 +114,9 @@ public sealed class AnalyticsConsentService : IAsyncDisposable
         }
         catch (JSException)
         {
+            if (version != operationVersion)
+                return new AnalyticsConsentUpdateResult(Saved: false, State: CurrentState);
+
             CurrentState = new AnalyticsConsentState(Configured: IsGa4Configured);
             NotifyStateChanged();
             return new AnalyticsConsentUpdateResult(Saved: false, State: CurrentState, Unavailable: true);
@@ -98,9 +125,13 @@ public sealed class AnalyticsConsentService : IAsyncDisposable
 
     public async Task<AnalyticsConsentUpdateResult> DeclineOrRevokeAsync()
     {
+        var version = ++operationVersion;
         try
         {
             var saved = await js.InvokeAsync<bool>("spellbookPrivacy.revoke");
+            if (version != operationVersion)
+                return new AnalyticsConsentUpdateResult(Saved: false, State: CurrentState);
+
             CurrentState = new AnalyticsConsentState(
                 Usage: false,
                 Recordings: false,
@@ -113,6 +144,9 @@ public sealed class AnalyticsConsentService : IAsyncDisposable
         }
         catch (JSException)
         {
+            if (version != operationVersion)
+                return new AnalyticsConsentUpdateResult(Saved: false, State: CurrentState);
+
             CurrentState = new AnalyticsConsentState(
                 Usage: false,
                 Recordings: false,

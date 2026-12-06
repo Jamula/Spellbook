@@ -218,6 +218,51 @@ public sealed class AnalyticsConsentServiceTests
     }
 
     [TestMethod]
+    public async Task OverlappingAllowAllowKeepOffCannotReEnableAnalyticsOrEmitPageView()
+    {
+        using var context = new BunitContext();
+        var configureSetup = context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true);
+        configureSetup.SetResult(new AnalyticsConsentState(Usage: false, Recordings: false, Decided: false, Configured: true, Active: false));
+        context.JSInterop.Setup<int>("spellbookPrivacy.subscribe", _ => true).SetResult(1);
+        context.JSInterop.SetupVoid("spellbookPrivacy.unsubscribe", _ => true).SetVoidResult();
+        var setConsentSetup = context.JSInterop.Setup<bool>("spellbookPrivacy.setConsent", true, false);
+        context.JSInterop.Setup<bool>("spellbookPrivacy.revoke").SetResult(true);
+
+        var service = new AnalyticsConsentService(
+            context.JSInterop.JSRuntime,
+            new AnalyticsConfiguration("G-ABC1234567", enhancedMeasurementDisabledConfirmed: true));
+
+        // Allow #1 starts and suspends inside setConsent(true, false) while script loads.
+        var allow1 = service.OptInUsageAsync();
+
+        // Allow #2 starts and suspends inside configure() awaiting the in-flight load.
+        var deferredConfigure = context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true);
+        var allow2 = service.OptInUsageAsync();
+
+        // User clicks Keep off before either opt-in completes.
+        var declineResult = await service.DeclineOrRevokeAsync();
+        TestChecks.IsTrue(declineResult.Saved);
+        TestChecks.IsFalse(service.CurrentState.Usage);
+        TestChecks.IsFalse(service.CurrentState.Active);
+        TestChecks.IsTrue(service.CurrentState.Decided);
+
+        // Release both stale opt-ins; neither may call setConsent again, overwrite refusal, or emit page_view.
+        setConsentSetup.SetResult(false);
+        deferredConfigure.SetResult(new AnalyticsConsentState(Usage: false, Recordings: false, Decided: true, Configured: true, Active: false));
+
+        var allow1Result = await allow1;
+        var allow2Result = await allow2;
+        TestChecks.IsFalse(allow1Result.Saved);
+        TestChecks.IsFalse(allow2Result.Saved);
+        TestChecks.IsFalse(service.CurrentState.Usage);
+        TestChecks.IsFalse(service.CurrentState.Active);
+        TestChecks.IsTrue(service.CurrentState.Decided);
+        TestChecks.Single(context.JSInterop.Invocations["spellbookPrivacy.setConsent"]);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookPrivacy.track"]);
+        await service.DisposeAsync();
+    }
+
+    [TestMethod]
     public async Task AppFlowsTrackOnlyAllowlistedEventNamesWithZeroUserPayloadWhenOptedIn()
     {
         using var context = new BunitContext();
