@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { webkit, devices } from 'playwright';
 
 const origin = process.env.SPELLBOOK_TEST_ORIGIN ?? 'http://127.0.0.1:4173';
+const appOrigin = new URL(origin).origin;
 const sampleCardImagePng = readFileSync('Spellbook/wwwroot/icons/spellbook-192.png');
 const browser = await webkit.launch({ headless: true });
 after(async () => browser.close());
@@ -430,6 +431,9 @@ for (const profile of [
       await page.route('https://**/*', route => {
         const request = route.request();
         const url = request.url();
+        if (new URL(url).origin === appOrigin) {
+          return route.continue();
+        }
         if (request.method() === 'GET' && url === 'https://cards.scryfall.io/small/front/a/b/avacyn.jpg') {
           return route.fulfill({
             status: 200,
