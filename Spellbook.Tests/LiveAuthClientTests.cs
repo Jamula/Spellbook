@@ -41,6 +41,17 @@ public sealed class LiveAuthClientTests
         return $"{encodedHeader}.{encodedPayload}.{signature}";
     }
 
+    private static HttpResponseMessage CreateResponse(HttpStatusCode status, string? body = null, string mediaType = "application/json") =>
+        body is null
+            ? new HttpResponseMessage(status)
+            : new HttpResponseMessage(status)
+            {
+                Content = new StringContent(body, Encoding.UTF8, mediaType)
+            };
+
+    private static HttpResponseMessage CreateStreamResponse(HttpStatusCode status, Stream stream) =>
+        new(status) { Content = new StreamContent(stream) };
+
     private static string CreateValidTokenResponseJson(
         string nonce,
         DateTimeOffset now,
@@ -147,20 +158,10 @@ public sealed class LiveAuthClientTests
 
         foreach (var handler in new Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>[]
         {
-            (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound)),
-            (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)),
-            (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(new string('x', AuthConfigClient.MaxResponseBytes + 1))
-            }),
-            (_, _) =>
-            {
-                var response = new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StreamContent(new UnboundedLengthStream(new byte[AuthConfigClient.MaxResponseBytes + 32]))
-                };
-                return Task.FromResult(response);
-            },
+            (_, _) => Task.FromResult(CreateResponse(HttpStatusCode.NotFound)),
+            (_, _) => Task.FromResult(CreateResponse(HttpStatusCode.ServiceUnavailable)),
+            (_, _) => Task.FromResult(CreateResponse(HttpStatusCode.OK, new string('x', AuthConfigClient.MaxResponseBytes + 1), "text/plain")),
+            (_, _) => Task.FromResult(CreateStreamResponse(HttpStatusCode.OK, new UnboundedLengthStream(new byte[AuthConfigClient.MaxResponseBytes + 32]))),
             (_, _) => Task.FromException<HttpResponseMessage>(new HttpRequestException("offline")),
             (_, _) => Task.FromException<HttpResponseMessage>(new TaskCanceledException("timeout"))
         })
@@ -181,10 +182,7 @@ public sealed class LiveAuthClientTests
                 cts.Cancel();
                 return Task.FromCanceled<HttpResponseMessage>(ct);
             }
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(enabledJson, Encoding.UTF8, "application/json")
-            });
+            return Task.FromResult(CreateResponse(HttpStatusCode.OK, enabledJson));
         })) { BaseAddress = AppOrigin });
 
         var boundary = new AccountSessionBoundary();
@@ -231,10 +229,7 @@ public sealed class LiveAuthClientTests
             capturedUri = req.RequestUri;
             capturedForm = await req.Content!.ReadAsStringAsync(ct);
             var json = CreateValidTokenResponseJson(callback.Nonce!, BaseTime, nickname: "Alice_MTG");
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(json, Encoding.UTF8, "application/json")
-            };
+            return CreateResponse(HttpStatusCode.OK, json);
         });
 
         var client = new OidcTokenClient(new HttpClient(handler), new FixedTimeProvider(BaseTime));
@@ -274,10 +269,7 @@ public sealed class LiveAuthClientTests
         })
         {
             var errClient = new OidcTokenClient(new HttpClient(new StubHandler((_, _) =>
-                Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
-                {
-                    Content = new StringContent(body, Encoding.UTF8, "application/json")
-                }))), new FixedTimeProvider(BaseTime));
+                Task.FromResult(CreateResponse(HttpStatusCode.BadRequest, body)))), new FixedTimeProvider(BaseTime));
             var errResult = await errClient.ExchangeCodeAsync(config, callback);
             TestChecks.IsFalse(errResult.Succeeded);
             TestChecks.AreEqual(expectedCode, errResult.ErrorCode);
@@ -286,17 +278,11 @@ public sealed class LiveAuthClientTests
 
         // Oversized responses, network errors, timeout, and caller cancellation.
         var bigHeaderClient = new OidcTokenClient(new HttpClient(new StubHandler((_, _) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(new string('a', OidcTokenClient.MaxTokenResponseBytes + 1))
-            }))), new FixedTimeProvider(BaseTime));
+            Task.FromResult(CreateResponse(HttpStatusCode.OK, new string('a', OidcTokenClient.MaxTokenResponseBytes + 1), "text/plain")))), new FixedTimeProvider(BaseTime));
         TestChecks.AreEqual("invalid_response", (await bigHeaderClient.ExchangeCodeAsync(config, callback)).ErrorCode);
 
         var bigStreamClient = new OidcTokenClient(new HttpClient(new StubHandler((_, _) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StreamContent(new UnboundedLengthStream(new byte[OidcTokenClient.MaxTokenResponseBytes + 16]))
-            }))), new FixedTimeProvider(BaseTime));
+            Task.FromResult(CreateStreamResponse(HttpStatusCode.OK, new UnboundedLengthStream(new byte[OidcTokenClient.MaxTokenResponseBytes + 16]))))), new FixedTimeProvider(BaseTime));
         TestChecks.AreEqual("invalid_response", (await bigStreamClient.ExchangeCodeAsync(config, callback)).ErrorCode);
 
         var offlineClient = new OidcTokenClient(new HttpClient(new StubHandler((_, _) =>
@@ -442,25 +428,12 @@ public sealed class LiveAuthClientTests
         var httpClient = new HttpClient(new StubHandler((req, _) =>
         {
             if (req.RequestUri!.AbsolutePath == AuthConfigClient.ConfigPath)
-            {
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent(configJson, Encoding.UTF8, "application/json")
-                });
-            }
+                return Task.FromResult(CreateResponse(HttpStatusCode.OK, configJson));
 
             if (req.RequestUri.AbsoluteUri == $"{Authority}/oauth/token")
-            {
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent(
-                        CreateValidTokenResponseJson(issuedNonce!, BaseTime, nickname: "Liliana"),
-                        Encoding.UTF8,
-                        "application/json")
-                });
-            }
+                return Task.FromResult(CreateResponse(HttpStatusCode.OK, CreateValidTokenResponseJson(issuedNonce!, BaseTime, nickname: "Liliana")));
 
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            return Task.FromResult(CreateResponse(HttpStatusCode.NotFound));
         })) { BaseAddress = AppOrigin };
 
         context.Services.AddSingleton(boundary);
@@ -533,15 +506,33 @@ public sealed class LiveAuthClientTests
         using (var ctx = new BunitContext())
         {
             var disabledHttp = new HttpClient(new StubHandler((_, _) =>
-                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent("""{"enabled":false}""", Encoding.UTF8, "application/json")
-                }))) { BaseAddress = AppOrigin };
+                Task.FromResult(CreateResponse(HttpStatusCode.OK, """{"enabled":false}""")))) { BaseAddress = AppOrigin };
             ctx.Services.AddSingleton(new AccountSessionBoundary());
             ctx.Services.AddSingleton(new AuthConfigClient(disabledHttp, AppOrigin));
             ctx.Services.AddSingleton(new OidcTokenClient(disabledHttp));
             var page = ctx.Render<LoginCallback>();
             TestChecks.Contains("not configured", page.Find("[role=alert]").TextContent);
+        }
+
+        // Denied browser sessionStorage throws JSException during callback validation and shows recovery UI without token exchange.
+        using (var ctx = new BunitContext())
+        {
+            var clock = new FixedTimeProvider(BaseTime);
+            var tokenCalled = false;
+            var boundary = new AccountSessionBoundary(CreateConfig(), clock, transactionStore: new ThrowingTransactionStore());
+            var tokenHttp = new HttpClient(new StubHandler((_, _) =>
+            {
+                tokenCalled = true;
+                return Task.FromResult(CreateResponse(HttpStatusCode.OK, "{}"));
+            })) { BaseAddress = AppOrigin };
+
+            ctx.Services.AddSingleton(boundary);
+            ctx.Services.AddSingleton(new OidcTokenClient(tokenHttp, clock));
+            var nav = ctx.Services.GetRequiredService<NavigationManager>();
+            nav.NavigateTo("https://spellbook-ag4.pages.dev/authentication/login-callback?code=c&state=s");
+            var storageDeniedPage = ctx.Render<LoginCallback>();
+            TestChecks.Contains("session storage is unavailable", storageDeniedPage.Find("[role=alert]").TextContent);
+            TestChecks.IsFalse(tokenCalled);
         }
 
         // Invalid state & token exchange failure & superseded sign-in attempt.
@@ -550,11 +541,9 @@ public sealed class LiveAuthClientTests
             var clock = new FixedTimeProvider(BaseTime);
             var txStore = new MemoryTransactionStore();
             var boundary = new AccountSessionBoundary(CreateConfig(), clock, transactionStore: txStore);
+
             var failTokenHttp = new HttpClient(new StubHandler((_, _) =>
-                Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
-                {
-                    Content = new StringContent("""{"error":"invalid_grant"}""", Encoding.UTF8, "application/json")
-                }))) { BaseAddress = AppOrigin };
+                Task.FromResult(CreateResponse(HttpStatusCode.BadRequest, """{"error":"invalid_grant"}""")))) { BaseAddress = AppOrigin };
 
             ctx.Services.AddSingleton(boundary);
             ctx.Services.AddSingleton(new OidcTokenClient(failTokenHttp, clock));
@@ -583,13 +572,7 @@ public sealed class LiveAuthClientTests
             var supersedeHttp = new HttpClient(new StubHandler(async (_, _) =>
             {
                 await boundary.SignOutAsync();
-                return new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent(
-                        CreateValidTokenResponseJson(req!.Nonce, BaseTime),
-                        Encoding.UTF8,
-                        "application/json")
-                };
+                return CreateResponse(HttpStatusCode.OK, CreateValidTokenResponseJson(req!.Nonce, BaseTime));
             })) { BaseAddress = AppOrigin };
 
             ctx.Services.AddSingleton(boundary);
@@ -601,6 +584,55 @@ public sealed class LiveAuthClientTests
             TestChecks.Contains("session changed", supersededPage.Find("[role=alert]").TextContent);
             TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
         }
+    }
+
+    [TestMethod]
+    public async Task ApplyRuntimeConfigInvalidatesActiveSessionAndPendingAttemptsOnDisableOrProviderChange()
+    {
+        var clock = new FixedTimeProvider(BaseTime);
+        var cleared = 0;
+        var boundary = new AccountSessionBoundary(CreateConfig(), clock, () => cleared++);
+        var alice = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+
+        // Disabling auth revokes an active authenticated session and clears its access token.
+        boundary.CompleteSignIn(alice, BaseTime.AddHours(1), accessToken: "secret-access-token");
+        TestChecks.AreEqual("secret-access-token", boundary.GetAccessToken());
+
+        boundary.ApplyRuntimeConfig(RuntimeAuthConfig.Disabled);
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        TestChecks.IsNull(boundary.GetAccessToken());
+        TestChecks.IsFalse(boundary.IsSignInConfigured);
+        TestChecks.IsFalse(boundary.IsStorageEnabled);
+        TestChecks.AreEqual(1, cleared);
+
+        // Replacing an established configuration invalidates both active session and in-flight sign-in attempts.
+        var initialConfig = CreateConfig();
+        boundary.ApplyRuntimeConfig(new RuntimeAuthConfig(true, true, initialConfig));
+        var req = await boundary.BeginSignInAsync("/settings");
+        var validated = await boundary.ValidateCallbackAsync(new AuthCallbackParameters("code-1", req!.State));
+        TestChecks.IsTrue(validated.Succeeded);
+
+        var replacementConfig = OidcClientConfiguration.Create(
+            "https://other-tenant.us.auth0.com",
+            "other_client_id",
+            "https://spellbook-ag4.pages.dev/authentication/login-callback",
+            "https://spellbook-ag4.pages.dev/settings",
+            "openid profile",
+            audience: Audience);
+        boundary.ApplyRuntimeConfig(new RuntimeAuthConfig(true, true, replacementConfig));
+
+        TestChecks.Throws<InvalidOperationException>(() =>
+            boundary.CompleteSignIn(alice, BaseTime.AddHours(1), validated.SignInAttemptGeneration, "tok"));
+    }
+
+    private sealed class ThrowingTransactionStore : IPkceAuthRequestStore
+    {
+        public ValueTask SaveAsync(PkceAuthRequest request, CancellationToken cancellationToken = default) =>
+            throw new Microsoft.JSInterop.JSException("sessionStorage denied");
+        public ValueTask<PkceAuthRequest?> TakeAsync(CancellationToken cancellationToken = default) =>
+            throw new Microsoft.JSInterop.JSException("sessionStorage denied");
+        public ValueTask ClearAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+        public ValueTask RevokeAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
     }
 
     private sealed class StubHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)

@@ -867,15 +867,65 @@ public sealed class PrivateDeckSyncService(
             throw new InvalidDataException("Invalid account export owner or schema.");
         export = export with { Decks = export.Decks.Select(d => NormalizeOwnedEnvelope(d, owner)).ToList() };
 
-        // Stream bounded restorable JSON chunks (<= 2 MB and <= 500 decks each) without serializing the full account
-        // or retaining prior chunks in memory, placing the part prefix before the truncatable display handle.
-        var baseHandle = owner.DisplayHandle ?? "account";
-        var chunk = new StringBuilder("[");
-        var chunkBytes = 1;
-        var chunkCount = 0;
-        var partNumber = 0;
+        await ExportChunkedDecksAsync(owner, generation, export.Decks, cancellationToken);
+        return export;
+    }
 
-        foreach (var envelope in export.Decks)
+    public async Task<AccountExportSummary> ExportAccountDataStreamingAsync(CancellationToken cancellationToken = default)
+    {
+        var owner = ActiveOwner ?? throw new UnauthorizedAccessException("Sign in to export account decks.");
+        var generation = _generation;
+        if (repository is not IStreamingPrivateDeckExporter streamingExporter)
+        {
+            var export = await ExportAccountDataAsync(cancellationToken);
+            return new AccountExportSummary(export.SchemaVersion, export.ExportedUtc, export.OwnerId, export.Decks.Count);
+        }
+
+        // Stream bounded restorable JSON chunks (<= 2 MB and <= 500 decks each) directly as decks arrive
+        // without materializing the full account in memory.
+        var writer = new ChunkedExportWriter(this, localStore, owner, generation);
+        var summary = await streamingExporter.StreamExportAsync(
+            owner,
+            async (envelope, ct) =>
+            {
+                EnsureCurrent(owner, generation);
+                await writer.AddAsync(NormalizeOwnedEnvelope(envelope, owner), ct);
+            },
+            cancellationToken);
+        EnsureCurrent(owner, generation);
+        if (!string.Equals(summary.OwnerId, owner.OwnerId, StringComparison.Ordinal) ||
+            summary.SchemaVersion != PrivateStorageLimits.CurrentSchemaVersion)
+            throw new InvalidDataException("Invalid account export owner or schema.");
+
+        await writer.CompleteAsync(cancellationToken);
+        return summary;
+    }
+
+    private async Task ExportChunkedDecksAsync(
+        VerifiedOwnerContext owner,
+        long generation,
+        IReadOnlyList<StoredDeckEnvelope> decks,
+        CancellationToken cancellationToken)
+    {
+        var writer = new ChunkedExportWriter(this, localStore, owner, generation);
+        foreach (var envelope in decks)
+            await writer.AddAsync(envelope, cancellationToken);
+        await writer.CompleteAsync(cancellationToken);
+    }
+
+    private sealed class ChunkedExportWriter(
+        PrivateDeckSyncService sync,
+        ILocalDeckBackingStore localStore,
+        VerifiedOwnerContext owner,
+        long generation)
+    {
+        private readonly string baseHandle = owner.DisplayHandle ?? "account";
+        private readonly StringBuilder chunk = new("[");
+        private int chunkBytes = 1;
+        private int chunkCount;
+        private int partNumber;
+
+        public async ValueTask AddAsync(StoredDeckEnvelope envelope, CancellationToken cancellationToken)
         {
             var deckJson = JsonSerializer.Serialize(envelope.Deck, ExportOptions);
             var deckBytes = Encoding.UTF8.GetByteCount(deckJson);
@@ -885,7 +935,7 @@ public sealed class PrivateDeckSyncService(
                 var chunkJson = chunk.ToString();
                 EnsureRestorableBackup(chunkJson, chunkCount);
                 await localStore.ExportRecoveryBackupAsync($"part-{++partNumber}-{baseHandle}", chunkJson, cancellationToken);
-                EnsureCurrent(owner, generation);
+                sync.EnsureCurrent(owner, generation);
                 chunk.Clear();
                 chunk.Append('[');
                 chunkBytes = 1;
@@ -899,14 +949,15 @@ public sealed class PrivateDeckSyncService(
             chunkCount++;
         }
 
-        chunk.Append(chunkCount == 0 ? "]" : "\n]");
-        var finalJson = chunk.ToString();
-        EnsureRestorableBackup(finalJson, chunkCount);
-        var finalHandle = partNumber == 0 ? baseHandle : $"part-{++partNumber}-{baseHandle}";
-        await localStore.ExportRecoveryBackupAsync(finalHandle, finalJson, cancellationToken);
-        EnsureCurrent(owner, generation);
-
-        return export;
+        public async ValueTask CompleteAsync(CancellationToken cancellationToken)
+        {
+            chunk.Append(chunkCount == 0 ? "]" : "\n]");
+            var finalJson = chunk.ToString();
+            EnsureRestorableBackup(finalJson, chunkCount);
+            var finalHandle = partNumber == 0 ? baseHandle : $"part-{++partNumber}-{baseHandle}";
+            await localStore.ExportRecoveryBackupAsync(finalHandle, finalJson, cancellationToken);
+            sync.EnsureCurrent(owner, generation);
+        }
     }
 
     public async Task<AccountDeletionResult> DeleteAccountDataAsync(bool userConfirmed, CancellationToken cancellationToken = default)

@@ -57,6 +57,17 @@ public sealed class HttpPrivateDeckRepositoryTests
         };
     }
 
+    private static HttpResponseMessage RawResponse(HttpStatusCode status, string? body = null) =>
+        body is null
+            ? new HttpResponseMessage(status)
+            : new HttpResponseMessage(status)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            };
+
+    private static HttpResponseMessage StreamResponse(HttpStatusCode status, Stream stream) =>
+        new(status) { Content = new StreamContent(stream) };
+
     private static HttpResponseMessage JsonResponse(HttpStatusCode status, object payload, params (string Name, string Value)[] headers)
     {
         var response = new HttpResponseMessage(status)
@@ -175,10 +186,7 @@ public sealed class HttpPrivateDeckRepositoryTests
         foreach (var body in badBodies)
         {
             var badRepo = new HttpPrivateDeckRepository(
-                new HttpClient(new StubHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent(body, Encoding.UTF8, "application/json")
-                }))) { BaseAddress = BaseAddress },
+                new HttpClient(new StubHandler((_, _) => Task.FromResult(RawResponse(HttpStatusCode.OK, body)))) { BaseAddress = BaseAddress },
                 boundary);
             await TestChecks.ThrowsAsync<InvalidDataException>(() => badRepo.ListAsync(owner));
         }
@@ -255,10 +263,7 @@ public sealed class HttpPrivateDeckRepositoryTests
         })
         {
             var badConflictRepo = new HttpPrivateDeckRepository(
-                new HttpClient(new StubHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Conflict)
-                {
-                    Content = new StringContent(badConflictBody, Encoding.UTF8, "application/json")
-                }))) { BaseAddress = BaseAddress },
+                new HttpClient(new StubHandler((_, _) => Task.FromResult(RawResponse(HttpStatusCode.Conflict, badConflictBody)))) { BaseAddress = BaseAddress },
                 boundary);
             TestChecks.AreEqual(DeckWriteStatus.InvalidInput, (await badConflictRepo.UpdateAsync(owner, deckId, 1, SampleDeck())).Status);
         }
@@ -288,10 +293,7 @@ public sealed class HttpPrivateDeckRepositoryTests
         })
         {
             var statusRepo = new HttpPrivateDeckRepository(
-                new HttpClient(new StubHandler((_, _) => Task.FromResult(new HttpResponseMessage(status)
-                {
-                    Content = new StringContent("", Encoding.UTF8, "application/json")
-                }))) { BaseAddress = BaseAddress },
+                new HttpClient(new StubHandler((_, _) => Task.FromResult(RawResponse(status, "")))) { BaseAddress = BaseAddress },
                 boundary);
             TestChecks.AreEqual(expected, (await statusRepo.CreateAsync(owner, SampleDeck())).Status);
         }
@@ -362,7 +364,7 @@ public sealed class HttpPrivateDeckRepositoryTests
                     return Task.FromResult(JsonResponse(HttpStatusCode.OK, new { deleted = true, deletedDeckCount = 3 }));
                 }
 
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+                return Task.FromResult(RawResponse(HttpStatusCode.NotFound));
             })) { BaseAddress = BaseAddress },
             boundary);
 
@@ -403,10 +405,7 @@ public sealed class HttpPrivateDeckRepositoryTests
         })
         {
             var errRepo = new HttpPrivateDeckRepository(
-                new HttpClient(new StubHandler((_, _) => Task.FromResult(new HttpResponseMessage(status)
-                {
-                    Content = new StringContent(body, Encoding.UTF8, "application/json")
-                }))) { BaseAddress = BaseAddress },
+                new HttpClient(new StubHandler((_, _) => Task.FromResult(RawResponse(status, body)))) { BaseAddress = BaseAddress },
                 boundary);
             var delRes = await errRepo.DeleteAsync(owner, deckId, 1);
             TestChecks.AreEqual(expectedStatus, delRes.Status);
@@ -470,6 +469,138 @@ public sealed class HttpPrivateDeckRepositoryTests
             { BaseAddress = BaseAddress },
             boundary);
         await TestChecks.ThrowsAsync<OperationCanceledException>(() => deleteAllCancelRepo.DeleteAllForOwnerAsync(owner, confirmed: true, deleteAllCts.Token));
+    }
+
+    [TestMethod]
+    public async Task CreateSerializesUnescapedUtf8AndStreamingExportConsumesChunkedStreams()
+    {
+        var (boundary, owner) = CreateSignedInUser();
+        string? sentPayload = null;
+        var unicodeDeck = new Deck
+        {
+            Id = Guid.NewGuid(),
+            Name = "Jötun & Æther Control",
+            Format = "Legacy",
+            UpdatedUtc = BaseTime,
+            Cards = [new DeckCard { Name = "Lim-Dûl's Vault", Quantity = 4, Section = "Main" }]
+        };
+        var envelope1 = SampleEnvelope(owner.OwnerId, Guid.NewGuid(), 1, "Jötun & Æther Control");
+        var envelope2 = SampleEnvelope(owner.OwnerId, Guid.NewGuid(), 2, "Second Streamed Deck");
+        var exportJson = JsonSerializer.Serialize(new
+        {
+            schemaVersion = PrivateStorageLimits.CurrentSchemaVersion,
+            exportedUtc = BaseTime,
+            ownerId = owner.OwnerId,
+            extraMeta = new { ignored = true },
+            decks = new[] { envelope1, envelope2 }
+        }, JsonOptions);
+
+        var repo = new HttpPrivateDeckRepository(
+            new HttpClient(new StubHandler(async (req, ct) =>
+            {
+                if (req.Method == HttpMethod.Post)
+                {
+                    sentPayload = await req.Content!.ReadAsStringAsync(ct);
+                    return JsonResponse(HttpStatusCode.Created, envelope1);
+                }
+
+                if (req.Method == HttpMethod.Get && req.RequestUri!.AbsolutePath == "/api/decks")
+                    return JsonResponse(HttpStatusCode.OK, new { items = Array.Empty<object>(), totalCount = 0, limit = 50, hasMore = false });
+
+                if (req.Method == HttpMethod.Get && req.RequestUri!.AbsolutePath == "/api/account/export")
+                    return StreamResponse(HttpStatusCode.OK, new ChunkedReadStream(Encoding.UTF8.GetBytes(exportJson), maxChunkSize: 17));
+
+                return RawResponse(HttpStatusCode.NotFound);
+            })) { BaseAddress = BaseAddress },
+            boundary);
+
+        var created = await repo.CreateAsync(owner, unicodeDeck);
+        TestChecks.IsTrue(created.Succeeded);
+        TestChecks.Contains("Jötun & Æther Control", sentPayload!);
+        TestChecks.Contains("Lim-Dûl's Vault", sentPayload!);
+        TestChecks.DoesNotContain("\\u00f6", sentPayload!);
+
+        // Stream directly through PrivateDeckSyncService without buffering full account export.
+        var downloadedBackups = new List<string>();
+        var localStore = new CaptureBackupStore(downloadedBackups);
+        var sync = new PrivateDeckSyncService(repo, localStore, timeProvider: new FixedTimeProvider(BaseTime));
+        await sync.SignInAsync(owner);
+
+        var summary = await sync.ExportAccountDataStreamingAsync();
+        TestChecks.AreEqual(2, summary.DeckCount);
+        TestChecks.AreEqual(owner.OwnerId, summary.OwnerId);
+        TestChecks.AreEqual(1, downloadedBackups.Count);
+        TestChecks.Contains("Second Streamed Deck", downloadedBackups[0]);
+
+        // Malformed / truncated / wrong-status / wrong-token streaming exports fail closed.
+        var badExportPayloads = new[]
+        {
+            "[]",
+            "{bad",
+            """{"schemaVersion":"bad","exportedUtc":"2026-12-06T12:00:00Z","ownerId":"x","decks":[]}""",
+            """{"schemaVersion":1,"exportedUtc":"not-a-date","ownerId":"x","decks":[]}""",
+            """{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":123,"decks":[]}""",
+            $$$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{{owner.OwnerId}}}","decks":{}}""",
+            $$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{owner.OwnerId}}","decks":[123]}""",
+            $$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{owner.OwnerId}}","decks":[""",
+            $$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{owner.OwnerId}}","decks":[{"deckId":"not-a-guid"}]}""",
+            $$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{owner.OwnerId}}","decks":[{"deckId":""",
+            $$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{owner.OwnerId}}","extra":{"unterminated":"""
+        };
+        foreach (var bad in badExportPayloads)
+        {
+            var badRepo = new HttpPrivateDeckRepository(
+                new HttpClient(new StubHandler((_, _) => Task.FromResult(StreamResponse(HttpStatusCode.OK, new ChunkedReadStream(Encoding.UTF8.GetBytes(bad), 7)))))
+                { BaseAddress = BaseAddress },
+                boundary);
+            await TestChecks.ThrowsAsync<InvalidDataException>(() => badRepo.ExportAllAsync(owner));
+        }
+
+        // Oversized single deck element (>1 MiB) is rejected without unbounded buffering.
+        var hugeDeckJson = $$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{owner.OwnerId}}","decks":[{"pad":"{{new string('a', 1_100_000)}}"}]}""";
+        var hugeRepo = new HttpPrivateDeckRepository(
+            new HttpClient(new StubHandler((_, _) => Task.FromResult(StreamResponse(HttpStatusCode.OK, new MemoryStream(Encoding.UTF8.GetBytes(hugeDeckJson))))))
+            { BaseAddress = BaseAddress },
+            boundary);
+        await TestChecks.ThrowsAsync<InvalidDataException>(() => hugeRepo.ExportAllAsync(owner));
+
+        var errorExportRepo = new HttpPrivateDeckRepository(
+            new HttpClient(new StubHandler((_, _) => Task.FromResult(RawResponse(HttpStatusCode.ServiceUnavailable, """{"error":"down"}"""))))
+            { BaseAddress = BaseAddress },
+            boundary);
+        await TestChecks.ThrowsAsync<HttpRequestException>(() => errorExportRepo.ExportAllAsync(owner));
+    }
+
+    private sealed class ChunkedReadStream(byte[] data, int maxChunkSize) : Stream
+    {
+        private int position;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => data.Length;
+        public override long Position { get => position; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var toCopy = Math.Min(Math.Min(count, maxChunkSize), data.Length - position);
+            Array.Copy(data, position, buffer, offset, toCopy);
+            position += toCopy;
+            return toCopy;
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class CaptureBackupStore(List<string> backups) : ILocalDeckBackingStore
+    {
+        public Task<List<Deck>> LoadDecksAsync(CancellationToken cancellationToken = default) => Task.FromResult(new List<Deck>());
+        public Task SaveDecksAsync(List<Deck> decks, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task ExportRecoveryBackupAsync(string? ownerHandle, string jsonPayload, CancellationToken cancellationToken = default)
+        {
+            backups.Add(jsonPayload);
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class StubHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)

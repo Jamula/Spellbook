@@ -228,7 +228,134 @@ public sealed class AccountStoragePanelTests
         var secondBoundary = new AccountSessionBoundary(CreateConfig(), clock, storageEnabled: true);
         panel.Render(p => p.Add(x => x.Session, secondBoundary).Add(x => x.Sync, sync));
         TestChecks.Empty(panel.FindAll(".account-storage-panel"));
+
+        // Timeout (TaskCanceledException) and stream IOException are caught and show recovery alert.
+        var timeoutBoundary = new AccountSessionBoundary(CreateConfig(), clock, storageEnabled: true);
+        timeoutBoundary.CompleteSignIn(CreateAlice(), BaseTime.AddHours(1), accessToken: "tok");
+        var timeoutRepo = new FaultingRepository { ThrowOfflineOnList = false, ExportException = new TaskCanceledException("HTTP timeout") };
+        var timeoutSync = new PrivateDeckSyncService(timeoutRepo, localStore, maxTransientRetries: 0, timeProvider: clock);
+        var timeoutPanel = context.Render<AccountStoragePanel>(p => p
+            .Add(x => x.Session, timeoutBoundary)
+            .Add(x => x.Sync, timeoutSync));
+        timeoutPanel.FindAll("button").Single(b => b.TextContent.Trim() == "Export cloud account data").Click();
+        TestChecks.Contains("timed out or was cancelled", timeoutPanel.Find("[role=alert]").TextContent);
+
+        timeoutRepo.ExportException = new IOException("stream reset");
+        timeoutPanel.FindAll("button").Single(b => b.TextContent.Trim() == "Export cloud account data").Click();
+        TestChecks.Contains("stream reset", timeoutPanel.Find("[role=alert]").TextContent);
         await Task.CompletedTask;
+    }
+
+    [TestMethod]
+    public async Task PartialMigrationFailureRetainsReviewedPreviewForIdempotentRetryWithoutDuplicates()
+    {
+        using var context = new BunitContext();
+        var clock = new FixedTimeProvider(BaseTime);
+        var innerRepo = new InMemoryPrivateDeckRepository(clock);
+        var flakyRepo = new FailOnNthCreateRepository(innerRepo, failAttemptNumber: 2);
+        var alice = CreateAlice();
+        var owner = VerifiedOwnerContext.Create(alice.AccountKey, alice.DisplayHandle);
+
+        // Seed one cloud deck that collides by name with a local deck, plus a second local deck.
+        await innerRepo.CreateAsync(owner, new Deck
+        {
+            Id = Guid.NewGuid(),
+            Name = "Brew",
+            Format = "Modern",
+            UpdatedUtc = BaseTime,
+            Cards = [new DeckCard { Name = "Lightning Bolt", Quantity = 4, Section = "Main" }]
+        });
+        var localColliding = CreateDeck("Brew");
+        var localSecond = CreateDeck("Second Deck");
+        var localStore = new FakeLocalBackingStore([localColliding, localSecond]);
+        var sync = new PrivateDeckSyncService(flakyRepo, localStore, maxTransientRetries: 0, timeProvider: clock);
+
+        var boundary = new AccountSessionBoundary(CreateConfig(), clock, storageEnabled: true);
+        boundary.CompleteSignIn(alice, BaseTime.AddHours(1), accessToken: "tok");
+
+        var panel = context.Render<AccountStoragePanel>(p => p
+            .Add(x => x.Session, boundary)
+            .Add(x => x.Sync, sync));
+
+        // Preview shows 1 name collision (KeepBothAsCopy) and 1 new deck (UploadNew).
+        panel.FindAll("button").Single(b => b.TextContent.Trim() == "Preview local-to-cloud migration").Click();
+        panel.FindAll("input[type=checkbox]")[0].Change(true);
+
+        // First attempt: "Brew (Migrated copy)" succeeds, "Second Deck" fails transiently.
+        panel.FindAll("button").Single(b => b.TextContent.Trim() == "Confirm and migrate").Click();
+        TestChecks.Contains("Failed to upload 'Second Deck'", panel.Find("[role=alert]").TextContent);
+
+        // Reviewed preview MUST remain open so the user can retry with the same per-preview idempotency keys.
+        TestChecks.Contains("Local-to-cloud migration preview", panel.Markup);
+
+        // Retry completes "Second Deck" and replays "Brew (Migrated copy)" idempotently without creating a duplicate copy.
+        panel.FindAll("button").Single(b => b.TextContent.Trim() == "Confirm and migrate").Click();
+        TestChecks.Contains("Migration complete", panel.Find("[role=status]").TextContent);
+        TestChecks.DoesNotContain("Local-to-cloud migration preview", panel.Markup);
+
+        var cloudDecks = await innerRepo.ListAsync(owner);
+        TestChecks.AreEqual(3, cloudDecks.Items.Count);
+        TestChecks.AreEqual(1, cloudDecks.Items.Count(d => d.Deck.Name == "Brew (Migrated copy)"));
+    }
+
+    [TestMethod]
+    public async Task AccountSwitchResetsMigrationPreviewAndDeletionConfirmationState()
+    {
+        using var context = new BunitContext();
+        var clock = new FixedTimeProvider(BaseTime);
+        var repo = new InMemoryPrivateDeckRepository(clock);
+        var alice = CreateAlice();
+        var bob = AccountIdentity.Create("https://spellbook-test.us.auth0.com/", "auth0|bob", "Bob");
+        var bobOwner = VerifiedOwnerContext.Create(bob.AccountKey, bob.DisplayHandle);
+        await repo.CreateAsync(bobOwner, CreateDeck("Bob Secret Deck"));
+
+        var localStore = new FakeLocalBackingStore([CreateDeck("Alice Local Deck")]);
+        var sync = new PrivateDeckSyncService(repo, localStore, timeProvider: clock);
+        var boundary = new AccountSessionBoundary(CreateConfig(), clock, storageEnabled: true);
+        boundary.CompleteSignIn(alice, BaseTime.AddHours(1), accessToken: "tok-a");
+
+        var panel = context.Render<AccountStoragePanel>(p => p
+            .Add(x => x.Session, boundary)
+            .Add(x => x.Sync, sync));
+
+        // Open migration preview and check the cloud account deletion checkbox while signed in as Alice.
+        panel.FindAll("button").Single(b => b.TextContent.Trim() == "Preview local-to-cloud migration").Click();
+        TestChecks.Contains("Local-to-cloud migration preview", panel.Markup);
+        panel.Find("details input[type=checkbox]").Change(true);
+        TestChecks.IsFalse(panel.FindAll("button").Single(b => b.TextContent.Trim() == "Delete cloud account data").HasAttribute("disabled"));
+
+        // Switch directly from Alice to Bob (panel stays visible).
+        boundary.CompleteSignIn(bob, BaseTime.AddHours(1), accessToken: "tok-b");
+        panel.WaitForAssertion(() => TestChecks.Contains("Bob Secret Deck", panel.Markup));
+
+        // Alice's migration preview and deletion confirmation MUST be cleared for Bob.
+        TestChecks.DoesNotContain("Local-to-cloud migration preview", panel.Markup);
+        TestChecks.IsTrue(panel.FindAll("button").Single(b => b.TextContent.Trim() == "Delete cloud account data").HasAttribute("disabled"));
+        TestChecks.AreEqual(bobOwner.OwnerId, sync.ActiveOwner?.OwnerId);
+    }
+
+    private sealed class FailOnNthCreateRepository(IPrivateDeckRepository inner, int failAttemptNumber) : IPrivateDeckRepository
+    {
+        private int createCalls;
+
+        public Task<DeckPageResult> ListAsync(VerifiedOwnerContext? owner, DeckPageRequest? page = null, CancellationToken cancellationToken = default) =>
+            inner.ListAsync(owner, page, cancellationToken);
+        public Task<StoredDeckEnvelope?> GetAsync(VerifiedOwnerContext? owner, Guid deckId, CancellationToken cancellationToken = default) =>
+            inner.GetAsync(owner, deckId, cancellationToken);
+        public Task<DeckWriteResult> CreateAsync(VerifiedOwnerContext? owner, Deck deck, string? idempotencyKey = null, CancellationToken cancellationToken = default)
+        {
+            if (++createCalls == failAttemptNumber)
+                return Task.FromResult(DeckWriteResult.TransientError("Simulated partial migration outage."));
+            return inner.CreateAsync(owner, deck, idempotencyKey, cancellationToken);
+        }
+        public Task<DeckWriteResult> UpdateAsync(VerifiedOwnerContext? owner, Guid deckId, long expectedRevision, Deck deck, string? idempotencyKey = null, CancellationToken cancellationToken = default) =>
+            inner.UpdateAsync(owner, deckId, expectedRevision, deck, idempotencyKey, cancellationToken);
+        public Task<DeckDeleteResult> DeleteAsync(VerifiedOwnerContext? owner, Guid deckId, long expectedRevision, CancellationToken cancellationToken = default) =>
+            inner.DeleteAsync(owner, deckId, expectedRevision, cancellationToken);
+        public Task<UserAccountExport> ExportAllAsync(VerifiedOwnerContext? owner, CancellationToken cancellationToken = default) =>
+            inner.ExportAllAsync(owner, cancellationToken);
+        public Task<AccountDeletionResult> DeleteAllForOwnerAsync(VerifiedOwnerContext? owner, bool confirmed, CancellationToken cancellationToken = default) =>
+            inner.DeleteAllForOwnerAsync(owner, confirmed, cancellationToken);
     }
 
     private sealed class FakeLocalBackingStore(List<Deck>? initialDecks = null) : ILocalDeckBackingStore, IRecoveryDraftBackingStore
@@ -276,6 +403,7 @@ public sealed class AccountStoragePanelTests
     {
         public bool ThrowOfflineOnList { get; set; } = true;
         public bool ThrowOnExport { get; set; }
+        public Exception? ExportException { get; set; }
 
         public Task<DeckPageResult> ListAsync(VerifiedOwnerContext? owner, DeckPageRequest? page = null, CancellationToken cancellationToken = default)
         {
@@ -298,6 +426,8 @@ public sealed class AccountStoragePanelTests
 
         public Task<UserAccountExport> ExportAllAsync(VerifiedOwnerContext? owner, CancellationToken cancellationToken = default)
         {
+            if (ExportException is not null)
+                throw ExportException;
             if (ThrowOnExport)
                 throw new HttpRequestException("Export unavailable.");
             return Task.FromResult(new UserAccountExport(1, BaseTime, owner!.OwnerId, []));

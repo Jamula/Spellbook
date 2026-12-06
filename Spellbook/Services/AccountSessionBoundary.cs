@@ -52,8 +52,29 @@ public sealed class AccountSessionBoundary
         if (Equals(configuration, nextConfig) && IsStorageEnabled == nextStorage)
             return;
 
+        var configChanged = !Equals(configuration, nextConfig);
+        var replacingEstablishedOrDisabling =
+            nextConfig is null || (configuration is not null && configChanged);
+
         configuration = nextConfig;
         IsStorageEnabled = nextStorage;
+
+        if (replacingEstablishedOrDisabling)
+        {
+            sessionGeneration++;
+            pendingRequest = null;
+            StopExpiryTimer();
+            if (state.Status == AccountSessionStatus.Authenticated || accessToken is not null)
+            {
+                state = new AuthSessionState(
+                    AccountSessionStatus.Guest,
+                    null,
+                    null,
+                    nextConfig is null ? UnconfiguredMessage : GuestDefaultMessage);
+                TryClearPrivateState();
+            }
+        }
+
         NotifySessionChanged();
     }
 

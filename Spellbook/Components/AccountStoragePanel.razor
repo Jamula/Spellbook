@@ -155,6 +155,8 @@
     private string? statusMessage;
     private string? alertMessage;
     private string? initializedOwnerId;
+    private string? activeAccountKey;
+    private long actionGeneration;
 
     private AccountSessionBoundary? Boundary =>
         Session ?? Services.GetService(typeof(AccountSessionBoundary)) as AccountSessionBoundary;
@@ -172,14 +174,16 @@
     protected override void OnParametersSet()
     {
         var current = Boundary;
-        if (subscribedBoundary == current)
-            return;
+        if (subscribedBoundary != current)
+        {
+            if (subscribedBoundary is not null)
+                subscribedBoundary.SessionChanged -= OnSessionChanged;
+            subscribedBoundary = current;
+            if (subscribedBoundary is not null)
+                subscribedBoundary.SessionChanged += OnSessionChanged;
+        }
 
-        if (subscribedBoundary is not null)
-            subscribedBoundary.SessionChanged -= OnSessionChanged;
-        subscribedBoundary = current;
-        if (subscribedBoundary is not null)
-            subscribedBoundary.SessionChanged += OnSessionChanged;
+        ReconcileActiveAccount();
     }
 
     protected override async Task OnParametersSetAsync()
@@ -188,8 +192,32 @@
             await EnsureSyncInitializedAsync();
     }
 
+    private void ReconcileActiveAccount()
+    {
+        var nextAccountKey = IsVisible ? CurrentSession?.Identity?.AccountKey : null;
+        if (string.Equals(activeAccountKey, nextAccountKey, StringComparison.Ordinal))
+            return;
+
+        activeAccountKey = nextAccountKey;
+        actionGeneration++;
+        busy = false;
+        initializedOwnerId = null;
+        migrationPreview = null;
+        selectedActions.Clear();
+        confirmMigration = false;
+        confirmAccountDeletion = false;
+        statusMessage = null;
+        alertMessage = null;
+        if (nextAccountKey is null ||
+            (SyncService?.ActiveOwner is { } owner && !string.Equals(owner.OwnerId, nextAccountKey, StringComparison.Ordinal)))
+        {
+            SyncService?.SignOut();
+        }
+    }
+
     private async Task EnsureSyncInitializedAsync()
     {
+        ReconcileActiveAccount();
         if (CurrentSession?.Identity is not { } identity || SyncService is not { } sync)
             return;
 
@@ -197,69 +225,89 @@
             string.Equals(sync.ActiveOwner?.OwnerId, identity.AccountKey, StringComparison.Ordinal))
             return;
 
-        await RunGuardedAsync(async () =>
+        await RunGuardedAsync(async generation =>
         {
             var owner = VerifiedOwnerContext.Create(identity.AccountKey, identity.DisplayHandle);
             await sync.SignInAsync(owner);
-            initializedOwnerId = identity.AccountKey;
-            if (!string.IsNullOrEmpty(sync.LastError))
-                alertMessage = sync.LastError;
+            ApplyIfCurrent(generation, () =>
+            {
+                initializedOwnerId = identity.AccountKey;
+                if (!string.IsNullOrEmpty(sync.LastError))
+                    alertMessage = sync.LastError;
+            });
         });
     }
 
-    private async Task RunSignedInActionAsync(Func<PrivateDeckSyncService, Task> action)
+    private void ApplyIfCurrent(long generation, Action apply)
+    {
+        if (generation == actionGeneration)
+            apply();
+    }
+
+    private async Task RunSignedInActionAsync(Func<PrivateDeckSyncService, long, Task> action)
     {
         await EnsureSyncInitializedAsync();
         if (SyncService is not { ActiveOwner: not null } sync)
             return;
 
-        await RunGuardedAsync(() => action(sync));
+        await RunGuardedAsync(generation => action(sync, generation));
     }
 
-    private Task RefreshAsync() => RunSignedInActionAsync(async sync =>
+    private Task RefreshAsync() => RunSignedInActionAsync(async (sync, generation) =>
     {
         var decks = await sync.RefreshFromCloudAsync();
-        if (!string.IsNullOrEmpty(sync.LastError))
-            alertMessage = sync.LastError;
-        else
-            statusMessage = $"Synced {decks.Count} cloud deck(s).";
+        ApplyIfCurrent(generation, () =>
+        {
+            if (!string.IsNullOrEmpty(sync.LastError))
+                alertMessage = sync.LastError;
+            else
+                statusMessage = $"Synced {decks.Count} cloud deck(s).";
+        });
     });
 
-    private Task PreviewMigrationAsync() => RunSignedInActionAsync(async sync =>
+    private Task PreviewMigrationAsync() => RunSignedInActionAsync(async (sync, generation) =>
     {
-        migrationPreview = await sync.PreviewMigrationAsync();
-        selectedActions.Clear();
-        foreach (var item in migrationPreview.Items)
-            selectedActions[item.ItemIndex] = item.RecommendedAction;
-        confirmMigration = false;
-        statusMessage = $"Migration preview ready for {migrationPreview.Items.Count} local deck(s).";
+        var preview = await sync.PreviewMigrationAsync();
+        ApplyIfCurrent(generation, () =>
+        {
+            migrationPreview = preview;
+            selectedActions.Clear();
+            foreach (var item in migrationPreview.Items)
+                selectedActions[item.ItemIndex] = item.RecommendedAction;
+            confirmMigration = false;
+            statusMessage = $"Migration preview ready for {migrationPreview.Items.Count} local deck(s).";
+        });
     });
 
-    private Task ConfirmMigrationAsync() => RunSignedInActionAsync(async sync =>
+    private Task ConfirmMigrationAsync() => RunSignedInActionAsync(async (sync, generation) =>
     {
         if (migrationPreview is null || !confirmMigration)
             return;
 
-        var decisions = migrationPreview.Items
+        var previewToRun = migrationPreview;
+        var decisions = previewToRun.Items
             .Select(item => new MigrationDeckDecision(
                 item.LocalDeck.Id,
                 GetSelectedAction(item.ItemIndex, item.RecommendedAction),
                 ItemIndex: item.ItemIndex))
             .ToList();
 
-        var result = await sync.ExecuteMigrationAsync(migrationPreview, decisions, userConfirmed: true);
-        migrationPreview = null;
-        selectedActions.Clear();
-        confirmMigration = false;
-
-        if (result.Succeeded)
+        var result = await sync.ExecuteMigrationAsync(previewToRun, decisions, userConfirmed: true);
+        ApplyIfCurrent(generation, () =>
         {
-            statusMessage = $"Migration complete (recovery backup downloaded; local decks preserved): {result.UploadedCount} uploaded, {result.UpdatedCount} updated, {result.CopiedCount} copied, {result.SkippedCount} skipped.";
-        }
-        else
-        {
-            alertMessage = string.Join(" ", result.Errors);
-        }
+            if (result.Succeeded)
+            {
+                migrationPreview = null;
+                selectedActions.Clear();
+                confirmMigration = false;
+                statusMessage = $"Migration complete (recovery backup downloaded; local decks preserved): {result.UploadedCount} uploaded, {result.UpdatedCount} updated, {result.CopiedCount} copied, {result.SkippedCount} skipped.";
+            }
+            else
+            {
+                // Keep the reviewed preview and decisions so retries reuse the same per-preview idempotency keys.
+                alertMessage = string.Join(" ", result.Errors);
+            }
+        });
     });
 
     private void CancelMigrationPreview()
@@ -271,35 +319,42 @@
     }
 
     private Task ResolveConflictAsync(DeckConflictDetails conflict, ConflictResolutionChoice choice) =>
-        RunSignedInActionAsync(async sync =>
+        RunSignedInActionAsync(async (sync, generation) =>
         {
             var result = await sync.ResolveConflictAsync(conflict, choice);
-            if (result.Succeeded)
-                statusMessage = $"Resolved conflict for '{conflict.LocalAttempt.Name}'.";
-            else
-                alertMessage = result.ErrorMessage ?? "Could not resolve the conflict. Local decks remain intact.";
+            ApplyIfCurrent(generation, () =>
+            {
+                if (result.Succeeded)
+                    statusMessage = $"Resolved conflict for '{conflict.LocalAttempt.Name}'.";
+                else
+                    alertMessage = result.ErrorMessage ?? "Could not resolve the conflict. Local decks remain intact.";
+            });
         });
 
-    private Task ExportCloudDataAsync() => RunSignedInActionAsync(async sync =>
+    private Task ExportCloudDataAsync() => RunSignedInActionAsync(async (sync, generation) =>
     {
-        var export = await sync.ExportAccountDataAsync();
-        statusMessage = $"Exported {export.Decks.Count} cloud deck(s) to a JSON backup.";
+        var summary = await sync.ExportAccountDataStreamingAsync();
+        ApplyIfCurrent(generation, () =>
+            statusMessage = $"Exported {summary.DeckCount} cloud deck(s) to a JSON backup.");
     });
 
-    private Task DeleteAccountDataAsync() => RunSignedInActionAsync(async sync =>
+    private Task DeleteAccountDataAsync() => RunSignedInActionAsync(async (sync, generation) =>
     {
         if (!confirmAccountDeletion)
             return;
 
         var result = await sync.DeleteAccountDataAsync(userConfirmed: true);
-        confirmAccountDeletion = false;
-        migrationPreview = null;
-        selectedActions.Clear();
-        confirmMigration = false;
-        if (result.Succeeded)
-            statusMessage = $"Deleted {result.DeletedDeckCount} cloud deck(s). Local browser decks were not deleted.";
-        else
-            alertMessage = result.ErrorMessage ?? "Account cloud data could not be deleted. Local decks remain intact.";
+        ApplyIfCurrent(generation, () =>
+        {
+            confirmAccountDeletion = false;
+            migrationPreview = null;
+            selectedActions.Clear();
+            confirmMigration = false;
+            if (result.Succeeded)
+                statusMessage = $"Deleted {result.DeletedDeckCount} cloud deck(s). Local browser decks were not deleted.";
+            else
+                alertMessage = result.ErrorMessage ?? "Account cloud data could not be deleted. Local decks remain intact.";
+        });
     });
 
     private MigrationAction GetSelectedAction(int index, MigrationAction fallback) =>
@@ -311,25 +366,33 @@
             selectedActions[index] = parsed;
     }
 
-    private async Task RunGuardedAsync(Func<Task> action)
+    private async Task RunGuardedAsync(Func<long, Task> action)
     {
         if (busy)
             return;
 
+        var generation = actionGeneration;
         busy = true;
         alertMessage = null;
         statusMessage = null;
         try
         {
-            await action();
+            await action(generation);
         }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or InvalidDataException or HttpRequestException or JSException or InvalidOperationException)
+        catch (OperationCanceledException)
         {
-            alertMessage = $"{ex.Message} Local decks remain intact.";
+            if (generation == actionGeneration)
+                alertMessage = "The cloud storage request timed out or was cancelled. Local decks remain intact.";
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or InvalidDataException or HttpRequestException or IOException or JSException or InvalidOperationException)
+        {
+            if (generation == actionGeneration)
+                alertMessage = $"{ex.Message} Local decks remain intact.";
         }
         finally
         {
-            busy = false;
+            if (generation == actionGeneration)
+                busy = false;
         }
     }
 
@@ -344,17 +407,13 @@
 
     private void OnSessionChanged()
     {
-        if (!IsVisible)
+        ReconcileActiveAccount();
+        _ = InvokeAsync(async () =>
         {
-            initializedOwnerId = null;
-            migrationPreview = null;
-            selectedActions.Clear();
-            confirmMigration = false;
-            confirmAccountDeletion = false;
-            SyncService?.SignOut();
-        }
-
-        _ = InvokeAsync(StateHasChanged);
+            if (IsVisible)
+                await EnsureSyncInitializedAsync();
+            StateHasChanged();
+        });
     }
 
     public void Dispose()

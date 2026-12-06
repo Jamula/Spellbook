@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using Spellbook.Models;
 
@@ -12,9 +13,14 @@ namespace Spellbook.Services;
 /// <c>/api/account/export</c>, and <c>/api/account/data</c>) with verified Bearer tokens,
 /// <c>If-Match</c> revision CAS, <c>Idempotency-Key</c>, and explicit deletion confirmation.
 /// </summary>
-public sealed class HttpPrivateDeckRepository : IPrivateDeckRepository
+public sealed class HttpPrivateDeckRepository : IPrivateDeckRepository, IStreamingPrivateDeckExporter
 {
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private const int ExportReadChunkBytes = 16 * 1024;
+    private const int MaxExportElementBytes = 1024 * 1024;
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
 
     private readonly HttpClient httpClient;
     private readonly Func<string, string?> getAuthorizedToken;
@@ -234,22 +240,290 @@ public sealed class HttpPrivateDeckRepository : IPrivateDeckRepository
         VerifiedOwnerContext? owner,
         CancellationToken cancellationToken = default)
     {
+        var decks = new List<StoredDeckEnvelope>();
+        var summary = await StreamExportAsync(
+            owner,
+            (envelope, _) =>
+            {
+                decks.Add(envelope);
+                return ValueTask.CompletedTask;
+            },
+            cancellationToken);
+        return new UserAccountExport(summary.SchemaVersion, summary.ExportedUtc, summary.OwnerId, decks);
+    }
+
+    public async Task<AccountExportSummary> StreamExportAsync(
+        VerifiedOwnerContext? owner,
+        Func<StoredDeckEnvelope, CancellationToken, ValueTask> onDeck,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(onDeck);
         cancellationToken.ThrowIfCancellationRequested();
         var token = RequireToken(owner, out var verified);
 
         using var message = CreateRequest(HttpMethod.Get, "/api/account/export", token);
-        using var response = await httpClient.SendAsync(message, cancellationToken);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
+        using var response = await httpClient.SendAsync(
+            message,
+            HttpCompletionOption.ResponseHeadersRead,
+            cancellationToken);
 
-        EnsureReadableSuccess(response.StatusCode, body);
-        var dto = DeserializeRequired<ExportResponseDto>(body, "Invalid account export response.");
-        if (dto.Decks is null ||
-            dto.SchemaVersion != PrivateStorageLimits.CurrentSchemaVersion ||
-            !string.Equals(dto.OwnerId, verified.OwnerId, StringComparison.Ordinal))
-            throw new InvalidDataException("Account export owner or schema is invalid.");
+        if (response.StatusCode != HttpStatusCode.OK)
+        {
+            var errorBody = await response.Content.ReadAsStringAsync(cancellationToken);
+            EnsureReadableSuccess(response.StatusCode, errorBody);
+        }
 
-        var normalized = dto.Decks.Select(d => NormalizeOwnedEnvelope(d, verified)).ToList();
-        return new UserAccountExport(dto.SchemaVersion, dto.ExportedUtc, verified.OwnerId, normalized);
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        return await ReadExportStreamAsync(stream, verified, onDeck, cancellationToken);
+    }
+
+    private static async Task<AccountExportSummary> ReadExportStreamAsync(
+        Stream stream,
+        VerifiedOwnerContext verified,
+        Func<StoredDeckEnvelope, CancellationToken, ValueTask> onDeck,
+        CancellationToken cancellationToken)
+    {
+        var reader = new StreamingExportReader(stream);
+        try
+        {
+            if (!await reader.ReadTokenAsync(cancellationToken) || reader.TokenType != JsonTokenType.StartObject)
+                throw new InvalidDataException("Invalid account export response.");
+
+            int? schemaVersion = null;
+            DateTimeOffset exportedUtc = default;
+            string? ownerId = null;
+            var sawDecks = false;
+            var deckCount = 0;
+
+            while (await reader.ReadTokenAsync(cancellationToken) && reader.TokenType != JsonTokenType.EndObject)
+            {
+                if (reader.TokenType != JsonTokenType.PropertyName)
+                    throw new InvalidDataException("Invalid account export response.");
+
+                var propertyName = reader.GetString();
+                if (string.Equals(propertyName, "schemaVersion", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!await reader.ReadTokenAsync(cancellationToken) || !reader.TryGetInt32(out var parsedSchema))
+                        throw new InvalidDataException("Account export owner or schema is invalid.");
+                    schemaVersion = parsedSchema;
+                }
+                else if (string.Equals(propertyName, "exportedUtc", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!await reader.ReadTokenAsync(cancellationToken) || !reader.TryGetDateTimeOffset(out exportedUtc))
+                        throw new InvalidDataException("Invalid account export response.");
+                }
+                else if (string.Equals(propertyName, "ownerId", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!await reader.ReadTokenAsync(cancellationToken) || reader.TokenType != JsonTokenType.String)
+                        throw new InvalidDataException("Account export owner or schema is invalid.");
+                    ownerId = reader.GetString();
+                }
+                else if (string.Equals(propertyName, "decks", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (schemaVersion != PrivateStorageLimits.CurrentSchemaVersion ||
+                        !string.Equals(ownerId, verified.OwnerId, StringComparison.Ordinal))
+                        throw new InvalidDataException("Account export owner or schema is invalid.");
+
+                    if (!await reader.ReadTokenAsync(cancellationToken) || reader.TokenType != JsonTokenType.StartArray)
+                        throw new InvalidDataException("Account export owner or schema is invalid.");
+
+                    sawDecks = true;
+                    while (true)
+                    {
+                        var element = await reader.ReadArrayElementAsync(cancellationToken);
+                        if (element is null)
+                            break;
+
+                        var envelope = DeserializeRequired<StoredDeckEnvelope>(element, "Invalid account export response.");
+                        var normalized = NormalizeOwnedEnvelope(envelope, verified);
+                        deckCount++;
+                        await onDeck(normalized, cancellationToken);
+                    }
+                }
+                else
+                {
+                    await reader.SkipValueAsync(cancellationToken);
+                }
+            }
+
+            if (!sawDecks ||
+                schemaVersion != PrivateStorageLimits.CurrentSchemaVersion ||
+                !string.Equals(ownerId, verified.OwnerId, StringComparison.Ordinal))
+                throw new InvalidDataException("Account export owner or schema is invalid.");
+
+            return new AccountExportSummary(schemaVersion.Value, exportedUtc, verified.OwnerId, deckCount);
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException("Invalid account export response.", ex);
+        }
+    }
+
+    private sealed class StreamingExportReader(Stream stream)
+    {
+        private byte[] buffer = new byte[ExportReadChunkBytes];
+        private int validBytes;
+        private bool isFinalBlock;
+        private JsonReaderState state;
+        private byte[]? lastTokenBytes;
+
+        public JsonTokenType TokenType { get; private set; }
+
+        public string? GetString()
+        {
+            var r = new Utf8JsonReader(lastTokenBytes, isFinalBlock: true, state: default);
+            return r.Read() ? r.GetString() : null;
+        }
+
+        public bool TryGetInt32(out int value)
+        {
+            var r = new Utf8JsonReader(lastTokenBytes, isFinalBlock: true, state: default);
+            if (r.Read() && r.TokenType == JsonTokenType.Number && r.TryGetInt32(out value))
+                return true;
+            value = 0;
+            return false;
+        }
+
+        public bool TryGetDateTimeOffset(out DateTimeOffset value)
+        {
+            var r = new Utf8JsonReader(lastTokenBytes, isFinalBlock: true, state: default);
+            if (r.Read() && r.TokenType == JsonTokenType.String && r.TryGetDateTimeOffset(out value))
+                return true;
+            value = default;
+            return false;
+        }
+
+        public async ValueTask<bool> ReadTokenAsync(CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                if (TryReadSingleToken(out var hasToken))
+                    return hasToken;
+
+                await FillMoreAsync(cancellationToken);
+            }
+        }
+
+        public async ValueTask<byte[]?> ReadArrayElementAsync(CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                if (TryReadArrayElement(out var element, out var ended))
+                    return ended ? null : element;
+
+                await FillMoreAsync(cancellationToken);
+            }
+        }
+
+        public async ValueTask SkipValueAsync(CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                if (TrySkipSingleValue())
+                    return;
+
+                await FillMoreAsync(cancellationToken);
+            }
+        }
+
+        private bool TryReadSingleToken(out bool hasToken)
+        {
+            var r = new Utf8JsonReader(buffer.AsSpan(0, validBytes), isFinalBlock, state);
+            if (!r.Read())
+            {
+                hasToken = false;
+                return isFinalBlock;
+            }
+
+            TokenType = r.TokenType;
+            var start = (int)r.TokenStartIndex;
+            var consumed = (int)r.BytesConsumed;
+            lastTokenBytes = TokenType is JsonTokenType.PropertyName or JsonTokenType.String or JsonTokenType.Number
+                ? buffer.AsSpan(start, consumed - start).ToArray()
+                : null;
+            Consume(consumed, r.CurrentState);
+            hasToken = true;
+            return true;
+        }
+
+        private bool TryReadArrayElement(out byte[]? element, out bool ended)
+        {
+            var r = new Utf8JsonReader(buffer.AsSpan(0, validBytes), isFinalBlock, state);
+            if (!r.Read())
+            {
+                if (isFinalBlock)
+                    throw new InvalidDataException("Invalid account export response.");
+                element = null;
+                ended = false;
+                return false;
+            }
+
+            if (r.TokenType == JsonTokenType.EndArray)
+            {
+                Consume((int)r.BytesConsumed, r.CurrentState);
+                element = null;
+                ended = true;
+                return true;
+            }
+
+            if (r.TokenType != JsonTokenType.StartObject)
+                throw new InvalidDataException("Invalid account export response.");
+
+            var start = (int)r.TokenStartIndex;
+            if (!r.TrySkip())
+            {
+                if (isFinalBlock)
+                    throw new InvalidDataException("Invalid account export response.");
+                element = null;
+                ended = false;
+                return false;
+            }
+
+            var consumed = (int)r.BytesConsumed;
+            element = buffer.AsSpan(start, consumed - start).ToArray();
+            Consume(consumed, r.CurrentState);
+            ended = false;
+            return true;
+        }
+
+        private bool TrySkipSingleValue()
+        {
+            var r = new Utf8JsonReader(buffer.AsSpan(0, validBytes), isFinalBlock, state);
+            if (!r.Read() || !r.TrySkip())
+            {
+                if (isFinalBlock)
+                    throw new InvalidDataException("Invalid account export response.");
+                return false;
+            }
+
+            Consume((int)r.BytesConsumed, r.CurrentState);
+            return true;
+        }
+
+        private void Consume(int bytesConsumed, JsonReaderState nextState)
+        {
+            var remaining = validBytes - bytesConsumed;
+            if (remaining > 0)
+                Buffer.BlockCopy(buffer, bytesConsumed, buffer, 0, remaining);
+            validBytes = remaining;
+            state = nextState;
+        }
+
+        private async ValueTask FillMoreAsync(CancellationToken cancellationToken)
+        {
+            if (validBytes == buffer.Length)
+            {
+                if (buffer.Length >= MaxExportElementBytes)
+                    throw new InvalidDataException("An exported deck exceeds the maximum allowed size.");
+                Array.Resize(ref buffer, Math.Min(buffer.Length * 2, MaxExportElementBytes));
+            }
+
+            var read = await stream.ReadAsync(buffer.AsMemory(validBytes, buffer.Length - validBytes), cancellationToken);
+            if (read == 0)
+                isFinalBlock = true;
+            else
+                validBytes += read;
+        }
     }
 
     public async Task<AccountDeletionResult> DeleteAllForOwnerAsync(
@@ -442,6 +716,19 @@ public sealed class HttpPrivateDeckRepository : IPrivateDeckRepository
         return normalized;
     }
 
+    private static T DeserializeRequired<T>(byte[] utf8Json, string errorMessage)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<T>(utf8Json, JsonOptions)
+                ?? throw new InvalidDataException(errorMessage);
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException(errorMessage, ex);
+        }
+    }
+
     private static T DeserializeRequired<T>(string json, string errorMessage)
     {
         try
@@ -491,14 +778,6 @@ public sealed class HttpPrivateDeckRepository : IPrivateDeckRepository
     private sealed class ErrorResponseDto
     {
         public string? Error { get; set; }
-    }
-
-    private sealed class ExportResponseDto
-    {
-        public int SchemaVersion { get; set; }
-        public DateTimeOffset ExportedUtc { get; set; }
-        public string? OwnerId { get; set; }
-        public List<StoredDeckEnvelope>? Decks { get; set; }
     }
 
     private sealed class DeleteAccountResponseDto

@@ -44,7 +44,17 @@ else
         }
 
         var parameters = ParseCallbackParameters(Navigation.Uri);
-        var validation = await boundary.ValidateCallbackAsync(parameters);
+        AuthCallbackResult validation;
+        try
+        {
+            validation = await boundary.ValidateCallbackAsync(parameters);
+        }
+        catch (Exception ex) when (ex is JSException or InvalidOperationException)
+        {
+            errorMessage = "Browser session storage is unavailable, so sign-in could not be verified. Enable storage and start sign-in again; your local decks remain untouched.";
+            return;
+        }
+
         if (!validation.Succeeded)
         {
             errorMessage = validation.Message;
