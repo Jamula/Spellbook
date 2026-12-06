@@ -354,3 +354,99 @@ test('zero-dimension HEVC .MOV and MediaError reject immediately with actionable
   video.error = { code: 4 };
   await assert.rejects(media.scanVideo('video-preview'), /\[VIDEO_CODEC_UNSUPPORTED\]/);
 });
+
+test('video.load() from NETWORK_IDLE ignores expected replacement abort while subsequent abort still fails', async () => {
+  const video = createVideo();
+  video.src = 'blob:local-mov';
+  video.networkState = 1; // NETWORK_IDLE
+  video.readyState = 0;
+  let loadCalls = 0;
+  video.load = () => {
+    loadCalls++;
+    queueMicrotask(() => {
+      // Spec-compliant queued abort from the superseded idle load, followed by new metadata/data.
+      video.dispatch('abort');
+      video.duration = 0.05;
+      video.readyState = 2;
+      video.dispatch('loadedmetadata');
+      video.dispatch('loadeddata');
+    });
+  };
+  const media = createMedia(video, async () => ({ data: { text: 'Island', confidence: 92 } }));
+
+  const result = await media.scanVideo('video-preview');
+  assert.equal(loadCalls, 1);
+  assert.equal(result.cancelled, false);
+  assert.equal(result.frames.length, 1);
+  assert.equal(result.frames[0].text, 'Island');
+  assert.equal(video.listenerCount('abort'), 0);
+
+  // A second abort after the expected load-kick abort still rejects cleanly.
+  const failingVideo = createVideo();
+  failingVideo.src = 'blob:local-mov';
+  failingVideo.networkState = 1;
+  failingVideo.readyState = 0;
+  failingVideo.load = () => {
+    queueMicrotask(() => {
+      failingVideo.dispatch('abort');
+      failingVideo.dispatch('abort');
+    });
+  };
+  const failingMedia = createMedia(failingVideo);
+  await assert.rejects(failingMedia.scanVideo('video-preview'), /\[VIDEO_CODEC_UNSUPPORTED\]/);
+  assert.equal(failingVideo.listenerCount('abort'), 0);
+});
+
+test('cancelling while awaiting async codec inspection returns cancelled instead of throwing', async () => {
+  const hevcBytes = buildUnplayableHevcMov(1.5);
+  const makeDeferredFile = () => {
+    let entered, release;
+    const started = new Promise(resolve => { entered = resolve; });
+    const file = {
+      name: '20261107_031908000_iOS.MOV',
+      type: 'video/quicktime',
+      size: hevcBytes.byteLength,
+      arrayBuffer: () => {
+        entered();
+        return new Promise(resolve => { release = resolve; });
+      }
+    };
+    return { file, started, release: () => release(hevcBytes.buffer.slice(hevcBytes.byteOffset, hevcBytes.byteOffset + hevcBytes.byteLength)) };
+  };
+
+  // Case 1: catch-block async codec probe cancelled mid-flight after MediaError.
+  const video1 = createVideo();
+  video1.readyState = 0;
+  video1.error = { code: 4 };
+  const deferred1 = makeDeferredFile();
+  const picker1 = { files: [deferred1.file] };
+  const media1 = createMedia(video1, undefined, { elements: [['card-media-picker', picker1]], mockUrl: true });
+  media1.prepareVideo('card-media-picker');
+
+  const scan1 = media1.scanVideo('video-preview');
+  await deferred1.started;
+  media1.cancelVideoScan();
+  deferred1.release();
+  const res1 = await scan1;
+  assert.equal(res1.cancelled, true);
+  assert.equal(res1.frames.length, 0);
+
+  // Case 2: zero-dimension async codec probe cancelled mid-flight.
+  const video2 = createVideo();
+  video2.duration = 1.5;
+  video2.readyState = 2;
+  video2.videoWidth = 0;
+  video2.videoHeight = 0;
+  const deferred2 = makeDeferredFile();
+  const picker2 = { files: [deferred2.file] };
+  const media2 = createMedia(video2, undefined, { elements: [['card-media-picker', picker2]], mockUrl: true });
+  media2.prepareVideo('card-media-picker');
+
+  const scan2 = media2.scanVideo('video-preview');
+  await deferred2.started;
+  media2.cancelVideoScan();
+  deferred2.release();
+  const res2 = await scan2;
+  assert.equal(res2.cancelled, true);
+  assert.equal(res2.frames.length, 0);
+});

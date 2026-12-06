@@ -380,17 +380,20 @@ window.spellbookMedia = (() => {
     if (ready()) return Promise.resolve(true);
     return new Promise((resolve, reject) => {
       let settled = false;
+      const shouldKickLoad = video.readyState === 0 && (video.networkState === 0 || video.networkState === 1) && (video.currentSrc || video.src) && typeof video.load === "function";
+      let ignoreLoadAbort = shouldKickLoad;
       const timeout = setTimeout(() => finish(new Error("[VIDEO_TIMEOUT] Video metadata timed out")), 15000);
       const finish = (error, metadataReady = true) => {
         if (settled) return;
         settled = true;
+        ignoreLoadAbort = false;
         clearTimeout(timeout);
         video.removeEventListener("loadedmetadata", check);
         video.removeEventListener("durationchange", check);
         video.removeEventListener("loadeddata", check);
         video.removeEventListener("canplay", check);
         video.removeEventListener("error", failed);
-        video.removeEventListener("abort", failed);
+        video.removeEventListener("abort", aborted);
         signal.removeEventListener("abort", cancelled);
         if (error) reject(error);
         else resolve(metadataReady);
@@ -401,16 +404,24 @@ window.spellbookMedia = (() => {
         else if (ready()) finish(null, true);
       };
       const failed = () => finish(describeVideoError(video, "[VIDEO_CODEC_UNSUPPORTED] Video metadata could not be loaded"));
+      const aborted = () => {
+        // Calling video.load() from NETWORK_IDLE queues an expected abort event for the superseded load.
+        if (ignoreLoadAbort) {
+          ignoreLoadAbort = false;
+          return;
+        }
+        failed();
+      };
       const cancelled = () => finish(null, false);
       video.addEventListener("loadedmetadata", check);
       video.addEventListener("durationchange", check);
       video.addEventListener("loadeddata", check);
       video.addEventListener("canplay", check);
       video.addEventListener("error", failed);
-      video.addEventListener("abort", failed);
+      video.addEventListener("abort", aborted);
       signal.addEventListener("abort", cancelled, { once: true });
-      if (video.readyState === 0 && (video.networkState === 0 || video.networkState === 1) && (video.currentSrc || video.src) && typeof video.load === "function") {
-        try { video.load(); } catch { /* ignore */ }
+      if (shouldKickLoad) {
+        try { video.load(); } catch { ignoreLoadAbort = false; }
       }
       check();
     });
@@ -499,6 +510,7 @@ window.spellbookMedia = (() => {
         if (!seekReady || stopped()) break;
         if (!video.videoWidth || !video.videoHeight) {
           const codecInfo = await inspectLocalVideoCodec(activeVideoFile);
+          if (stopped()) break;
           throw codecInfo.isHevc
             ? new Error("[VIDEO_CODEC_UNSUPPORTED] HEVC/HDR .MOV visual track could not be decoded in this browser")
             : new Error("[VIDEO_NO_VISUAL_TRACK] This video has no decodable visual frames");
@@ -524,6 +536,7 @@ window.spellbookMedia = (() => {
       if (stopped()) return { frames, cancelled: true, sampledFrames, uniformFrames };
       if (video.error || (error instanceof Error && /^\[VIDEO_(?:CODEC_UNSUPPORTED|TIMEOUT)\]/.test(error.message))) {
         const codecInfo = await inspectLocalVideoCodec(activeVideoFile);
+        if (stopped()) return { frames, cancelled: true, sampledFrames, uniformFrames };
         if (codecInfo.isHevc) {
           throw describeVideoError(video, error instanceof Error ? error.message : "Video could not be decoded", codecInfo);
         }
