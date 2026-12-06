@@ -29,10 +29,16 @@ public sealed class AnalyticsConsentServiceTests
     public void MeasurementIdValidatorNormalizesValidIdsAndRejectsInvalidValues(string? raw, string? expected)
     {
         TestChecks.AreEqual(expected, Ga4MeasurementIdValidator.Normalize(raw));
-        var config = new AnalyticsConfiguration(raw);
+        var config = new AnalyticsConfiguration(raw, enhancedMeasurementDisabledConfirmed: true);
         TestChecks.AreEqual(expected is not null, config.IsGa4Configured);
         TestChecks.AreEqual(expected, config.Ga4MeasurementId);
+        TestChecks.IsTrue(config.EnhancedMeasurementDisabledConfirmed);
         TestChecks.IsFalse(config.IsClarityEnabled);
+
+        // Even a valid Measurement ID stays disabled unless Enhanced Measurement is confirmed disabled.
+        var unconfirmed = new AnalyticsConfiguration(raw, enhancedMeasurementDisabledConfirmed: false);
+        TestChecks.IsFalse(unconfirmed.IsGa4Configured);
+        TestChecks.IsFalse(unconfirmed.EnhancedMeasurementDisabledConfirmed);
     }
 
     [TestMethod]
@@ -72,37 +78,46 @@ public sealed class AnalyticsConsentServiceTests
     }
 
     [TestMethod]
-    public async Task UnconfiguredServiceBlocksOptInAndNeverCallsTrack()
+    public async Task UnconfiguredOrUnconfirmedServiceBlocksOptInAndNeverCallsTrack()
     {
         using var context = new BunitContext();
-        var service = new AnalyticsConsentService(context.JSInterop.JSRuntime, new AnalyticsConfiguration(""));
+        foreach (var config in new[]
+        {
+            new AnalyticsConfiguration("", enhancedMeasurementDisabledConfirmed: true),
+            new AnalyticsConfiguration("G-ABC1234567", enhancedMeasurementDisabledConfirmed: false)
+        })
+        {
+            var service = new AnalyticsConsentService(context.JSInterop.JSRuntime, config);
 
-        TestChecks.IsFalse(service.IsGa4Configured);
-        TestChecks.IsFalse(service.IsClarityEnabled);
-        TestChecks.IsNull(service.Ga4MeasurementId);
+            TestChecks.IsFalse(service.IsGa4Configured);
+            TestChecks.IsFalse(service.IsClarityEnabled);
+            TestChecks.AreEqual(config.EnhancedMeasurementDisabledConfirmed, service.EnhancedMeasurementDisabledConfirmed);
 
-        var optIn = await service.OptInUsageAsync();
-        TestChecks.IsTrue(optIn.Unavailable);
-        TestChecks.IsFalse(optIn.Saved);
-        TestChecks.IsFalse(optIn.State.Active);
-        TestChecks.Empty(context.JSInterop.Invocations);
+            var optIn = await service.OptInUsageAsync();
+            TestChecks.IsTrue(optIn.Unavailable);
+            TestChecks.IsFalse(optIn.Saved);
+            TestChecks.IsFalse(optIn.State.Active);
+            TestChecks.Empty(context.JSInterop.Invocations);
 
-        TestChecks.IsFalse(await service.TrackEventAsync(AnalyticsEventAllowlist.PageView));
-        TestChecks.Empty(context.JSInterop.Invocations);
+            TestChecks.IsFalse(await service.TrackEventAsync(AnalyticsEventAllowlist.PageView));
+            TestChecks.Empty(context.JSInterop.Invocations);
+        }
     }
 
     [TestMethod]
     public async Task ServiceInitializesNormalizesClarityFalseTracksOnlyWhenActiveAndFailsClosedOnErrors()
     {
         using var context = new BunitContext();
-        context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567")
+        context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
             .SetResult(new AnalyticsConsentState(Usage: true, Recordings: true, Decided: true, Configured: true, Active: true));
         context.JSInterop.Setup<bool>("spellbookPrivacy.track", AnalyticsEventAllowlist.PageView).SetResult(true);
         context.JSInterop.Setup<bool>("spellbookPrivacy.track", AnalyticsEventAllowlist.DeckCreated)
             .SetException(new JSException("blocked"));
         context.JSInterop.Setup<bool>("spellbookPrivacy.revoke").SetResult(true);
 
-        var service = new AnalyticsConsentService(context.JSInterop.JSRuntime, new AnalyticsConfiguration("G-ABC1234567"));
+        var service = new AnalyticsConsentService(
+            context.JSInterop.JSRuntime,
+            new AnalyticsConfiguration("G-ABC1234567", enhancedMeasurementDisabledConfirmed: true));
         var notifications = 0;
         service.StateChanged += () => notifications++;
 
@@ -116,6 +131,7 @@ public sealed class AnalyticsConsentServiceTests
         TestChecks.IsFalse(state.Recordings);
         TestChecks.IsTrue(state.Active);
         TestChecks.AreEqual("G-ABC1234567", service.Ga4MeasurementId);
+        TestChecks.IsTrue(service.EnhancedMeasurementDisabledConfirmed);
         TestChecks.AreEqual(1, notifications);
 
         // Allowlisted event without payload sends through JS.
@@ -148,19 +164,23 @@ public sealed class AnalyticsConsentServiceTests
     public async Task ServiceHandlesNullOrThrowingConfigureAndRevokeGracefully()
     {
         using var nullContext = new BunitContext();
-        nullContext.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567")
+        nullContext.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
             .SetResult(null);
-        var nullService = new AnalyticsConsentService(nullContext.JSInterop.JSRuntime, new AnalyticsConfiguration("G-ABC1234567"));
+        var nullService = new AnalyticsConsentService(
+            nullContext.JSInterop.JSRuntime,
+            new AnalyticsConfiguration("G-ABC1234567", enhancedMeasurementDisabledConfirmed: true));
         var nullState = await nullService.InitializeAsync();
         TestChecks.IsFalse(nullState.Active);
         TestChecks.IsTrue(nullState.Configured);
 
         using var errorContext = new BunitContext();
-        errorContext.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567")
+        errorContext.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
             .SetException(new JSException("blocked"));
         errorContext.JSInterop.Setup<bool>("spellbookPrivacy.revoke")
             .SetException(new JSException("blocked"));
-        var errorService = new AnalyticsConsentService(errorContext.JSInterop.JSRuntime, new AnalyticsConfiguration("G-ABC1234567"));
+        var errorService = new AnalyticsConsentService(
+            errorContext.JSInterop.JSRuntime,
+            new AnalyticsConfiguration("G-ABC1234567", enhancedMeasurementDisabledConfirmed: true));
 
         var initState = await errorService.InitializeAsync();
         TestChecks.IsFalse(initState.Usage);
@@ -182,13 +202,17 @@ public sealed class AnalyticsConsentServiceTests
         context.JSInterop.Setup<string?>("spellbookStorage.get", "spellbook.decks.v1").SetResult(storedJson);
         context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.JSInterop.SetupVoid("spellbookStorage.download", _ => true).SetVoidResult();
+        context.JSInterop.Setup<int>("spellbookStorage.subscribe", _ => true).SetResult(1);
+        context.JSInterop.SetupVoid("spellbookStorage.unsubscribe", _ => true).SetVoidResult();
         context.JSInterop.Setup<bool>("spellbookFeedback.open", _ => true).SetResult(false);
         context.JSInterop.Setup<string[]?>("spellbookTheme.load").SetResult(null);
-        context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567")
+        context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
             .SetResult(new AnalyticsConsentState(Usage: true, Recordings: false, Decided: true, Configured: true, Active: true));
         context.JSInterop.Setup<bool>("spellbookPrivacy.track", _ => true).SetResult(true);
 
-        var analytics = new AnalyticsConsentService(context.JSInterop.JSRuntime, new AnalyticsConfiguration("G-ABC1234567"));
+        var analytics = new AnalyticsConsentService(
+            context.JSInterop.JSRuntime,
+            new AnalyticsConfiguration("G-ABC1234567", enhancedMeasurementDisabledConfirmed: true));
         context.Services.AddSingleton(analytics);
         context.Services.AddScoped<DeckStore>();
 

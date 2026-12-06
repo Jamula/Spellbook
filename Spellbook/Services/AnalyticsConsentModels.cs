@@ -19,14 +19,19 @@ public static partial class Ga4MeasurementIdValidator
 
 public sealed record AnalyticsConfiguration
 {
-    public AnalyticsConfiguration(string? ga4MeasurementId = null)
+    public AnalyticsConfiguration(string? ga4MeasurementId = null, bool enhancedMeasurementDisabledConfirmed = false)
     {
         Ga4MeasurementId = Ga4MeasurementIdValidator.Normalize(ga4MeasurementId);
+        EnhancedMeasurementDisabledConfirmed = enhancedMeasurementDisabledConfirmed;
     }
 
     public string? Ga4MeasurementId { get; }
 
-    public bool IsGa4Configured => Ga4MeasurementId is not null;
+    public bool EnhancedMeasurementDisabledConfirmed { get; }
+
+    // GA4 stays disabled unless a valid Measurement ID is supplied AND stream Enhanced Measurement
+    // (such as outbound link click tracking on Scryfall card links) is confirmed disabled.
+    public bool IsGa4Configured => Ga4MeasurementId is not null && EnhancedMeasurementDisabledConfirmed;
 
     // Microsoft Clarity remains omitted unless explicitly approved after real iPhone masking verification.
     public bool IsClarityEnabled => false;

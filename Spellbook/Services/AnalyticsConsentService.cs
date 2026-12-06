@@ -17,6 +17,8 @@ public sealed class AnalyticsConsentService
 
     public bool IsGa4Configured => configuration.IsGa4Configured;
 
+    public bool EnhancedMeasurementDisabledConfirmed => configuration.EnhancedMeasurementDisabledConfirmed;
+
     public bool IsClarityEnabled => configuration.IsClarityEnabled;
 
     public string? Ga4MeasurementId => configuration.Ga4MeasurementId;
@@ -33,7 +35,8 @@ public sealed class AnalyticsConsentService
         {
             var reported = await js.InvokeAsync<AnalyticsConsentState?>(
                 "spellbookPrivacy.configure",
-                configuration.Ga4MeasurementId);
+                configuration.Ga4MeasurementId,
+                configuration.EnhancedMeasurementDisabledConfirmed);
             CurrentState = NormalizeState(reported);
         }
         catch (JSException)
@@ -57,7 +60,10 @@ public sealed class AnalyticsConsentService
 
         try
         {
-            await js.InvokeAsync<AnalyticsConsentState?>("spellbookPrivacy.configure", configuration.Ga4MeasurementId);
+            await js.InvokeAsync<AnalyticsConsentState?>(
+                "spellbookPrivacy.configure",
+                configuration.Ga4MeasurementId,
+                configuration.EnhancedMeasurementDisabledConfirmed);
             var saved = await js.InvokeAsync<bool>("spellbookPrivacy.setConsent", true, false);
             var reported = await js.InvokeAsync<AnalyticsConsentState?>("spellbookPrivacy.read");
             CurrentState = NormalizeState(reported);

@@ -8,7 +8,10 @@ const source = fs.readFileSync(path.join(__dirname, '../Spellbook/wwwroot/js/pri
 const allowlistedEvents = ['page_view', 'deck_created', 'card_added', 'backup_exported', 'feedback_opened'];
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
-function createFakeDom({ initialCookies = '_ga=GA1.1.1; _ga_ABC123=GS1.1; _gid=GA1.2.2; _gat_gtag=1; theme=blue-green' } = {}) {
+function createFakeDom({
+  initialCookies = '_ga=GA1.1.1; _ga_ABC123=GS1.1; _gid=GA1.2.2; _gat_gtag=1; theme=blue-green',
+  referrer = 'https://preview.spellbook.pages.dev/deck/11111111-2222-3333-4444-555555555555'
+} = {}) {
   const appended = [];
   const expiredCookies = [];
   let cookieJar = initialCookies;
@@ -26,6 +29,7 @@ function createFakeDom({ initialCookies = '_ga=GA1.1.1; _ga_ABC123=GS1.1; _gid=G
   };
   const document = {
     head,
+    referrer,
     get cookie() {
       return cookieJar;
     },
@@ -57,8 +61,16 @@ function createFakeDom({ initialCookies = '_ga=GA1.1.1; _ga_ABC123=GS1.1; _gid=G
   return { document, appended, expiredCookies };
 }
 
-function browser({ storage = {}, blocked = false, withDom = false, trapDom = false, origin = 'https://spellbook.pages.dev' } = {}) {
-  const store = new Map(Object.entries(storage));
+function browser({
+  storage = {},
+  sharedStore = null,
+  blocked = false,
+  withDom = false,
+  trapDom = false,
+  origin = 'https://preview.spellbook.pages.dev',
+  withStorageEvents = false
+} = {}) {
+  const store = sharedStore ?? new Map(Object.entries(storage));
   const localStorage = {
     getItem(k) {
       if (blocked) throw Error('blocked');
@@ -69,7 +81,25 @@ function browser({ storage = {}, blocked = false, withDom = false, trapDom = fal
       store.set(k, String(next));
     }
   };
-  const windowObj = { location: { origin, href: `${origin}/deck/11111111-2222-3333-4444-555555555555?secret=1` } };
+  const parsedOrigin = new URL(origin);
+  const listeners = new Map();
+  const windowObj = {
+    location: {
+      origin: parsedOrigin.origin,
+      hostname: parsedOrigin.hostname,
+      protocol: parsedOrigin.protocol,
+      href: `${parsedOrigin.origin}/deck/11111111-2222-3333-4444-555555555555?secret=1`
+    }
+  };
+  if (withStorageEvents) {
+    windowObj.addEventListener = (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    };
+  }
+  const dispatchStorage = (event) => {
+    for (const fn of listeners.get('storage') ?? []) fn(event);
+  };
   const globals = { window: windowObj, localStorage };
   let dom = null;
   if (trapDom) {
@@ -84,12 +114,12 @@ function browser({ storage = {}, blocked = false, withDom = false, trapDom = fal
   }
   const context = vm.createContext(globals);
   vm.runInContext(source, context);
-  return { api: context.window.spellbookPrivacy, window: context.window, store, dom };
+  return { api: context.window.spellbookPrivacy, window: context.window, store, dom, dispatchStorage };
 }
 
 test('zero DOM/script/network activity before consent even when a valid GA4 ID is configured', () => {
   const env = browser({ trapDom: true });
-  const initial = env.api.configure('G-ABC1234567');
+  const initial = env.api.configure('G-ABC1234567', true);
   assert.deepEqual(plain(initial), { usage: false, recordings: false, decided: false, configured: true, active: false });
   assert.equal(env.window.gtag, undefined);
   assert.equal(env.window.dataLayer, undefined);
@@ -102,17 +132,30 @@ test('zero DOM/script/network activity before consent even when a valid GA4 ID i
   assert.equal(env.api.track('page_view'), false);
 });
 
-test('missing or invalid GA4 Measurement IDs stay disabled even on opt-in or forged storage', () => {
+test('missing, invalid, or unverified-enhanced-measurement GA4 configs stay disabled even on opt-in or forged storage', () => {
   for (const invalidId of [null, undefined, '', '   ', 'UA-123456-1', 'GTM-ABC1234', 'G-12345', 'G-ABCDEFGHIJKLMNOPQRSTU', 'g-abc1234567', 'G-ABC1234567&evil=1', 'https://evil.example/G-ABC1234567']) {
     const env = browser({
       storage: { 'spellbook.privacy.v2': JSON.stringify({ usage: true, recordings: true, decided: true }) },
       trapDom: true
     });
-    const state = env.api.configure(invalidId);
+    const state = env.api.configure(invalidId, true);
     assert.equal(state.configured, false, `Expected invalid ID to be rejected: ${String(invalidId)}`);
     assert.equal(state.active, false);
     assert.equal(state.recordings, false);
     assert.equal(env.api.setConsent(true, true), false);
+    assert.equal(env.api.track('page_view'), false);
+  }
+
+  // Valid GA4 ID WITHOUT confirmed disabled Enhanced Measurement must stay disabled.
+  for (const flag of [undefined, null, false, 'true', 1]) {
+    const env = browser({
+      storage: { 'spellbook.privacy.v2': JSON.stringify({ usage: true, recordings: false, decided: true }) },
+      trapDom: true
+    });
+    const state = env.api.configure('G-ABC1234567', flag);
+    assert.equal(state.configured, false, `Expected unverified enhanced-measurement flag to fail closed: ${String(flag)}`);
+    assert.equal(state.active, false);
+    assert.equal(env.api.setConsent(true, false), false);
     assert.equal(env.api.track('page_view'), false);
   }
 });
@@ -122,14 +165,14 @@ test('legacy v1 stored consent never authorizes v2 GA4 loading or tracking', () 
     storage: { 'spellbook.privacy.v1': JSON.stringify({ usage: true, recordings: true }) },
     trapDom: true
   });
-  const state = env.api.configure('G-ABC1234567');
+  const state = env.api.configure('G-ABC1234567', true);
   assert.deepEqual(plain(state), { usage: false, recordings: false, decided: false, configured: true, active: false });
   assert.equal(env.api.track('page_view'), false);
 });
 
-test('explicit opt-in with valid GA4 ID dynamically injects gtag once, enforces strict allowlist, and omits Clarity', () => {
-  const env = browser({ withDom: true });
-  env.api.configure('  G-ABC1234567  ');
+test('explicit opt-in with valid GA4 ID dynamically injects gtag once, clears referrer, disables automatic collection, configures host-only cookies, enforces strict allowlist, and omits Clarity', () => {
+  const env = browser({ withDom: true, origin: 'https://preview.spellbook.pages.dev' });
+  env.api.configure('  G-ABC1234567  ', true);
   assert.equal(env.dom.appended.length, 0);
 
   // Even when recordings=true is passed, Clarity remains omitted (recordings=false).
@@ -143,10 +186,10 @@ test('explicit opt-in with valid GA4 ID dynamically injects gtag once, enforces 
 
   // Re-opting in or re-configuring same ID is idempotent and does not duplicate script tags.
   assert.equal(env.api.setConsent(true, false), true);
-  env.api.configure('G-ABC1234567');
+  env.api.configure('G-ABC1234567', true);
   assert.equal(env.dom.appended.length, 1);
 
-  // Verify Basic Consent Mode and safe config without deck URL or ad signals.
+  // Verify Basic Consent Mode, global gtag('set') lock-down, cleared page_referrer, and host-only cookie_domain.
   const calls = env.window.dataLayer.map(args => Array.from(args));
   assert.deepEqual(plain(calls[0]), ['consent', 'default', {
     analytics_storage: 'granted',
@@ -154,29 +197,44 @@ test('explicit opt-in with valid GA4 ID dynamically injects gtag once, enforces 
     ad_user_data: 'denied',
     ad_personalization: 'denied'
   }]);
-  assert.equal(calls[1][0], 'js');
-  assert.deepEqual(plain(calls[2]), ['config', 'G-ABC1234567', {
+  assert.deepEqual(plain(calls[1]), ['set', {
+    page_location: 'https://preview.spellbook.pages.dev/',
+    page_title: 'Spellbook',
+    page_referrer: '',
+    allow_google_signals: false,
+    allow_ad_personalization_signals: false,
+    allow_enhanced_conversions: false
+  }]);
+  assert.equal(calls[2][0], 'js');
+  assert.deepEqual(plain(calls[3]), ['config', 'G-ABC1234567', {
     send_page_view: false,
     anonymize_ip: true,
     allow_google_signals: false,
     allow_ad_personalization_signals: false,
-    page_location: 'https://spellbook.pages.dev/',
-    page_title: 'Spellbook'
+    allow_enhanced_conversions: false,
+    cookie_domain: 'none',
+    cookie_flags: 'SameSite=Lax;Secure',
+    page_location: 'https://preview.spellbook.pages.dev/',
+    page_title: 'Spellbook',
+    page_referrer: ''
   }]);
 
-  // Every allowlisted event sends cleanly with sanitized root location and zero user/deck/card data.
+  // Every allowlisted event sends cleanly with sanitized root location, cleared referrer, and zero user/deck/card data.
   for (const name of allowlistedEvents) {
     assert.equal(env.api.track(name), true);
   }
-  const eventCalls = env.window.dataLayer.slice(3).map(args => Array.from(args));
+  const eventCalls = env.window.dataLayer.slice(4).map(args => Array.from(args));
   assert.equal(eventCalls.length, allowlistedEvents.length);
   for (let i = 0; i < allowlistedEvents.length; i++) {
     assert.deepEqual(plain(eventCalls[i]), ['event', allowlistedEvents[i], {
       send_to: 'G-ABC1234567',
-      page_location: 'https://spellbook.pages.dev/',
-      page_title: 'Spellbook'
+      page_location: 'https://preview.spellbook.pages.dev/',
+      page_title: 'Spellbook',
+      page_referrer: ''
     }]);
   }
+  // Confirm deck GUID from document.referrer never appears anywhere in dataLayer.
+  assert.equal(JSON.stringify(plain(env.window.dataLayer)).includes('11111111-2222-3333-4444-555555555555'), false);
 
   // Disallowed event names and ANY payload (card/deck/ID/PII/media/JSON) are strictly rejected.
   const countBeforeRejected = env.window.dataLayer.length;
@@ -192,9 +250,9 @@ test('explicit opt-in with valid GA4 ID dynamically injects gtag once, enforces 
   assert.equal(env.window.dataLayer.length, countBeforeRejected);
 });
 
-test('one-click revocation immediately stops tracking, removes script, clears state, expires GA cookies, and persists across reload', () => {
-  const env = browser({ withDom: true });
-  env.api.configure('G-ABC1234567');
+test('one-click revocation immediately stops tracking, removes script, clears state, expires host and domain-scoped GA cookies, and persists across reload', () => {
+  const env = browser({ withDom: true, origin: 'https://preview.spellbook.pages.dev' });
+  env.api.configure('G-ABC1234567', true);
   assert.equal(env.api.setConsent(true, false), true);
   assert.equal(env.api.track('deck_created'), true);
   assert.equal(env.dom.appended.length, 1);
@@ -207,11 +265,15 @@ test('one-click revocation immediately stops tracking, removes script, clears st
   assert.equal(env.window.dataLayer.length, 0);
   assert.equal(env.api.track('page_view'), false);
 
-  // Only GA cookies are expired; app cookies such as theme are untouched.
-  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_ga=')));
-  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_ga_ABC123=')));
-  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_gid=')));
-  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_gat_gtag=')));
+  // Host-only AND ancestor domain-scoped GA cookies are expired; app cookies such as theme are untouched.
+  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_ga=;') && !c.includes('domain=')));
+  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_ga=;') && c.includes('domain=preview.spellbook.pages.dev')));
+  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_ga=;') && c.includes('domain=.preview.spellbook.pages.dev')));
+  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_ga=;') && c.includes('domain=spellbook.pages.dev')));
+  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_ga=;') && c.includes('domain=.spellbook.pages.dev')));
+  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_ga_ABC123=;')));
+  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_gid=;')));
+  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_gat_gtag=;')));
   assert.equal(env.dom.expiredCookies.some(c => c.startsWith('theme=')), false);
 
   // Reloading with persisted refusal keeps GA4 off and touches zero DOM.
@@ -219,7 +281,7 @@ test('one-click revocation immediately stops tracking, removes script, clears st
     storage: { 'spellbook.privacy.v2': env.store.get('spellbook.privacy.v2') },
     trapDom: true
   });
-  assert.deepEqual(plain(reloaded.api.configure('G-ABC1234567')), {
+  assert.deepEqual(plain(reloaded.api.configure('G-ABC1234567', true)), {
     usage: false,
     recordings: false,
     decided: true,
@@ -235,11 +297,58 @@ test('one-click revocation immediately stops tracking, removes script, clears st
   assert.equal(env.api.track('card_added'), true);
 });
 
-test('returning opted-in user reloads GA4 only when a valid Measurement ID is configured', () => {
+test('revoking consent or clearing storage propagates immediately across other open tabs', () => {
+  // Scenario A: two open tabs sharing localStorage without storage event delivery (re-checked on track).
+  const shared = new Map();
+  const tab1 = browser({ sharedStore: shared, withDom: true });
+  const tab2 = browser({ sharedStore: shared, withDom: true });
+  tab1.api.configure('G-ABC1234567', true);
+  tab2.api.configure('G-ABC1234567', true);
+  assert.equal(tab1.api.setConsent(true, false), true);
+  assert.equal(tab2.api.setConsent(true, false), true);
+  assert.equal(tab2.api.track('page_view'), true);
+  assert.equal(tab2.dom.appended.length, 1);
+
+  // Tab 1 revokes consent; Tab 2 must refuse tracking and immediately disable GA4.
+  assert.equal(tab1.api.revoke(), true);
+  assert.equal(tab2.api.track('deck_created'), false);
+  assert.equal(tab2.window['ga-disable-G-ABC1234567'], true);
+  assert.equal(tab2.dom.appended.length, 0);
+  assert.equal(tab2.window.gtag, undefined);
+  assert.deepEqual(plain(tab2.api.read()), { usage: false, recordings: false, decided: true, configured: true, active: false });
+
+  // Scenario B: storage event propagates revocation proactively before track() is called.
+  const sharedEvents = new Map();
+  const tabA = browser({ sharedStore: sharedEvents, withDom: true, withStorageEvents: true });
+  const tabB = browser({ sharedStore: sharedEvents, withDom: true, withStorageEvents: true });
+  tabA.api.configure('G-ABC1234567', true);
+  tabB.api.configure('G-ABC1234567', true);
+  assert.equal(tabA.api.setConsent(true, false), true);
+  assert.equal(tabB.api.setConsent(true, false), true);
+  assert.equal(tabB.dom.appended.length, 1);
+
+  assert.equal(tabA.api.revoke(), true);
+  tabB.dispatchStorage({ key: 'spellbook.privacy.v2', newValue: sharedEvents.get('spellbook.privacy.v2') });
+  assert.equal(tabB.window['ga-disable-G-ABC1234567'], true);
+  assert.equal(tabB.dom.appended.length, 0);
+  assert.equal(tabB.window.gtag, undefined);
+  assert.equal(tabB.api.track('card_added'), false);
+
+  // Scenario C: localStorage.clear() (storage event with key === null) disables GA4 in open tabs.
+  assert.equal(tabB.api.setConsent(true, false), true);
+  assert.equal(tabB.dom.appended.length, 1);
+  sharedEvents.clear();
+  tabB.dispatchStorage({ key: null, newValue: null });
+  assert.equal(tabB.window['ga-disable-G-ABC1234567'], true);
+  assert.equal(tabB.dom.appended.length, 0);
+  assert.equal(tabB.api.track('page_view'), false);
+});
+
+test('returning opted-in user reloads GA4 only when a valid Measurement ID and enhanced-measurement confirmation are configured', () => {
   const savedV2 = JSON.stringify({ usage: true, recordings: false, decided: true });
   const env = browser({ storage: { 'spellbook.privacy.v2': savedV2 }, withDom: true });
   assert.equal(env.dom.appended.length, 0);
-  const state = env.api.configure('G-RETURN1234');
+  const state = env.api.configure('G-RETURN1234', true);
   assert.deepEqual(plain(state), { usage: true, recordings: false, decided: true, configured: true, active: true });
   assert.equal(env.dom.appended.length, 1);
   assert.equal(env.api.track('page_view'), true);
@@ -252,14 +361,14 @@ test('returning opted-in user reloads GA4 only when a valid Measurement ID is co
 
 test('truthy non-booleans, corrupt/blocked storage, and missing DOM fail closed', () => {
   const truthy = browser({ withDom: true });
-  truthy.api.configure('G-ABC1234567');
+  truthy.api.configure('G-ABC1234567', true);
   assert.equal(truthy.api.setConsent('true', 1), true);
   assert.deepEqual(plain(truthy.api.read()), { usage: false, recordings: false, decided: true, configured: true, active: false });
   assert.equal(truthy.dom.appended.length, 0);
 
   for (const raw of ['{broken', 'null', 'false', '{"usage":"true","decided":1}']) {
     const env = browser({ storage: { 'spellbook.privacy.v2': raw }, trapDom: true });
-    assert.deepEqual(plain(env.api.configure('G-ABC1234567')), {
+    assert.deepEqual(plain(env.api.configure('G-ABC1234567', true)), {
       usage: false,
       recordings: false,
       decided: false,
@@ -272,7 +381,7 @@ test('truthy non-booleans, corrupt/blocked storage, and missing DOM fail closed'
 
   // Blocked storage fails closed on opt-in and preserves in-memory revocation.
   const blocked = browser({ blocked: true, withDom: true });
-  blocked.api.configure('G-ABC1234567');
+  blocked.api.configure('G-ABC1234567', true);
   assert.equal(blocked.api.setConsent(true, false), false);
   assert.equal(blocked.dom.appended.length, 0);
   assert.equal(blocked.api.track('page_view'), false);
@@ -281,15 +390,16 @@ test('truthy non-booleans, corrupt/blocked storage, and missing DOM fail closed'
 
   // Missing DOM fails closed on opt-in without activating tracking.
   const noDom = browser({ withDom: false });
-  noDom.api.configure('G-ABC1234567');
+  noDom.api.configure('G-ABC1234567', true);
   assert.equal(noDom.api.setConsent(true, false), false);
   assert.deepEqual(plain(noDom.api.read()), { usage: false, recordings: false, decided: false, configured: true, active: false });
   assert.equal(noDom.api.track('page_view'), false);
 });
 
-test('default deployment appsettings.json contains no hardcoded GA4 Measurement ID', () => {
+test('default deployment appsettings.json contains no hardcoded GA4 Measurement ID and leaves EnhancedMeasurementDisabledConfirmed false', () => {
   const settings = JSON.parse(fs.readFileSync(path.join(__dirname, '../Spellbook/wwwroot/appsettings.json'), 'utf8'));
   assert.equal(settings?.Analytics?.Ga4MeasurementId, '');
+  assert.equal(settings?.Analytics?.EnhancedMeasurementDisabledConfirmed, false);
 });
 
 function assertLocalBootstrap(html) {

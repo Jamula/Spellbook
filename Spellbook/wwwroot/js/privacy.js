@@ -1,6 +1,7 @@
 // Consent-gated GA4 analytics loader (#22).
-// Strictly zero vendor scripts or network requests run before explicit v2 opt-in
-// AND a valid configured GA4 Measurement ID. Microsoft Clarity remains omitted.
+// Strictly zero vendor scripts or network requests run before explicit v2 opt-in,
+// a valid configured GA4 Measurement ID, and confirmation that stream Enhanced Measurement
+// is disabled. Microsoft Clarity remains omitted.
 window.spellbookPrivacy = (() => {
   const key = 'spellbook.privacy.v2';
   const allowed = new Set(['page_view', 'deck_created', 'card_added', 'backup_exported', 'feedback_opened']);
@@ -27,6 +28,15 @@ window.spellbookPrivacy = (() => {
     return '/';
   }
 
+  function safeCookieFlags() {
+    try {
+      if (typeof window !== 'undefined' && window.location && window.location.protocol === 'https:') {
+        return 'SameSite=Lax;Secure';
+      }
+    } catch { /* Fall back to SameSite=Lax when location protocol is unavailable. */ }
+    return 'SameSite=Lax';
+  }
+
   function snapshot() {
     return {
       usage: choice.usage === true,
@@ -49,6 +59,13 @@ window.spellbookPrivacy = (() => {
     }
   }
 
+  function syncFromStorage() {
+    readFromStorage();
+    if (!choice.usage && (ga4Active || loadedId !== null)) {
+      disableGa4();
+    }
+  }
+
   function clearGaCookies() {
     if (typeof document === 'undefined' || typeof document.cookie !== 'string') return;
     try {
@@ -56,8 +73,28 @@ window.spellbookPrivacy = (() => {
         .split(';')
         .map(part => part.split('=')[0].trim())
         .filter(name => /^(_ga(_|$)|_gid$|_gat)/.test(name));
+      const domains = [];
+      let hostname = '';
+      try {
+        if (typeof window !== 'undefined' && window.location && typeof window.location.hostname === 'string') {
+          hostname = window.location.hostname.trim().toLowerCase();
+        }
+      } catch { hostname = ''; }
+      if (hostname && !/^\d+(?:\.\d+){3}$/.test(hostname) && !hostname.includes(':')) {
+        const labels = hostname.split('.').filter(Boolean);
+        for (let i = 0; i <= labels.length - 2; i++) {
+          domains.push(labels.slice(i).join('.'));
+        }
+      }
+      const expireBase = 'Max-Age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/; SameSite=Lax';
       for (const name of names) {
-        document.cookie = `${name}=; Max-Age=0; path=/; SameSite=Lax`;
+        // Expire host-only cookie (matches cookie_domain: 'none').
+        document.cookie = `${name}=; ${expireBase}`;
+        // Also expire any domain-scoped cookies on current and ancestor domains.
+        for (const domain of domains) {
+          document.cookie = `${name}=; ${expireBase}; domain=${domain}`;
+          document.cookie = `${name}=; ${expireBase}; domain=.${domain}`;
+        }
       }
     } catch { /* Ignore cookie restrictions in sandboxed environments. */ }
   }
@@ -115,6 +152,7 @@ window.spellbookPrivacy = (() => {
         return false;
       }
 
+      const safeLocation = safePageLocation();
       window[`ga-disable-${measurementId}`] = false;
       window.dataLayer = Array.isArray(window.dataLayer) ? window.dataLayer : [];
       window.gtag = function gtag() { window.dataLayer.push(arguments); };
@@ -124,14 +162,28 @@ window.spellbookPrivacy = (() => {
         ad_user_data: 'denied',
         ad_personalization: 'denied'
       });
+      // Lock down gtag-level defaults so raw deck URLs, document.referrer, or enhanced
+      // conversions cannot be populated automatically.
+      window.gtag('set', {
+        page_location: safeLocation,
+        page_title: 'Spellbook',
+        page_referrer: '',
+        allow_google_signals: false,
+        allow_ad_personalization_signals: false,
+        allow_enhanced_conversions: false
+      });
       window.gtag('js', new Date());
       window.gtag('config', measurementId, {
         send_page_view: false,
         anonymize_ip: true,
         allow_google_signals: false,
         allow_ad_personalization_signals: false,
-        page_location: safePageLocation(),
-        page_title: 'Spellbook'
+        allow_enhanced_conversions: false,
+        cookie_domain: 'none',
+        cookie_flags: safeCookieFlags(),
+        page_location: safeLocation,
+        page_title: 'Spellbook',
+        page_referrer: ''
       });
 
       const script = document.createElement('script');
@@ -153,13 +205,15 @@ window.spellbookPrivacy = (() => {
     }
   }
 
-  function configure(rawMeasurementId) {
-    const nextId = normalizeMeasurementId(rawMeasurementId);
+  function configure(rawMeasurementId, enhancedMeasurementDisabledConfirmed) {
+    const nextId = enhancedMeasurementDisabledConfirmed === true
+      ? normalizeMeasurementId(rawMeasurementId)
+      : null;
     if (nextId !== measurementId) {
       if (ga4Active || loadedId) disableGa4();
       measurementId = nextId;
     }
-    readFromStorage();
+    syncFromStorage();
     if (measurementId && choice.usage) {
       enableGa4();
     } else if (ga4Active) {
@@ -169,7 +223,7 @@ window.spellbookPrivacy = (() => {
   }
 
   function read() {
-    readFromStorage();
+    syncFromStorage();
     return snapshot();
   }
 
@@ -218,17 +272,30 @@ window.spellbookPrivacy = (() => {
   function track(name, ...extra) {
     // Reject disallowed event names and any caller-supplied payload fields. Never queue events.
     if (typeof name !== 'string' || !allowed.has(name) || extra.length > 0) return false;
+    // Re-read shared storage before sending so cross-tab revocation or storage clearing stops tracking immediately.
+    syncFromStorage();
     if (!measurementId || !choice.usage || !ga4Active || typeof window.gtag !== 'function') return false;
     try {
       window.gtag('event', name, {
         send_to: measurementId,
         page_location: safePageLocation(),
-        page_title: 'Spellbook'
+        page_title: 'Spellbook',
+        page_referrer: ''
       });
       return true;
     } catch {
       return false;
     }
+  }
+
+  // Propagate consent revocation or storage clearing immediately across open tabs.
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    try {
+      window.addEventListener('storage', event => {
+        if (event && event.key !== null && event.key !== key) return;
+        syncFromStorage();
+      });
+    } catch { /* Ignore listener restrictions in non-standard hosts. */ }
   }
 
   return Object.freeze({ configure, read, setConsent, revoke, track });

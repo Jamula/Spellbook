@@ -50,14 +50,16 @@ public sealed class PrivacyControlsTests
     public void ConfiguredDeploymentEnablesGa4OptInAndRevocationWhileKeepingClarityDisabled()
     {
         using var context = new BunitContext();
-        context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567")
+        context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
             .SetResult(new AnalyticsConsentState(Usage: false, Recordings: false, Decided: false, Configured: true, Active: false));
         context.JSInterop.Setup<bool>("spellbookPrivacy.setConsent", true, false).SetResult(true);
         context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.read")
             .SetResult(new AnalyticsConsentState(Usage: true, Recordings: false, Decided: true, Configured: true, Active: true));
         context.JSInterop.Setup<bool>("spellbookPrivacy.revoke").SetResult(true);
 
-        var service = new AnalyticsConsentService(context.JSInterop.JSRuntime, new AnalyticsConfiguration("G-ABC1234567"));
+        var service = new AnalyticsConsentService(
+            context.JSInterop.JSRuntime,
+            new AnalyticsConfiguration("G-ABC1234567", enhancedMeasurementDisabledConfirmed: true));
         context.Services.AddSingleton(service);
 
         var panel = context.Render<PrivacyControls>();
@@ -80,25 +82,29 @@ public sealed class PrivacyControlsTests
     public void ConfiguredOptInFailurePathsKeepAnalyticsOffAndShowFeedback()
     {
         using var failedSaveContext = new BunitContext();
-        failedSaveContext.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567")
+        failedSaveContext.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
             .SetResult(new AnalyticsConsentState(Configured: true));
         failedSaveContext.JSInterop.Setup<bool>("spellbookPrivacy.setConsent", true, false).SetResult(false);
         failedSaveContext.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.read")
             .SetResult(new AnalyticsConsentState(Configured: true));
         failedSaveContext.Services.AddSingleton(
-            new AnalyticsConsentService(failedSaveContext.JSInterop.JSRuntime, new AnalyticsConfiguration("G-ABC1234567")));
+            new AnalyticsConsentService(
+                failedSaveContext.JSInterop.JSRuntime,
+                new AnalyticsConfiguration("G-ABC1234567", enhancedMeasurementDisabledConfirmed: true)));
 
         var panel = failedSaveContext.Render<PrivacyControls>();
         panel.FindAll("input[type=checkbox]")[0].Change(true);
         TestChecks.Contains("could not save your choice or load analytics", panel.Find("[role=status]").TextContent);
 
         using var jsErrorContext = new BunitContext();
-        jsErrorContext.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567")
+        jsErrorContext.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
             .SetResult(new AnalyticsConsentState(Configured: true));
         jsErrorContext.JSInterop.Setup<bool>("spellbookPrivacy.setConsent", true, false)
             .SetException(new JSException("blocked"));
         jsErrorContext.Services.AddSingleton(
-            new AnalyticsConsentService(jsErrorContext.JSInterop.JSRuntime, new AnalyticsConfiguration("G-ABC1234567")));
+            new AnalyticsConsentService(
+                jsErrorContext.JSInterop.JSRuntime,
+                new AnalyticsConfiguration("G-ABC1234567", enhancedMeasurementDisabledConfirmed: true)));
 
         var errorPanel = jsErrorContext.Render<PrivacyControls>();
         errorPanel.FindAll("input[type=checkbox]")[0].Change(true);
@@ -109,9 +115,11 @@ public sealed class PrivacyControlsTests
     public async Task ConfiguredPanelReflectsSavedOptInAndSavedRefusalOnLoad()
     {
         using var optedInContext = new BunitContext();
-        optedInContext.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567")
+        optedInContext.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
             .SetResult(new AnalyticsConsentState(Usage: true, Recordings: false, Decided: true, Configured: true, Active: true));
-        var optedInService = new AnalyticsConsentService(optedInContext.JSInterop.JSRuntime, new AnalyticsConfiguration("G-ABC1234567"));
+        var optedInService = new AnalyticsConsentService(
+            optedInContext.JSInterop.JSRuntime,
+            new AnalyticsConfiguration("G-ABC1234567", enhancedMeasurementDisabledConfirmed: true));
         await optedInService.InitializeAsync();
         optedInContext.Services.AddSingleton(optedInService);
 
@@ -119,10 +127,12 @@ public sealed class PrivacyControlsTests
         TestChecks.Contains("usage counts are on", optedInPanel.Find("[role=status]").TextContent);
 
         using var declinedContext = new BunitContext();
-        declinedContext.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567")
+        declinedContext.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
             .SetResult(new AnalyticsConsentState(Usage: false, Recordings: false, Decided: true, Configured: true, Active: false));
         declinedContext.Services.AddSingleton(
-            new AnalyticsConsentService(declinedContext.JSInterop.JSRuntime, new AnalyticsConfiguration("G-ABC1234567")));
+            new AnalyticsConsentService(
+                declinedContext.JSInterop.JSRuntime,
+                new AnalyticsConfiguration("G-ABC1234567", enhancedMeasurementDisabledConfirmed: true)));
 
         var declinedPanel = declinedContext.Render<PrivacyControls>();
         TestChecks.Contains("Your choice is saved in this browser", declinedPanel.Find("[role=status]").TextContent);
@@ -136,14 +146,16 @@ public sealed class PrivacyControlsTests
         TestChecks.Empty(hiddenBanner.FindAll("aside.privacy-notice"));
 
         using var context = new BunitContext();
-        context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567")
+        context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
             .SetResult(new AnalyticsConsentState(Usage: false, Recordings: false, Decided: false, Configured: true, Active: false));
         context.JSInterop.Setup<bool>("spellbookPrivacy.setConsent", true, false).SetResult(false);
         context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.read")
             .SetResult(new AnalyticsConsentState(Usage: false, Recordings: false, Decided: false, Configured: true, Active: false));
         context.JSInterop.Setup<bool>("spellbookPrivacy.revoke").SetResult(true);
 
-        var service = new AnalyticsConsentService(context.JSInterop.JSRuntime, new AnalyticsConfiguration("G-ABC1234567"));
+        var service = new AnalyticsConsentService(
+            context.JSInterop.JSRuntime,
+            new AnalyticsConfiguration("G-ABC1234567", enhancedMeasurementDisabledConfirmed: true));
         context.Services.AddSingleton(service);
 
         var banner = context.Render<PrivacyNoticeBanner>();
@@ -166,13 +178,15 @@ public sealed class PrivacyControlsTests
     public async Task PrivacyNoticeBannerAllowHidesBannerOnSuccessfulOptIn()
     {
         using var context = new BunitContext();
-        context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567")
+        context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
             .SetResult(new AnalyticsConsentState(Usage: false, Recordings: false, Decided: false, Configured: true, Active: false));
         context.JSInterop.Setup<bool>("spellbookPrivacy.setConsent", true, false).SetResult(true);
         context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.read")
             .SetResult(new AnalyticsConsentState(Usage: true, Recordings: false, Decided: true, Configured: true, Active: true));
 
-        var service = new AnalyticsConsentService(context.JSInterop.JSRuntime, new AnalyticsConfiguration("G-ABC1234567"));
+        var service = new AnalyticsConsentService(
+            context.JSInterop.JSRuntime,
+            new AnalyticsConfiguration("G-ABC1234567", enhancedMeasurementDisabledConfirmed: true));
         context.Services.AddSingleton(service);
         await service.InitializeAsync();
 
