@@ -38,19 +38,28 @@ jobs:
         run: dotnet build Spellbook/Spellbook.csproj --configuration Release --no-restore --warnaserror
       - name: Publish static site
         run: dotnet publish Spellbook/Spellbook.csproj --configuration Release --no-build --no-restore --output publish
-      - name: Check deployable site exists
+      - name: Check deployable site and Pages Functions exist
         run: |
           test -s publish/wwwroot/index.html
           test -d publish/wwwroot/_framework
           test -s publish/wwwroot/_framework/blazor.webassembly.js
           test -n "$(find publish/wwwroot/_framework -maxdepth 1 -type f -print -quit)"
+          test -d functions
+          test -s functions/api/feedback.js
+          test -s "functions/api/feedback-media/[key].js"
+          test -s functions/api/auth/config.js
+          test -s functions/api/decks/index.js
+          test -s "functions/api/decks/[id].js"
+          test -s functions/api/account/export.js
+          test -s functions/api/account/data.js
+          test -s functions/api/deck-import.js
       - name: Package exact build with integrity metadata
         env:
           COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
           RUN_ID: ${{ github.run_id }}
         run: |
           app_version=$(dotnet msbuild Spellbook/Spellbook.csproj -nologo -getProperty:Version -p:Configuration=Release)
-          python3 .github/release-tools/release.py package publish/wwwroot release-bundle "$COMMIT" "$RUN_ID" "$app_version"
+          python3 .github/release-tools/release.py package publish/wwwroot release-bundle "$COMMIT" "$RUN_ID" "$app_version" --functions functions
       - name: Upload static site
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -78,7 +87,7 @@ jobs:
           COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           (cd release-bundle && sha256sum --check SHA256SUMS)
-          python3 .github/release-tools/release.py verify release-bundle/spellbook-site.zip "$COMMIT" --destination site
+          python3 .github/release-tools/release.py verify release-bundle/spellbook-site.zip "$COMMIT" --require-functions --destination release-site
       - name: Install iPhone WebKit smoke test browser
         run: |
           npm install --prefix tests/browser --no-save --no-package-lock --no-audit --no-fund playwright@1.56.1
@@ -86,7 +95,7 @@ jobs:
       - name: Run iPhone WebKit smoke against published static output
         id: webkit-smoke
         run: |
-          python3 -m http.server 4173 --bind 127.0.0.1 --directory site >/tmp/spellbook-http.log 2>&1 &
+          python3 -m http.server 4173 --bind 127.0.0.1 --directory release-site/site >/tmp/spellbook-http.log 2>&1 &
           set +e
           node --test tests/browser/webkit-smoke.test.mjs >webkit-smoke.log 2>&1
           status=$?
@@ -128,24 +137,24 @@ jobs:
           COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           (cd release-bundle && sha256sum --check SHA256SUMS)
-          python3 .github/release-tools/release.py verify release-bundle/spellbook-site.zip "$COMMIT" --destination site
+          python3 .github/release-tools/release.py verify release-bundle/spellbook-site.zip "$COMMIT" --require-functions --destination release-site
       - name: Verify iPhone PWA metadata
         run: |
-          test -s site/manifest.webmanifest
-          test -s site/icons/spellbook.svg
-          test -s site/icons/spellbook-192.png
-          test -s site/icons/spellbook-512.png
+          test -s release-site/site/manifest.webmanifest
+          test -s release-site/site/icons/spellbook.svg
+          test -s release-site/site/icons/spellbook-192.png
+          test -s release-site/site/icons/spellbook-512.png
           python3 - <<'PY'
           import json
           from pathlib import Path
-          manifest = json.loads(Path("site/manifest.webmanifest").read_text())
+          manifest = json.loads(Path("release-site/site/manifest.webmanifest").read_text())
           assert manifest["display"] == "standalone"
           assert manifest["start_url"] == "/" and manifest["scope"] == "/"
           assert manifest["icons"] and all(
-              Path("site", icon["src"].lstrip("/")).is_file()
+              Path("release-site/site", icon["src"].lstrip("/")).is_file()
               for icon in manifest["icons"]
           )
-          index = Path("site/index.html").read_text()
+          index = Path("release-site/site/index.html").read_text()
           assert 'rel="manifest"' in index
           assert 'apple-mobile-web-app-title' in index
           assert 'rel="apple-touch-icon"' in index
@@ -171,12 +180,45 @@ jobs:
         with:
           name: spellbook-site
           path: release-bundle
-      - name: Verify packaged release integrity and provenance
+      - name: Verify packaged release integrity and Pages Functions bundle
         env:
           COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          set -euo pipefail
           (cd release-bundle && sha256sum --check SHA256SUMS)
-          python3 .github/release-tools/release.py verify release-bundle/spellbook-site.zip "$COMMIT"
+          python3 .github/release-tools/release.py verify release-bundle/spellbook-site.zip "$COMMIT" --require-functions --destination release-site
+          test -s release-site/site/index.html
+          test -s release-site/site/release-manifest.json
+          cmp -s release-site/release-manifest.json release-site/site/release-manifest.json
+          test ! -e release-site/site/functions
+          test -s release-site/functions/api/feedback.js
+          test -s "release-site/functions/api/feedback-media/[key].js"
+          test -s release-site/functions/api/auth/config.js
+          test -s release-site/functions/api/decks/index.js
+          test -s "release-site/functions/api/decks/[id].js"
+          test -s release-site/functions/api/account/export.js
+          test -s release-site/functions/api/account/data.js
+          test -s release-site/functions/api/deck-import.js
+      - name: Install locked release tooling
+        working-directory: .github/release-tools
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Verify Wrangler compiles packaged Pages Functions
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -euo pipefail
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          (
+            cd release-site
+            ../.github/release-tools/node_modules/.bin/wrangler pages functions build functions \
+              --build-output-directory site \
+              --outdir "$tmp_dir/worker" \
+              --output-routes-path "$tmp_dir/_routes.json"
+          )
+          test -s "$tmp_dir/_routes.json"
+          cat "$tmp_dir/_routes.json"
+          jq -e '.version == 1 and (.include | type == "array" and length > 0)' "$tmp_dir/_routes.json" >/dev/null
 
   coverage:
     name: Test coverage
