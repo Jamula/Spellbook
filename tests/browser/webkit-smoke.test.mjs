@@ -561,7 +561,10 @@ for (const profile of [
       assert.ok(scrollAfterVisual.overflowX <= 1, `unexpected horizontal overflow in visual mode: ${scrollAfterVisual.overflowX}px`);
 
       const retryImage = brokenCard.getByRole('button', { name: 'Retry card image for Broken Art Angel' });
+      const firstRetryFailed = page.waitForResponse(response =>
+        response.url() === 'https://cards.scryfall.io/small/front/b/r/missing.jpg' && response.status() === 404);
       await retryImage.click();
+      await firstRetryFailed;
       await retryImage.waitFor();
       assert.equal(await brokenCard.locator('.visual-card-fallback').count(), 1);
       imageAvailable = true;
