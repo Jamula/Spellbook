@@ -647,6 +647,7 @@ public sealed class DeckEditorTests
             Cards =
             [
                 new DeckCard { Name = "Alpha Valid", Quantity = 2, Section = "Main", Details = new CardDetails { ManaCost = "{2}{   }{R} junk" } },
+                new DeckCard { Name = "Alpha Split", Quantity = 1, Section = "Main", Details = new CardDetails { ManaCost = "{1}{R} // {2}{W}" } },
                 new DeckCard { Name = "Beta Missing", Quantity = 1, Section = "Sideboard" },
                 new DeckCard { Name = "Gamma Malformed", Quantity = 3, Section = "Main", Details = new CardDetails { ManaCost = "not-a-mana-cost" } },
                 new DeckCard { Name = "Delta Unclosed", Quantity = 1, Section = "Main", Details = new CardDetails { ManaCost = "{unclosed" } },
@@ -655,10 +656,16 @@ public sealed class DeckEditorTests
         };
         using var context = CreateContext(JsonSerializer.Serialize(new[] { deck }));
         var page = context.Render<Home>();
-        page.WaitForAssertion(() => TestChecks.AreEqual(5, page.FindAll(".card-row").Count));
+        page.WaitForAssertion(() => TestChecks.AreEqual(6, page.FindAll(".card-row").Count));
 
         var rows = page.FindAll(".card-row").ToList();
-        var validRow = rows[0];
+        var splitRow = rows[0];
+        var splitManaCost = splitRow.QuerySelector(".mana-cost");
+        Assert.IsNotNull(splitManaCost);
+        TestChecks.AreEqual("Mana cost {1}{R} // {2}{W}", splitManaCost.GetAttribute("aria-label"));
+        TestChecks.AreEqual(4, splitRow.QuerySelectorAll(".mana-symbol").Count);
+
+        var validRow = rows[1];
         var manaCost = validRow.QuerySelector(".mana-cost");
         Assert.IsNotNull(manaCost);
         TestChecks.AreEqual("Mana cost {2}{R}", manaCost.GetAttribute("aria-label"));
@@ -671,7 +678,7 @@ public sealed class DeckEditorTests
         TestChecks.Contains("mana-red", symbols[1].GetAttribute("class") ?? "");
 
         // Cards with missing or malformed mana metadata omit .mana-cost without breaking row details or icon actions.
-        foreach (var fallbackRow in rows.Skip(1))
+        foreach (var fallbackRow in rows.Skip(2))
         {
             TestChecks.Empty(fallbackRow.QuerySelectorAll(".mana-cost"));
             TestChecks.Empty(fallbackRow.QuerySelectorAll(".mana-symbol"));
@@ -686,7 +693,7 @@ public sealed class DeckEditorTests
 
         // Removing a malformed-metadata card leaves the remaining cards and saved data intact.
         page.Find("button[aria-label='Remove Gamma Malformed']").Click();
-        TestChecks.AreEqual(4, SavedDecks(context)[0].Cards.Count);
+        TestChecks.AreEqual(5, SavedDecks(context)[0].Cards.Count);
         TestChecks.DoesNotContain(SavedDecks(context)[0].Cards, c => c.Name == "Gamma Malformed");
     }
 

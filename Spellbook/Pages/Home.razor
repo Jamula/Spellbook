@@ -88,12 +88,12 @@ else if (selected is not null)
                                 </div>
                             }
                             @{
-                                var manaSymbols = ParseManaSymbols(card.Details?.ManaCost);
+                                var manaFaces = ParseManaFaces(card.Details?.ManaCost);
                             }
-                            @if (manaSymbols.Count > 0)
+                            @if (manaFaces.Count > 0)
                             {
-                                <span class="mana-cost" aria-label="Mana cost @string.Concat(manaSymbols.Select(symbol => $"{{{symbol}}}"))">
-                                    @foreach (var symbol in manaSymbols)
+                                <span class="mana-cost" aria-label="Mana cost @FormatManaCostLabel(manaFaces)">
+                                    @foreach (var symbol in manaFaces.SelectMany(face => face))
                                     {
                                         <span class="mana-symbol @ManaSymbolClass(symbol)" title="@symbol" aria-hidden="true">@ManaSymbolText(symbol)</span>
                                     }
@@ -501,15 +501,30 @@ else
         uri.Scheme == Uri.UriSchemeHttps &&
         uri.Host.Equals("cards.scryfall.io", StringComparison.OrdinalIgnoreCase);
 
-    private static List<string> ParseManaSymbols(string? manaCost) =>
-        string.IsNullOrWhiteSpace(manaCost)
-            ? []
-            : System.Text.RegularExpressions.Regex.Matches(manaCost, @"\{([^{}]{1,12})\}")
+    private static List<string[]> ParseManaFaces(string? manaCost)
+    {
+        if (string.IsNullOrWhiteSpace(manaCost)) return [];
+        var remaining = 16;
+        var faces = new List<string[]>();
+        foreach (var face in manaCost.Split("//", StringSplitOptions.TrimEntries))
+        {
+            var symbols = System.Text.RegularExpressions.Regex.Matches(face, @"\{([^{}]{1,12})\}")
                 .Cast<System.Text.RegularExpressions.Match>()
                 .Select(match => match.Groups[1].Value.Trim())
                 .Where(symbol => symbol.Length > 0)
-                .Take(16)
-                .ToList();
+                .Take(remaining)
+                .ToArray();
+            if (symbols.Length > 0)
+            {
+                faces.Add(symbols);
+                remaining -= symbols.Length;
+            }
+        }
+        return faces;
+    }
+
+    private static string FormatManaCostLabel(List<string[]> faces) =>
+        string.Join(" // ", faces.Select(face => string.Concat(face.Select(symbol => $"{{{symbol}}}"))));
 
     private static string ManaSymbolClass(string symbol) =>
         symbol.Contains("W", StringComparison.OrdinalIgnoreCase) ? "mana-white" :
