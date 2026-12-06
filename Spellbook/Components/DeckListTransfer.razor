@@ -5,12 +5,13 @@
 <section class="decklist-transfer" aria-labelledby="deck-list-transfer-heading">
     <h3 id="deck-list-transfer-heading">Deck-list import and export</h3>
     <p>Paste a plain-text or CSV export, or choose a file. Everything stays in this browser. Import creates a new deck; JSON backup remains the full collection backup.</p>
+    <p class="muted"><strong>Supported formats:</strong> Plain text with one card per line (<code>4 Lightning Bolt</code> or <code>4x Lightning Bolt</code>), optional zone headings (<code>Mainboard</code>, <code>Sideboard</code>, <code>Commander</code>, <code>Maybeboard</code>) or <code>SB:</code> prefix, and <code>#</code>/<code>//</code> comments; or CSV with <code>Quantity</code> and <code>Name</code> columns (optional <code>Board</code> and <code>Commander</code>).</p>
     <p>Card names are checked for valid text only, not against a card database. Review names and zones before saving. Printing details and custom categories are not preserved.</p>
     <label>Imported deck name<input aria-label="Imported deck name" maxlength="160" @bind="deckName" @bind:after="ClearPreview" /></label>
     <label>Deck list<textarea aria-label="Deck list" rows="8" @bind="text" @bind:after="ClearPreview"></textarea></label>
     <label class="upload">Choose deck list file <InputFile OnChange="ReadFile" accept=".txt,.csv,text/plain,text/csv" /></label>
     <button @onclick="Preview">Review deck list</button>
-    @if (!string.IsNullOrEmpty(message)) { <p role="status" class="note">@message</p> }
+    @if (!string.IsNullOrEmpty(message)) { <p role="@(isError ? "alert" : "status")" class="note @(isError ? "error-note" : "")">@message</p> }
     @if (preview is not null)
     {
         <h3>Review: @preview.Deck.Name · @preview.Deck.CardCount cards</h3>
@@ -44,15 +45,16 @@
     private string deckName = "Imported deck";
     private string text = "";
     private string message = "";
+    private bool isError;
     private bool confirmed;
     private DeckListImport? preview;
     private int selectedDeckIndex;
-    private void ClearPreview() { preview = null; confirmed = false; message = ""; }
+    private void ClearPreview() { preview = null; confirmed = false; message = ""; isError = false; }
     private void Preview()
     {
         ClearPreview();
         try { preview = DeckListCodec.Parse(text, deckName); }
-        catch (InvalidDataException ex) { message = ex.Message; }
+        catch (InvalidDataException ex) { isError = true; message = ex.Message; }
     }
     private async Task ReadFile(InputFileChangeEventArgs args)
     {
@@ -66,7 +68,7 @@
             text = await reader.ReadToEndAsync();
             Preview();
         }
-        catch (Exception ex) when (ex is InvalidDataException or IOException) { message = ex.Message; }
+        catch (Exception ex) when (ex is InvalidDataException or IOException) { isError = true; message = ex.Message; }
     }
     private async Task ConfirmImport()
     {
@@ -74,10 +76,11 @@
         try { await OnImport.InvokeAsync(preview.Deck); }
         catch (JSException)
         {
+            isError = true;
             message = "Could not save the imported deck. Your review is still available; free browser storage and retry.";
             return;
         }
-        preview = null; confirmed = false; text = "";
+        preview = null; confirmed = false; text = ""; isError = false;
         message = "Deck list imported as a new deck.";
     }
     private async Task Export(bool csv)
@@ -88,8 +91,10 @@
             var deck = Decks[selectedDeckIndex];
             var content = csv ? DeckListCodec.ExportCsv(deck) : DeckListCodec.ExportText(deck);
             await JS.InvokeVoidAsync("spellbookStorage.download", csv ? "spellbook-deck.csv" : "spellbook-deck.txt", content, csv ? "text/csv;charset=utf-8" : "text/plain;charset=utf-8");
+            isError = false;
             message = "Deck list exported. Keep a JSON backup to preserve the complete collection.";
         }
-        catch (InvalidDataException ex) { message = ex.Message; }
+        catch (InvalidDataException ex) { isError = true; message = ex.Message; }
+        catch (JSException) { isError = true; message = "Could not export the deck list. Try your browser's download controls."; }
     }
 }

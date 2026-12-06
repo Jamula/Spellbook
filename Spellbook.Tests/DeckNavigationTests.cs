@@ -385,4 +385,79 @@ public sealed class DeckNavigationTests
         TestChecks.Single(page.FindAll(".deck-tile"));
         TestChecks.AreEqual("Alpha", page.Find(".deck-tile input").GetAttribute("value"));
     }
+
+    [TestMethod]
+    public void SettingsImportShowsSupportedFormatsAndPreservesTextAndExistingDecksOnInvalidInput()
+    {
+        var existing = new Deck { Name = "Existing", Cards = [new DeckCard { Name = "Island", Quantity = 2 }] };
+        using var context = new BunitContext();
+        context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(new[] { existing }));
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
+        context.JSInterop.SetupVoid("spellbookStorage.download", _ => true).SetVoidResult();
+        context.Services.AddScoped<DeckStore>();
+        var page = context.Render<Settings>();
+        page.WaitForAssertion(() => TestChecks.Contains("Deck-list import and export", page.Markup));
+
+        var importSection = page.Find("section[aria-labelledby='deck-list-import-heading']");
+        TestChecks.Contains("Supported formats:", importSection.TextContent);
+        TestChecks.Contains("4 Lightning Bolt", importSection.TextContent);
+        TestChecks.Contains("Sideboard", importSection.TextContent);
+        TestChecks.Contains("Quantity", importSection.TextContent);
+
+        var transfer = page.FindComponent<Spellbook.Components.DeckListTransfer>();
+        transfer.Find("textarea[aria-label='Deck list']").Change("Not a valid card line");
+        transfer.FindAll("button").Single(button => button.TextContent == "Review deck list").Click();
+
+        var alert = transfer.Find("[role='alert']");
+        TestChecks.Contains("expected a quantity followed by a card name", alert.TextContent);
+        TestChecks.AreEqual("Not a valid card line", transfer.Find("textarea[aria-label='Deck list']").GetAttribute("value"));
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
+        TestChecks.AreEqual("Existing", TestChecks.Single(transfer.FindAll("select[aria-label='Deck to export'] option")).TextContent);
+
+        transfer.Find("input[aria-label='Imported deck name']").Change("Izzet Burn");
+        transfer.Find("textarea[aria-label='Deck list']").Change("4 Lightning Bolt\nSideboard\n2 Negate");
+        transfer.FindAll("button").Single(button => button.TextContent == "Review deck list").Click();
+        transfer.Find("input[type=checkbox]").Change(true);
+        transfer.FindAll("button").Single(button => button.TextContent == "Import reviewed deck").Click();
+
+        TestChecks.Contains("Deck list imported as a new deck.", transfer.Find("[role='status']").TextContent);
+        var saved = JsonSerializer.Deserialize<List<Deck>>(
+            TestChecks.IsType<string>(TestChecks.Single(context.JSInterop.Invocations["spellbookStorage.set"]).Arguments[1]),
+            new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        TestChecks.AreEqual(["Existing", "Izzet Burn"], saved.Select(deck => deck.Name));
+
+        transfer.Find("select[aria-label='Deck to export']").Change("1");
+        transfer.FindAll("button").Single(button => button.TextContent == "Export deck TXT").Click();
+        TestChecks.Contains("Deck list exported.", transfer.Find("[role='status']").TextContent);
+        var exportedText = TestChecks.IsType<string>(TestChecks.Single(context.JSInterop.Invocations["spellbookStorage.download"]).Arguments[1]);
+        var roundTrip = DeckListCodec.Parse(exportedText, "Round trip").Deck;
+        TestChecks.AreEqual(4, roundTrip.Cards.Single(c => c.Name == "Lightning Bolt" && c.Section == "Main").Quantity);
+        TestChecks.AreEqual(2, roundTrip.Cards.Single(c => c.Name == "Negate" && c.Section == "Sideboard").Quantity);
+    }
+
+    [TestMethod]
+    public void SettingsImportReportsEmptyDeckAndDownloadFailureOnDeckListExport()
+    {
+        var emptyDeck = new Deck { Name = "Empty" };
+        var populatedDeck = new Deck { Name = "Populated", Cards = [new DeckCard { Name = "Opt", Quantity = 4 }] };
+        using var context = new BunitContext();
+        context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(new[] { emptyDeck, populatedDeck }));
+        context.JSInterop.SetupVoid("spellbookStorage.download", _ => true)
+            .SetException(new JSException("download denied"));
+        context.Services.AddScoped<DeckStore>();
+        var page = context.Render<Settings>();
+        page.WaitForAssertion(() => TestChecks.Contains("Deck-list import and export", page.Markup));
+
+        var transfer = page.FindComponent<Spellbook.Components.DeckListTransfer>();
+        transfer.FindAll("button").Single(button => button.TextContent == "Export deck TXT").Click();
+        TestChecks.Contains("This deck has no cards to export", transfer.Find("[role='alert']").TextContent);
+
+        transfer.Find("select[aria-label='Deck to export']").Change("1");
+        transfer.FindAll("button").Single(button => button.TextContent == "Export deck CSV").Click();
+        TestChecks.Contains("Could not export the deck list", transfer.Find("[role='alert']").TextContent);
+    }
 }
