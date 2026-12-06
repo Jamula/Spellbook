@@ -732,8 +732,8 @@ test('aggregate R2 storage budget fails closed pre-write, on list outages, and u
   assert.equal(flakyR2.deletes.length, 1);
   assert.equal(flakyR2.objects.size, 0);
 
-  // 3. Two concurrent uploads racing for a budget that fits exactly 1 clip:
-  // both pass pre-write list(), then post-write strongly consistent list() keeps 1 and rolls back 1.
+  // 3. Simultaneous concurrent uploads where both post-write lists see {A, B} > budget:
+  // checking full post-write totals conservatively rolls back BOTH uploads so storage never exceeds budget.
   let arrived = 0;
   let releaseBarrier;
   const barrier = new Promise(resolve => { releaseBarrier = resolve; });
@@ -766,10 +766,121 @@ test('aggregate R2 storage budget fails closed pre-write, on list outages, and u
   } finally {
     globalThis.fetch = originalFetch;
   }
-  const statuses = raceResponses.map(r => r.status).sort();
-  assert.deepEqual(statuses, [201, 503]);
-  assert.equal(raceR2.objects.size, 1);
-  assert.equal(raceR2.deletes.length, 1);
+  assert.deepEqual(raceResponses.map(r => r.status), [503, 503]);
+  assert.equal(raceR2.objects.size, 0);
+  assert.equal(raceR2.deletes.length, 2);
+
+  // 4. Tied-timestamp staggered race: A writes and completes its post-write list seeing only {A} (passes),
+  // then B writes with the EXACT SAME uploaded timestamp and a lexicographically smaller key; B's post-write
+  // list sees {B, A} whose full total exceeds budget, so B MUST roll back rather than succeeding via prefix check.
+  const tiedTimestamp = new Date(1700000005000);
+  const staggeredObjects = new Map();
+  const staggeredDeletes = [];
+  const staggeredR2 = {
+    async list({ prefix = '' } = {}) {
+      const objs = [...staggeredObjects.entries()]
+        .filter(([key]) => key.startsWith(prefix))
+        .map(([key, entry]) => ({ key, size: entry.size, uploaded: tiedTimestamp }));
+      return { objects: objs, truncated: false };
+    },
+    async put(key, value) {
+      staggeredObjects.set(key, { size: value.byteLength, uploaded: tiedTimestamp });
+    },
+    async delete(key) {
+      staggeredDeletes.push(key);
+      staggeredObjects.delete(key);
+    },
+    async get() { return null; }
+  };
+  const originalRandomUuid = crypto.randomUUID.bind(crypto);
+  const uuids = [
+    'ffffffff-ffff-4fff-8fff-ffffffffffff', // A: larger key, commits first
+    '00000000-0000-4000-8000-000000000000'  // B: smaller key, tied timestamp, commits second
+  ];
+  let uuidIdx = 0;
+  let preWriteDone = 0;
+  let releaseAfterBothPreWrites;
+  const bothPreWritesDone = new Promise(resolve => { releaseAfterBothPreWrites = resolve; });
+  let releaseB;
+  const waitForAPostWrite = new Promise(resolve => { releaseB = resolve; });
+  let putCalls = 0;
+  const origPut = staggeredR2.put;
+  staggeredR2.put = async (key, value) => {
+    putCalls += 1;
+    const isB = putCalls === 2;
+    if (isB) await waitForAPostWrite;
+    await origPut(key, value);
+  };
+  const origList = staggeredR2.list;
+  let listCalls = 0;
+  staggeredR2.list = async (opts) => {
+    listCalls += 1;
+    const callNum = listCalls;
+    const result = await origList(opts);
+    // Calls 1 & 2 are A and B pre-write lists (both see empty bucket before either puts).
+    if (callNum <= 2) {
+      preWriteDone += 1;
+      if (preWriteDone === 2) releaseAfterBothPreWrites();
+      await bothPreWritesDone;
+    } else if (callNum === 3) {
+      // Call 3 is A's post-write list (sees only A); release B to put and run its post-write list.
+      releaseB();
+    }
+    return result;
+  };
+  crypto.randomUUID = () => uuids[uuidIdx++];
+  globalThis.fetch = okFetcher;
+  try {
+    const staggeredEnv = {
+      ...envBase,
+      FEEDBACK_VIDEOS: staggeredR2,
+      FEEDBACK_VIDEO_STORAGE_BUDGET_BYTES: String(mp4.byteLength + 5)
+    };
+    const [resA, resB] = await Promise.all([
+      onRequestPost({
+        request: multipartReq({ ...payload, publicAttachmentConsent: 'true', video: { bytes: mp4, type: 'video/mp4' } }),
+        env: staggeredEnv
+      }),
+      onRequestPost({
+        request: multipartReq({ ...payload, publicAttachmentConsent: 'true', video: { bytes: mp4, type: 'video/mp4' } }),
+        env: staggeredEnv
+      })
+    ]);
+    assert.deepEqual([resA.status, resB.status].sort(), [201, 503]);
+    assert.equal(staggeredObjects.size, 1);
+    assert.equal(staggeredDeletes.length, 1);
+  } finally {
+    crypto.randomUUID = originalRandomUuid;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('crafted multi-megabyte EBML DocType is rejected in bounded time without allocating the field', () => {
+  // Craft a 4 MiB EBML header whose DocType element is "webm" followed by ~4 MiB of NUL padding.
+  const docTypeLen = 4 * 1024 * 1024;
+  const docTypeHeader = Buffer.from([
+    0x42, 0x82,
+    0x10 | ((docTypeLen >>> 24) & 0x0f),
+    (docTypeLen >>> 16) & 0xff,
+    (docTypeLen >>> 8) & 0xff,
+    docTypeLen & 0xff
+  ]);
+  const ebmlBodyLen = docTypeHeader.length + docTypeLen;
+  const ebmlHeader = Buffer.from([
+    0x1a, 0x45, 0xdf, 0xa3,
+    0x10 | ((ebmlBodyLen >>> 24) & 0x0f),
+    (ebmlBodyLen >>> 16) & 0xff,
+    (ebmlBodyLen >>> 8) & 0xff,
+    ebmlBodyLen & 0xff
+  ]);
+  const crafted = new Uint8Array(ebmlHeader.length + ebmlBodyLen);
+  crafted.set(ebmlHeader, 0);
+  crafted.set(docTypeHeader, ebmlHeader.length);
+  writeAscii(crafted, ebmlHeader.length + docTypeHeader.length, 'webm');
+
+  const res = validateVideoUpload({ bytes: crafted, mimeType: 'video/webm', reportedDurationSeconds: null });
+  assert.equal(res.ok, false);
+  assert.equal(res.status, 415);
 });
 
 test('crafted multi-megabyte ftyp boxes are checked in bounded time without allocating all compatible brands', () => {

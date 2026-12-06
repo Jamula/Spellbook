@@ -8,6 +8,7 @@ export const MAX_MULTIPART_BYTES = MAX_VIDEO_BYTES + MAX_MULTIPART_OVERHEAD_BYTE
 export const MAX_BUCKET_STORAGE_BYTES = 8 * 1024 * 1024 * 1024; // 8 GiB hard budget (< 10 GB R2 free tier)
 export const MAX_BUCKET_OBJECTS = 800;
 const MAX_FTYP_COMPATIBLE_BRANDS = 64;
+const MAX_EBML_DOCTYPE_BYTES = 16;
 const MAX_LIST_PAGES = 20;
 
 const MIME_TO_EXT = Object.freeze({
@@ -185,8 +186,8 @@ export async function storeVideoWithinBudget({ env, objectKey, bytes, mimeType, 
   }
 
   // Concurrency-safe post-write verification using strongly consistent R2 listing:
-  // if simultaneous uploads pushed aggregate bytes/count over budget, deterministically
-  // roll back the excess object(s) before linking in any GitHub issue.
+  // check the full bucket totals rather than only a prefix so equal-timestamp or
+  // staggered concurrent uploads can never both pass and leave storage over budget.
   const after = await listFeedbackVideos(env.FEEDBACK_VIDEOS);
   const rollback = async () => {
     try { await env.FEEDBACK_VIDEOS.delete(objectKey); } catch { /* Best-effort rollback. */ }
@@ -200,20 +201,8 @@ export async function storeVideoWithinBudget({ env, objectKey, bytes, mimeType, 
     };
   }
 
-  after.objects.sort((a, b) => (a.uploadedMs - b.uploadedMs) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-  let cumulativeBytes = 0;
-  let cumulativeCount = 0;
-  let foundSelf = false;
-  for (const item of after.objects) {
-    cumulativeBytes += item.size;
-    cumulativeCount += 1;
-    if (item.key === objectKey) {
-      foundSelf = true;
-      break;
-    }
-  }
-
-  if (!foundSelf || cumulativeBytes > budgetBytes || cumulativeCount > MAX_BUCKET_OBJECTS) {
+  const foundSelf = after.objects.some(item => item.key === objectKey);
+  if (!foundSelf || after.totalBytes > budgetBytes || after.totalCount > MAX_BUCKET_OBJECTS) {
     await rollback();
     return {
       ok: false,
@@ -387,8 +376,9 @@ function parseWebmMetadata(bytes) {
   const headerEnd = headerStart + headerSizeVint.value;
   if (headerEnd > bytes.byteLength) return { valid: false, durationSeconds: null };
 
-  // Verify DocType element (0x42 0x82) inside the EBML header equals "webm".
-  let docType = null;
+  // Verify DocType element (0x42 0x82) inside the EBML header equals "webm"
+  // using a strict byte-length bound and direct byte checks (no unbounded string allocation).
+  let isWebmDocType = false;
   let pos = headerStart;
   let steps = 0;
   while (pos < headerEnd && steps < 64) {
@@ -401,12 +391,21 @@ function parseWebmMetadata(bytes) {
     pos += size.length;
     if (pos + size.value > headerEnd) break;
     if (id.value === 0x4282) {
-      docType = readAscii(bytes, pos, size.value).replace(/\0+$/, "").toLowerCase();
+      if (size.value >= 4 && size.value <= MAX_EBML_DOCTYPE_BYTES && readAscii(bytes, pos, 4).toLowerCase() === "webm") {
+        let paddingValid = true;
+        for (let i = 4; i < size.value; i += 1) {
+          if (bytes[pos + i] !== 0) {
+            paddingValid = false;
+            break;
+          }
+        }
+        isWebmDocType = paddingValid;
+      }
       break;
     }
     pos += size.value;
   }
-  if (docType !== "webm") return { valid: false, durationSeconds: null };
+  if (!isWebmDocType) return { valid: false, durationSeconds: null };
 
   // Inspect top-level Segment (0x18538067) -> Info (0x1549A966) for optional Duration.
   let durationSeconds = null;

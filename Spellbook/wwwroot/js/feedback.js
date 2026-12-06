@@ -98,6 +98,66 @@ window.spellbookFeedback = (() => {
     });
   }
 
+  async function readIsoBmffDurationFromFile(file) {
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (bytes.byteLength < 16) return null;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const readTag = (off) => String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
+      if (readTag(4) !== "ftyp") return null;
+      let offset = 0;
+      for (let i = 0; offset + 8 <= bytes.byteLength && i < 512; i += 1) {
+        let size = view.getUint32(offset, false);
+        const type = readTag(offset + 4);
+        let header = 8;
+        if (size === 0) size = bytes.byteLength - offset;
+        else if (size === 1) {
+          if (offset + 16 > bytes.byteLength) return null;
+          size = view.getUint32(offset + 8, false) * 4294967296 + view.getUint32(offset + 12, false);
+          header = 16;
+        }
+        if (size < header || offset + size > bytes.byteLength) return null;
+        if (type === "moov") {
+          let pos = offset + header;
+          const end = offset + size;
+          for (let j = 0; pos + 8 <= end && j < 512; j += 1) {
+            let childSize = view.getUint32(pos, false);
+            const childType = readTag(pos + 4);
+            const childHeader = childSize === 1 ? 16 : 8;
+            if (childSize === 0) childSize = end - pos;
+            else if (childSize === 1) {
+              if (pos + 16 > end) return null;
+              childSize = view.getUint32(pos + 8, false) * 4294967296 + view.getUint32(pos + 12, false);
+            }
+            if (childSize < childHeader || pos + childSize > end) return null;
+            if (childType === "mvhd") {
+              const p = pos + childHeader;
+              const len = childSize - childHeader;
+              const version = bytes[p];
+              if (version === 0 && len >= 20) {
+                const ts = view.getUint32(p + 12, false);
+                const dur = view.getUint32(p + 16, false);
+                return ts > 0 && dur > 0 && dur !== 0xffffffff ? dur / ts : null;
+              }
+              if (version === 1 && len >= 32) {
+                const ts = view.getUint32(p + 20, false);
+                const dur = view.getUint32(p + 24, false) * 4294967296 + view.getUint32(p + 28, false);
+                return ts > 0 && dur > 0 ? dur / ts : null;
+              }
+              return null;
+            }
+            pos += childSize;
+          }
+          return null;
+        }
+        offset += size;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   async function inspectSelectedVideo(input, maxBytes, maxDurationSeconds) {
     const file = input?.files?.[0];
     if (!file) return { selected: false, valid: false };
@@ -151,16 +211,24 @@ window.spellbookFeedback = (() => {
     try {
       duration = await readVideoDuration(previewUrl);
     } catch {
-      try { URL.revokeObjectURL(previewUrl); } catch { /* ignore */ }
-      if (generation !== inspectionGeneration) return { selected: false, valid: false };
-      return {
-        selected: true,
-        valid: false,
-        name: file.name || "",
-        contentType,
-        sizeBytes: file.size,
-        error: "Could not read the video duration. Choose a supported MP4, MOV, or WebM clip."
-      };
+      duration = (contentType === "video/mp4" || contentType === "video/quicktime")
+        ? await readIsoBmffDurationFromFile(file)
+        : null;
+      if (generation !== inspectionGeneration) {
+        try { URL.revokeObjectURL(previewUrl); } catch { /* ignore */ }
+        return { selected: false, valid: false };
+      }
+      if (!Number.isFinite(duration) || duration <= 0) {
+        try { URL.revokeObjectURL(previewUrl); } catch { /* ignore */ }
+        return {
+          selected: true,
+          valid: false,
+          name: file.name || "",
+          contentType,
+          sizeBytes: file.size,
+          error: "Could not read the video duration. Choose a supported MP4, MOV, or WebM clip."
+        };
+      }
     }
 
     if (generation !== inspectionGeneration) {

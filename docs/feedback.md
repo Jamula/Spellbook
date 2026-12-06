@@ -49,7 +49,7 @@ To keep usage well within the free tier and prevent unexpected billing:
 - No stored decks, card-scan photos/videos, local filenames, logs, or browser telemetry are included automatically. The client strips the user's local filename before uploading and the server stores only opaque `fv-<uuid>.<ext>` keys.
 - Strict category/length/content-type, streaming byte cap (32 KiB JSON / 10 MiB + 64 KiB multipart), MIME, magic-byte, duration, and same-origin checks.
 - Each submission requires a one-time server-verified Cloudflare Turnstile token with the expected hostname and action **before** any R2 object write or GitHub API call.
-- If GitHub issue creation fails after an R2 upload, the server performs best-effort deletion of the newly uploaded R2 object so orphaned videos are not left behind.
+- When GitHub definitively rejects issue creation (a non-`201` HTTP response), the server performs best-effort deletion of the newly uploaded R2 object so orphaned videos are not left behind. When GitHub returns HTTP `201` with an unreadable response body or when the network connection drops ambiguously after submission, the server returns HTTP `502` (never claiming false success) and deliberately retains the R2 object until bucket lifecycle expiry so an already-created public issue does not link to a permanent 404.
 - Issues are posted to a single hardcoded repository (`Jamula/Spellbook`), never to a caller-provided path.
 - GitHub auth and R2 bindings are accessed only server-side; failures return generic/actionable errors without leaking credentials or losing user-entered text.
 

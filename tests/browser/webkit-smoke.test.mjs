@@ -967,13 +967,60 @@ test('iPhone WebKit Settings preserves decks on negative inputs and storage erro
   } finally { await context.close(); }
 });
 
-test('iPhone WebKit direct navigation to feedback-media endpoint renders MediaDocument without CSP blocks', async () => {
+function buildPlayableMp4(durationSeconds = 1.5, frameCount = 15) {
+  const box = (type, ...parts) => {
+    const total = 8 + parts.reduce((sum, p) => sum + p.length, 0);
+    const out = new Uint8Array(total);
+    new DataView(out.buffer).setUint32(0, total, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    let off = 8; for (const p of parts) { out.set(p, off); off += p.length; }
+    return out;
+  };
+  const fullBox = (type, version, flags, ...parts) =>
+    box(type, Uint8Array.from([version, (flags >>> 16) & 0xff, (flags >>> 8) & 0xff, flags & 0xff]), ...parts);
+  const u32 = (...vals) => { const out = new Uint8Array(vals.length * 4); const v = new DataView(out.buffer); vals.forEach((n, i) => v.setUint32(i * 4, n, false)); return out; };
+  const u16 = (...vals) => { const out = new Uint8Array(vals.length * 2); const v = new DataView(out.buffer); vals.forEach((n, i) => v.setUint16(i * 2, n, false)); return out; };
+  const ascii = (str) => Uint8Array.from([...str].map(c => c.charCodeAt(0)));
+
+  // Minimal synthetic 64x64 solid-color H.264 Constrained Baseline avcC + IDR keyframe sample.
+  const avcCPayload = Buffer.from('AULQC//hABBnQtALjGhCSagIaAg8IhGoAQAEaM48gA==', 'base64');
+  const sample = Buffer.from('AAAAIGW4AAQJ///4IooAAgD+OAAxwAD8nJydddddddddddde', 'base64');
+  const mdatPayload = new Uint8Array(sample.length * frameCount);
+  for (let i = 0; i < frameCount; i++) mdatPayload.set(sample, i * sample.length);
+
+  const timescale = 1000;
+  const frameDelta = Math.round((durationSeconds * timescale) / frameCount);
+  const dur = frameDelta * frameCount;
+  const ftyp = box('ftyp', ascii('isom'), u32(0x200), ascii('isom'), ascii('iso2'), ascii('avc1'), ascii('mp41'));
+  const matrix = u32(0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000);
+  const mvhd = fullBox('mvhd', 0, 0, u32(0, 0, timescale, dur, 0x00010000), u16(0x0100, 0), u32(0, 0), matrix, u32(0, 0, 0, 0, 0, 0, 2));
+  const tkhd = fullBox('tkhd', 0, 3, u32(0, 0, 1, 0, dur, 0, 0), u16(0, 0, 0, 0), matrix, u32(64 << 16, 64 << 16));
+  const mdhd = fullBox('mdhd', 0, 0, u32(0, 0, timescale, dur), u16(0x55c4, 0));
+  const hdlr = fullBox('hdlr', 0, 0, u32(0), ascii('vide'), u32(0, 0, 0), ascii('VideoHandler\0'));
+  const vmhd = fullBox('vmhd', 0, 1, u16(0, 0, 0, 0));
+  const dinf = box('dinf', fullBox('dref', 0, 0, u32(1), fullBox('url ', 0, 1)));
+  const avcC = box('avcC', avcCPayload);
+  const avc1 = box('avc1', new Uint8Array(6), u16(1), u16(0, 0), u32(0, 0, 0), u16(64, 64), u32(0x00480000, 0x00480000, 0), u16(1), new Uint8Array(32), u16(0x0018, 0xffff), avcC);
+  const stsd = fullBox('stsd', 0, 0, u32(1), avc1);
+  const stts = fullBox('stts', 0, 0, u32(1, frameCount, frameDelta));
+  const stss = fullBox('stss', 0, 0, u32(frameCount, ...Array.from({ length: frameCount }, (_, i) => i + 1)));
+  const stsc = fullBox('stsc', 0, 0, u32(1, 1, frameCount, 1));
+  const stsz = fullBox('stsz', 0, 0, u32(sample.length, frameCount));
+  const makeMoov = (off) => box('moov', mvhd, box('trak', tkhd, box('mdia', mdhd, hdlr, box('minf', vmhd, dinf, box('stbl', stsd, stts, stss, stsc, stsz, fullBox('stco', 0, 0, u32(1, off)))))));
+  const moov = makeMoov(ftyp.length + makeMoov(0).length + 8);
+  const mdat = box('mdat', mdatPayload);
+  const file = new Uint8Array(ftyp.length + moov.length + mdat.length);
+  file.set(ftyp, 0);
+  file.set(moov, ftyp.length);
+  file.set(mdat, ftyp.length + moov.length);
+  return file;
+}
+
+test('iPhone WebKit direct navigation to feedback-media endpoint decodes and plays video without CSP blocks', async () => {
+  const http = await import('node:http');
   const { onRequestGet: onMediaGet } = await import('../../functions/api/feedback-media/[key].js');
   const key = 'fv-12345678-1234-4234-8234-123456789abc.mp4';
-  const mp4Bytes = new Uint8Array([
-    0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x00, 0x00,
-    0x69, 0x73, 0x6f, 0x6d
-  ]);
+  const mp4Bytes = buildPlayableMp4(1.5);
   const fakeR2 = {
     async head(k) { return k === key ? { key, size: mp4Bytes.byteLength } : null; },
     async get(k, opts = {}) {
@@ -993,7 +1040,22 @@ test('iPhone WebKit direct navigation to feedback-media endpoint renders MediaDo
     }
   };
 
-  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin });
+  // Serve through a real ephemeral local HTTP server so WebKit's native media pipeline
+  // exercises Range requests and enforces the exact response CSP header on direct navigation.
+  const mediaServer = http.createServer(async (req, res) => {
+    const reqUrl = `http://127.0.0.1:${mediaServer.address().port}${req.url}`;
+    const workerRes = await onMediaGet({
+      request: new Request(reqUrl, { headers: req.headers }),
+      params: { key },
+      env: { FEEDBACK_VIDEOS: fakeR2 }
+    });
+    res.writeHead(workerRes.status, Object.fromEntries(workerRes.headers.entries()));
+    res.end(Buffer.from(await workerRes.arrayBuffer()));
+  });
+  await new Promise(resolve => mediaServer.listen(0, '127.0.0.1', resolve));
+  const mediaOrigin = `http://127.0.0.1:${mediaServer.address().port}`;
+
+  const context = await browser.newContext({ ...devices['iPhone 13'] });
   const page = await context.newPage();
   const cspConsoleErrors = [];
   page.on('console', msg => {
@@ -1011,24 +1073,225 @@ test('iPhone WebKit direct navigation to feedback-media endpoint renders MediaDo
     });
   });
 
-  await page.route(`**/api/feedback-media/${key}`, async route => {
-    const reqHeaders = route.request().headers();
-    const workerReq = new Request(route.request().url(), { headers: reqHeaders });
-    const workerRes = await onMediaGet({ request: workerReq, params: { key }, env: { FEEDBACK_VIDEOS: fakeR2 } });
-    const headers = Object.fromEntries(workerRes.headers.entries());
-    const body = Buffer.from(await workerRes.arrayBuffer());
-    await route.fulfill({ status: workerRes.status, headers, body });
-  });
-
   try {
-    const response = await page.goto(`/api/feedback-media/${key}`, { waitUntil: 'domcontentloaded' });
+    const response = await page.goto(`${mediaOrigin}/api/feedback-media/${key}`, { waitUntil: 'domcontentloaded' });
     assert.ok(response && (response.status() === 200 || response.status() === 206));
     assert.ok(response.headers()['content-security-policy']?.includes("media-src 'self'"));
-    await page.locator('video').waitFor({ state: 'attached', timeout: 10000 });
-    await page.waitForTimeout(300);
+    await page.waitForFunction(() => {
+      const video = document.querySelector('video');
+      return video && (video.readyState >= 2 || video.error !== null);
+    }, null, { timeout: 10000 });
+
+    await page.evaluate(() => {
+      const video = document.querySelector('video');
+      if (video) {
+        video.muted = true;
+        video.playsInline = true;
+        if (video.paused && !video.ended) {
+          void video.play().catch(() => {});
+        }
+      }
+    });
+
+    await page.waitForFunction(() => {
+      const video = document.querySelector('video');
+      return video && (video.error !== null || video.ended || !video.paused || video.currentTime > 0);
+    }, null, { timeout: 5000 });
+
+    const playback = await page.evaluate(() => {
+      const video = document.querySelector('video');
+      if (!video) return null;
+      const snapshot = {
+        readyState: video.readyState,
+        duration: video.duration,
+        width: video.videoWidth,
+        height: video.videoHeight,
+        hasError: video.error !== null,
+        errorCode: video.error?.code ?? null,
+        endedOrPlaying: video.ended || !video.paused || video.currentTime > 0
+      };
+      video.pause();
+      for (const source of video.querySelectorAll('source')) source.remove();
+      video.removeAttribute('src');
+      video.load();
+      return snapshot;
+    });
+
+    assert.ok(playback, 'Expected native MediaDocument <video> element');
+    assert.equal(playback.hasError, false, `Unexpected media decode error: ${JSON.stringify(playback)}`);
+    assert.ok(playback.readyState >= 2, `Expected decoded frame data (readyState >= 2), got ${JSON.stringify(playback)}`);
+    assert.equal(playback.width, 64, `Expected decoded 64px width, got ${JSON.stringify(playback)}`);
+    assert.equal(playback.height, 64, `Expected decoded 64px height, got ${JSON.stringify(playback)}`);
+    assert.ok(Number.isFinite(playback.duration) && playback.duration > 0, `Expected positive duration, got ${JSON.stringify(playback)}`);
+    assert.equal(playback.endedOrPlaying, true, `Expected video to play or finish playing: ${JSON.stringify(playback)}`);
+
     const violations = await page.evaluate(() => window.__cspViolations ?? []);
     assert.deepEqual(violations, [], `Unexpected CSP violations on direct media navigation: ${JSON.stringify(violations)}`);
     assert.deepEqual(cspConsoleErrors, [], `Unexpected CSP console errors: ${JSON.stringify(cspConsoleErrors)}`);
+  } finally {
+    await page.goto('about:blank', { waitUntil: 'domcontentloaded' }).catch(() => {});
+    mediaServer.closeAllConnections();
+    mediaServer.close();
+    await context.close();
+  }
+});
+
+test('iPhone WebKit enabled feedback modal supports video selection, replace, remove, consent, failure recovery, and sanitized submit', async () => {
+  const mp4Clip1 = Buffer.from(buildPlayableMp4(1.5));
+  const mp4Clip2 = Buffer.from(buildPlayableMp4(2.0));
+  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin });
+  const page = await context.newPage();
+
+  // Stub Cloudflare Turnstile so the modal runs cleanly offline against mocked /api/feedback.
+  await page.addInitScript(() => {
+    window.__turnstileResets = 0;
+    window.__turnstileCallback = null;
+    window.turnstile = {
+      render(_el, opts) {
+        window.__turnstileCallback = opts.callback;
+        queueMicrotask(() => opts.callback('synthetic-single-use-token-1'));
+        return 'widget-smoke-1';
+      },
+      remove() {},
+      reset() {
+        window.__turnstileResets += 1;
+        if (window.__turnstileCallback) {
+          queueMicrotask(() => window.__turnstileCallback(`synthetic-single-use-token-${window.__turnstileResets + 1}`));
+        }
+      }
+    };
+  });
+
+  const postPayloads = [];
+  await page.route('**/api/feedback', async route => {
+    if (route.request().method() === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          enabled: true,
+          siteKey: 'public-smoke-site-key',
+          videoUploadsEnabled: true,
+          videoLimits: {
+            maxBytes: 10 * 1024 * 1024,
+            maxDurationSeconds: 60,
+            allowedMimeTypes: ['video/mp4', 'video/quicktime', 'video/webm']
+          }
+        })
+      });
+      return;
+    }
+
+    const rawBody = route.request().postDataBuffer()?.toString('latin1') ?? '';
+    postPayloads.push({
+      contentType: route.request().headers()['content-type'] ?? '',
+      rawBody
+    });
+
+    // First attempt fails (502) to verify text + attachment preservation and Turnstile reset.
+    if (postPayloads.length === 1) {
+      await route.fulfill({
+        status: 502,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Video upload unavailable' })
+      });
+      return;
+    }
+
+    await route.fulfill({
+      status: 201,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        issueUrl: 'https://github.com/Jamula/Spellbook/issues/555',
+        videoUrl: 'https://spellbook-ag4.pages.dev/api/feedback-media/fv-12345678-1234-4234-8234-123456789abc.mp4'
+      })
+    });
+  });
+
+  try {
+    await openAppReady(page);
+    await page.getByRole('button', { name: 'Send feedback' }).click();
+    const dialog = page.locator('dialog.feedback-dialog');
+    await dialog.waitFor({ state: 'attached' });
+    await page.waitForFunction(() => document.querySelector('dialog.feedback-dialog')?.open === true, null, { timeout: 10000 });
+
+    const videoInput = dialog.locator('#feedback-video');
+    await videoInput.waitFor({ timeout: 10000 });
+    await dialog.getByRole('textbox', { name: 'Title' }).fill('Video scan glare bug');
+    await dialog.getByRole('textbox', { name: 'Description and reproduction steps' })
+      .fill('Short clip showing card glare during scanning on iPhone.');
+    await dialog.locator('.feedback-consent input').first().check();
+
+    const submitButton = dialog.getByRole('button', { name: 'Submit feedback' });
+    assert.equal(await submitButton.isDisabled(), false);
+
+    // Unsupported format shows actionable error without losing written feedback.
+    await videoInput.setInputFiles({
+      name: 'not-a-video.png',
+      mimeType: 'image/png',
+      buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    });
+    await dialog.locator('.feedback-video-error').waitFor();
+    assert.match(await dialog.locator('.feedback-video-error').innerText(), /Unsupported video format/);
+    assert.equal(await dialog.getByRole('textbox', { name: 'Title' }).inputValue(), 'Video scan glare bug');
+
+    // Select a real playable MP4: preview renders, metadata is read by WebKit, and separate public consent is required.
+    await videoInput.setInputFiles({
+      name: 'PrivatePhone_SecretDeck.mp4',
+      mimeType: 'video/mp4',
+      buffer: mp4Clip1
+    });
+    const preview = dialog.locator('video.feedback-video-preview');
+    await preview.waitFor({ timeout: 10000 });
+    assert.match(await preview.getAttribute('src'), /^blob:/);
+    assert.match(await dialog.locator('.feedback-video-meta').innerText(), /PrivatePhone_SecretDeck\.mp4/);
+    assert.equal(await submitButton.isDisabled(), true, 'Submit must stay disabled until video public consent is checked');
+
+    // Check video consent -> Submit becomes enabled, then replace with a second clip -> consent resets.
+    await dialog.locator('.feedback-video-consent input').check();
+    assert.equal(await submitButton.isDisabled(), false);
+    await videoInput.setInputFiles({
+      name: 'replacement-clip.mp4',
+      mimeType: 'video/mp4',
+      buffer: mp4Clip2
+    });
+    await page.waitForFunction(() =>
+      document.querySelector('.feedback-video-meta')?.textContent?.includes('replacement-clip.mp4'),
+      null, { timeout: 10000 }
+    );
+    assert.equal(await submitButton.isDisabled(), true, 'Replacing video must require re-confirming public consent');
+
+    // Remove video -> preview and video consent disappear, text-only submit is enabled again.
+    await dialog.getByRole('button', { name: 'Remove video' }).click();
+    assert.equal(await dialog.locator('video.feedback-video-preview').count(), 0);
+    assert.equal(await dialog.locator('.feedback-video-consent').count(), 0);
+    assert.equal(await submitButton.isDisabled(), false);
+
+    // Re-attach clip, confirm public consent, and verify failed upload preserves text + video for retry.
+    await videoInput.setInputFiles({
+      name: 'PrivatePhone_SecretDeck.mp4',
+      mimeType: 'video/mp4',
+      buffer: mp4Clip1
+    });
+    await preview.waitFor({ timeout: 10000 });
+    await dialog.locator('.feedback-video-consent input').check();
+    await submitButton.click();
+
+    await dialog.getByText(/Video attachment could not be submitted: Video upload unavailable/).waitFor();
+    assert.equal(await dialog.locator('a[href*="/issues/555"]').count(), 0, 'Must not claim false success on 502');
+    assert.equal(await dialog.getByRole('textbox', { name: 'Title' }).inputValue(), 'Video scan glare bug');
+    assert.equal(await dialog.locator('video.feedback-video-preview').count(), 1, 'Attachment must stay available for retry');
+    assert.equal(await page.evaluate(() => window.__turnstileResets), 1);
+
+    // Retry succeeds -> created GitHub issue link renders, preview clears, and local filename was stripped before upload.
+    await submitButton.click();
+    await dialog.getByText('Your feedback and video attachment were submitted. The GitHub issue is ready to view.').waitFor();
+    assert.equal(await dialog.locator('a[href="https://github.com/Jamula/Spellbook/issues/555"]').count(), 1);
+    assert.equal(await dialog.locator('video.feedback-video-preview').count(), 0);
+    assert.equal(postPayloads.length, 2);
+    assert.match(postPayloads[1].contentType, /^multipart\/form-data;/i);
+    assert.ok(postPayloads[1].rawBody.includes('filename="attachment.mp4"'));
+    assert.ok(!postPayloads[1].rawBody.includes('PrivatePhone_SecretDeck'));
   } finally {
     await context.close();
   }
