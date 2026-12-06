@@ -46,7 +46,7 @@
         var result = await service.OptInUsageAsync();
         if (result.Unavailable || !result.Saved || !result.State.Active)
         {
-            status = "Optional analytics remain off because this browser could not save your choice.";
+            status = "Optional analytics remain off because this browser could not save your choice or load analytics.";
         }
     }
 

@@ -130,13 +130,13 @@ public sealed class AnalyticsConsentService
         if (reported is null)
             return new AnalyticsConsentState(Configured: IsGa4Configured);
 
-        var usage = IsGa4Configured && reported.Usage;
+        var active = IsGa4Configured && reported.Usage && reported.Active;
         return new AnalyticsConsentState(
-            Usage: usage,
+            Usage: active,
             Recordings: false,
             Decided: reported.Decided,
             Configured: IsGa4Configured,
-            Active: usage && reported.Active);
+            Active: active);
     }
 
     private void NotifyStateChanged() => StateChanged?.Invoke();

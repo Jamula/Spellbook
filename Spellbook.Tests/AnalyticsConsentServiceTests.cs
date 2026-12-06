@@ -186,6 +186,18 @@ public sealed class AnalyticsConsentServiceTests
         TestChecks.IsFalse(initState.Usage);
         TestChecks.IsFalse(initState.Active);
 
+        // If JS reports stored usage=true but active=false (e.g. script blocked/offline), service reports Usage=false and Active=false.
+        using var inactiveContext = new BunitContext();
+        inactiveContext.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
+            .SetResult(new AnalyticsConsentState(Usage: true, Recordings: false, Decided: true, Configured: true, Active: false));
+        var inactiveService = new AnalyticsConsentService(
+            inactiveContext.JSInterop.JSRuntime,
+            new AnalyticsConfiguration("G-ABC1234567", enhancedMeasurementDisabledConfirmed: true));
+        var inactiveState = await inactiveService.InitializeAsync();
+        TestChecks.IsFalse(inactiveState.Usage);
+        TestChecks.IsFalse(inactiveState.Active);
+        TestChecks.IsTrue(inactiveState.Decided);
+
         var revokeResult = await errorService.DeclineOrRevokeAsync();
         TestChecks.IsTrue(revokeResult.Unavailable);
         TestChecks.IsFalse(revokeResult.Saved);

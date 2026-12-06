@@ -9,16 +9,29 @@ const allowlistedEvents = ['page_view', 'deck_created', 'card_added', 'backup_ex
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
 function createFakeDom({
-  initialCookies = '_ga=GA1.1.1; _ga_ABC123=GS1.1; _gid=GA1.2.2; _gat_gtag=1; theme=blue-green',
-  referrer = 'https://preview.spellbook.pages.dev/deck/11111111-2222-3333-4444-555555555555'
+  initialCookies = [
+    { name: '_ga', value: 'GA1.1.1', domain: '.spellbook.pages.dev' },
+    { name: '_ga_ABC123', value: 'GS1.1', domain: null },
+    { name: '_gid', value: 'GA1.2.2', domain: 'preview.spellbook.pages.dev' },
+    { name: '_gat_gtag', value: '1', domain: null },
+    { name: 'theme', value: 'blue-green', domain: null }
+  ],
+  referrer = 'https://preview.spellbook.pages.dev/deck/11111111-2222-3333-4444-555555555555',
+  scriptOutcome = 'load'
 } = {}) {
   const appended = [];
   const expiredCookies = [];
-  let cookieJar = initialCookies;
+  const cookies = initialCookies.map(c => ({ ...c }));
   const head = {
     appendChild(el) {
       el.parentNode = head;
       appended.push(el);
+      const outcome = typeof scriptOutcome === 'function' ? scriptOutcome(el) : scriptOutcome;
+      if (outcome === 'load') {
+        queueMicrotask(() => { if (typeof el.onload === 'function') el.onload(); });
+      } else if (outcome === 'error') {
+        queueMicrotask(() => { if (typeof el.onerror === 'function') el.onerror(); });
+      }
       return el;
     },
     removeChild(el) {
@@ -31,10 +44,23 @@ function createFakeDom({
     head,
     referrer,
     get cookie() {
-      return cookieJar;
+      return cookies.map(c => `${c.name}=${c.value}`).join('; ');
     },
     set cookie(value) {
       expiredCookies.push(value);
+      const parts = value.split(';').map(p => p.trim());
+      const [name] = parts[0].split('=');
+      const isDelete = parts.some(p => /^max-age=0$/i.test(p) || /^expires=Thu, 01 Jan 1970/i.test(p));
+      if (!isDelete) return;
+      const domainAttr = parts.find(p => /^domain=/i.test(p));
+      const targetDomain = domainAttr ? domainAttr.slice(7).toLowerCase() : null;
+      for (let i = cookies.length - 1; i >= 0; i--) {
+        if (cookies[i].name !== name) continue;
+        const storedDomain = cookies[i].domain ? cookies[i].domain.toLowerCase() : null;
+        if (storedDomain === targetDomain) {
+          cookies.splice(i, 1);
+        }
+      }
     },
     createElement(tag) {
       const attrs = new Map();
@@ -58,7 +84,7 @@ function createFakeDom({
       return [];
     }
   };
-  return { document, appended, expiredCookies };
+  return { document, appended, expiredCookies, cookies };
 }
 
 function browser({
@@ -68,7 +94,8 @@ function browser({
   withDom = false,
   trapDom = false,
   origin = 'https://preview.spellbook.pages.dev',
-  withStorageEvents = false
+  withStorageEvents = false,
+  scriptOutcome = 'load'
 } = {}) {
   const store = sharedStore ?? new Map(Object.entries(storage));
   const localStorage = {
@@ -109,7 +136,7 @@ function browser({
     globals.fetch = () => { throw Error('fetch must not be called'); };
     globals.XMLHttpRequest = function () { throw Error('XHR must not be called'); };
   } else if (withDom) {
-    dom = createFakeDom();
+    dom = createFakeDom({ scriptOutcome });
     globals.document = dom.document;
   }
   const context = vm.createContext(globals);
@@ -117,9 +144,9 @@ function browser({
   return { api: context.window.spellbookPrivacy, window: context.window, store, dom, dispatchStorage };
 }
 
-test('zero DOM/script/network activity before consent even when a valid GA4 ID is configured', () => {
+test('zero DOM/script/network activity before consent even when a valid GA4 ID is configured', async () => {
   const env = browser({ trapDom: true });
-  const initial = env.api.configure('G-ABC1234567', true);
+  const initial = await env.api.configure('G-ABC1234567', true);
   assert.deepEqual(plain(initial), { usage: false, recordings: false, decided: false, configured: true, active: false });
   assert.equal(env.window.gtag, undefined);
   assert.equal(env.window.dataLayer, undefined);
@@ -132,17 +159,17 @@ test('zero DOM/script/network activity before consent even when a valid GA4 ID i
   assert.equal(env.api.track('page_view'), false);
 });
 
-test('missing, invalid, or unverified-enhanced-measurement GA4 configs stay disabled even on opt-in or forged storage', () => {
+test('missing, invalid, or unverified-enhanced-measurement GA4 configs stay disabled even on opt-in or forged storage', async () => {
   for (const invalidId of [null, undefined, '', '   ', 'UA-123456-1', 'GTM-ABC1234', 'G-12345', 'G-ABCDEFGHIJKLMNOPQRSTU', 'g-abc1234567', 'G-ABC1234567&evil=1', 'https://evil.example/G-ABC1234567']) {
     const env = browser({
       storage: { 'spellbook.privacy.v2': JSON.stringify({ usage: true, recordings: true, decided: true }) },
       trapDom: true
     });
-    const state = env.api.configure(invalidId, true);
+    const state = await env.api.configure(invalidId, true);
     assert.equal(state.configured, false, `Expected invalid ID to be rejected: ${String(invalidId)}`);
     assert.equal(state.active, false);
     assert.equal(state.recordings, false);
-    assert.equal(env.api.setConsent(true, true), false);
+    assert.equal(await env.api.setConsent(true, true), false);
     assert.equal(env.api.track('page_view'), false);
   }
 
@@ -152,31 +179,31 @@ test('missing, invalid, or unverified-enhanced-measurement GA4 configs stay disa
       storage: { 'spellbook.privacy.v2': JSON.stringify({ usage: true, recordings: false, decided: true }) },
       trapDom: true
     });
-    const state = env.api.configure('G-ABC1234567', flag);
+    const state = await env.api.configure('G-ABC1234567', flag);
     assert.equal(state.configured, false, `Expected unverified enhanced-measurement flag to fail closed: ${String(flag)}`);
     assert.equal(state.active, false);
-    assert.equal(env.api.setConsent(true, false), false);
+    assert.equal(await env.api.setConsent(true, false), false);
     assert.equal(env.api.track('page_view'), false);
   }
 });
 
-test('legacy v1 stored consent never authorizes v2 GA4 loading or tracking', () => {
+test('legacy v1 stored consent never authorizes v2 GA4 loading or tracking', async () => {
   const env = browser({
     storage: { 'spellbook.privacy.v1': JSON.stringify({ usage: true, recordings: true }) },
     trapDom: true
   });
-  const state = env.api.configure('G-ABC1234567', true);
+  const state = await env.api.configure('G-ABC1234567', true);
   assert.deepEqual(plain(state), { usage: false, recordings: false, decided: false, configured: true, active: false });
   assert.equal(env.api.track('page_view'), false);
 });
 
-test('explicit opt-in with valid GA4 ID dynamically injects gtag once, clears referrer, disables automatic collection, configures host-only cookies, enforces strict allowlist, and omits Clarity', () => {
+test('explicit opt-in with valid GA4 ID dynamically injects gtag once, clears referrer, disables automatic collection, configures host-only cookies, enforces strict allowlist, and omits Clarity', async () => {
   const env = browser({ withDom: true, origin: 'https://preview.spellbook.pages.dev' });
-  env.api.configure('  G-ABC1234567  ', true);
+  await env.api.configure('  G-ABC1234567  ', true);
   assert.equal(env.dom.appended.length, 0);
 
   // Even when recordings=true is passed, Clarity remains omitted (recordings=false).
-  assert.equal(env.api.setConsent(true, true), true);
+  assert.equal(await env.api.setConsent(true, true), true);
   assert.deepEqual(plain(env.api.read()), { usage: true, recordings: false, decided: true, configured: true, active: true });
   assert.equal(env.window['ga-disable-G-ABC1234567'], false);
   assert.equal(env.dom.appended.length, 1);
@@ -185,8 +212,8 @@ test('explicit opt-in with valid GA4 ID dynamically injects gtag once, clears re
   assert.equal(env.dom.appended[0].getAttribute('data-spellbook-ga4'), 'G-ABC1234567');
 
   // Re-opting in or re-configuring same ID is idempotent and does not duplicate script tags.
-  assert.equal(env.api.setConsent(true, false), true);
-  env.api.configure('G-ABC1234567', true);
+  assert.equal(await env.api.setConsent(true, false), true);
+  await env.api.configure('G-ABC1234567', true);
   assert.equal(env.dom.appended.length, 1);
 
   // Verify Basic Consent Mode, global gtag('set') lock-down, cleared page_referrer, and host-only cookie_domain.
@@ -250,10 +277,10 @@ test('explicit opt-in with valid GA4 ID dynamically injects gtag once, clears re
   assert.equal(env.window.dataLayer.length, countBeforeRejected);
 });
 
-test('one-click revocation immediately stops tracking, removes script, clears state, expires host and domain-scoped GA cookies, and persists across reload', () => {
+test('one-click revocation immediately stops tracking, removes script, clears state, deletes host and parent-domain GA cookies, and persists across reload', async () => {
   const env = browser({ withDom: true, origin: 'https://preview.spellbook.pages.dev' });
-  env.api.configure('G-ABC1234567', true);
-  assert.equal(env.api.setConsent(true, false), true);
+  await env.api.configure('G-ABC1234567', true);
+  assert.equal(await env.api.setConsent(true, false), true);
   assert.equal(env.api.track('deck_created'), true);
   assert.equal(env.dom.appended.length, 1);
 
@@ -265,23 +292,16 @@ test('one-click revocation immediately stops tracking, removes script, clears st
   assert.equal(env.window.dataLayer.length, 0);
   assert.equal(env.api.track('page_view'), false);
 
-  // Host-only AND ancestor domain-scoped GA cookies are expired; app cookies such as theme are untouched.
-  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_ga=;') && !c.includes('domain=')));
-  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_ga=;') && c.includes('domain=preview.spellbook.pages.dev')));
-  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_ga=;') && c.includes('domain=.preview.spellbook.pages.dev')));
-  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_ga=;') && c.includes('domain=spellbook.pages.dev')));
-  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_ga=;') && c.includes('domain=.spellbook.pages.dev')));
-  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_ga_ABC123=;')));
-  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_gid=;')));
-  assert.ok(env.dom.expiredCookies.some(c => c.startsWith('_gat_gtag=;')));
-  assert.equal(env.dom.expiredCookies.some(c => c.startsWith('theme=')), false);
+  // Domain-aware cookie jar verifies actual deletion of host-only, subdomain, and parent-domain GA cookies while preserving theme.
+  assert.deepEqual(env.dom.cookies, [{ name: 'theme', value: 'blue-green', domain: null }]);
+  assert.equal(env.dom.document.cookie, 'theme=blue-green');
 
   // Reloading with persisted refusal keeps GA4 off and touches zero DOM.
   const reloaded = browser({
     storage: { 'spellbook.privacy.v2': env.store.get('spellbook.privacy.v2') },
     trapDom: true
   });
-  assert.deepEqual(plain(reloaded.api.configure('G-ABC1234567', true)), {
+  assert.deepEqual(plain(await reloaded.api.configure('G-ABC1234567', true)), {
     usage: false,
     recordings: false,
     decided: true,
@@ -291,21 +311,61 @@ test('one-click revocation immediately stops tracking, removes script, clears st
   assert.equal(reloaded.api.track('page_view'), false);
 
   // User can explicitly opt back in later in the same session.
-  assert.equal(env.api.setConsent(true, false), true);
+  assert.equal(await env.api.setConsent(true, false), true);
   assert.equal(env.window['ga-disable-G-ABC1234567'], false);
   assert.equal(env.dom.appended.length, 1);
   assert.equal(env.api.track('card_added'), true);
 });
 
-test('revoking consent or clearing storage propagates immediately across other open tabs', () => {
+test('loader awaits onload before reporting active, cleans up on offline/ad-blocked onerror, allows retry, and cancels on mid-flight revocation', async () => {
+  // Scenario A: script fails on first attempt (offline/ad-blocked), cleans up, and succeeds on retry.
+  let attempt = 0;
+  const env = browser({
+    withDom: true,
+    scriptOutcome: () => (++attempt === 1 ? 'error' : 'load')
+  });
+  await env.api.configure('G-ABC1234567', true);
+  const firstOptIn = await env.api.setConsent(true, false);
+  assert.equal(firstOptIn, false);
+  assert.deepEqual(plain(env.api.read()), { usage: false, recordings: false, decided: false, configured: true, active: false });
+  assert.equal(env.dom.appended.length, 0);
+  assert.equal(env.window.gtag, undefined);
+  assert.equal(env.api.track('page_view'), false);
+
+  // Retrying after coming back online injects a fresh script and activates cleanly on onload.
+  const retryOptIn = await env.api.setConsent(true, false);
+  assert.equal(retryOptIn, true);
+  assert.deepEqual(plain(env.api.read()), { usage: true, recordings: false, decided: true, configured: true, active: true });
+  assert.equal(env.dom.appended.length, 1);
+  assert.equal(env.api.track('page_view'), true);
+
+  // Scenario B: active stays false while script is still in flight; revoking mid-flight cancels activation.
+  const pendingEnv = browser({ withDom: true, scriptOutcome: 'manual' });
+  await pendingEnv.api.configure('G-ABC1234567', true);
+  const optInPromise = pendingEnv.api.setConsent(true, false);
+  assert.equal(pendingEnv.dom.appended.length, 1);
+  assert.equal(pendingEnv.api.read().active, false);
+  assert.equal(pendingEnv.api.track('page_view'), false);
+
+  const scriptEl = pendingEnv.dom.appended[0];
+  assert.equal(pendingEnv.api.revoke(), true);
+  assert.equal(await optInPromise, false);
+  assert.equal(pendingEnv.dom.appended.length, 0);
+  // Stale onload arriving after revocation must not re-enable GA4.
+  scriptEl.onload();
+  assert.equal(pendingEnv.api.read().active, false);
+  assert.equal(pendingEnv.api.track('page_view'), false);
+});
+
+test('revoking consent or clearing storage propagates immediately across other open tabs', async () => {
   // Scenario A: two open tabs sharing localStorage without storage event delivery (re-checked on track).
   const shared = new Map();
   const tab1 = browser({ sharedStore: shared, withDom: true });
   const tab2 = browser({ sharedStore: shared, withDom: true });
-  tab1.api.configure('G-ABC1234567', true);
-  tab2.api.configure('G-ABC1234567', true);
-  assert.equal(tab1.api.setConsent(true, false), true);
-  assert.equal(tab2.api.setConsent(true, false), true);
+  await tab1.api.configure('G-ABC1234567', true);
+  await tab2.api.configure('G-ABC1234567', true);
+  assert.equal(await tab1.api.setConsent(true, false), true);
+  assert.equal(await tab2.api.setConsent(true, false), true);
   assert.equal(tab2.api.track('page_view'), true);
   assert.equal(tab2.dom.appended.length, 1);
 
@@ -321,10 +381,10 @@ test('revoking consent or clearing storage propagates immediately across other o
   const sharedEvents = new Map();
   const tabA = browser({ sharedStore: sharedEvents, withDom: true, withStorageEvents: true });
   const tabB = browser({ sharedStore: sharedEvents, withDom: true, withStorageEvents: true });
-  tabA.api.configure('G-ABC1234567', true);
-  tabB.api.configure('G-ABC1234567', true);
-  assert.equal(tabA.api.setConsent(true, false), true);
-  assert.equal(tabB.api.setConsent(true, false), true);
+  await tabA.api.configure('G-ABC1234567', true);
+  await tabB.api.configure('G-ABC1234567', true);
+  assert.equal(await tabA.api.setConsent(true, false), true);
+  assert.equal(await tabB.api.setConsent(true, false), true);
   assert.equal(tabB.dom.appended.length, 1);
 
   assert.equal(tabA.api.revoke(), true);
@@ -335,7 +395,7 @@ test('revoking consent or clearing storage propagates immediately across other o
   assert.equal(tabB.api.track('card_added'), false);
 
   // Scenario C: localStorage.clear() (storage event with key === null) disables GA4 in open tabs.
-  assert.equal(tabB.api.setConsent(true, false), true);
+  assert.equal(await tabB.api.setConsent(true, false), true);
   assert.equal(tabB.dom.appended.length, 1);
   sharedEvents.clear();
   tabB.dispatchStorage({ key: null, newValue: null });
@@ -344,31 +404,33 @@ test('revoking consent or clearing storage propagates immediately across other o
   assert.equal(tabB.api.track('page_view'), false);
 });
 
-test('returning opted-in user reloads GA4 only when a valid Measurement ID and enhanced-measurement confirmation are configured', () => {
+test('returning opted-in user reloads GA4 only when a valid Measurement ID and enhanced-measurement confirmation are configured', async () => {
   const savedV2 = JSON.stringify({ usage: true, recordings: false, decided: true });
   const env = browser({ storage: { 'spellbook.privacy.v2': savedV2 }, withDom: true });
   assert.equal(env.dom.appended.length, 0);
-  const state = env.api.configure('G-RETURN1234', true);
+  const state = await env.api.configure('G-RETURN1234', true);
   assert.deepEqual(plain(state), { usage: true, recordings: false, decided: true, configured: true, active: true });
   assert.equal(env.dom.appended.length, 1);
   assert.equal(env.api.track('page_view'), true);
 
-  // Script load error (ad-blocker / offline) disables active tracking cleanly without throwing.
-  env.dom.appended[0].onerror();
-  assert.equal(env.api.read().active, false);
-  assert.equal(env.api.track('page_view'), false);
+  // Returning opted-in user offline/ad-blocked fails closed without leaving active=true or stale script.
+  const offlineEnv = browser({ storage: { 'spellbook.privacy.v2': savedV2 }, withDom: true, scriptOutcome: 'error' });
+  const offlineState = await offlineEnv.api.configure('G-RETURN1234', true);
+  assert.equal(offlineState.active, false);
+  assert.equal(offlineEnv.dom.appended.length, 0);
+  assert.equal(offlineEnv.api.track('page_view'), false);
 });
 
-test('truthy non-booleans, corrupt/blocked storage, and missing DOM fail closed', () => {
+test('truthy non-booleans, corrupt/blocked storage, and missing DOM fail closed', async () => {
   const truthy = browser({ withDom: true });
-  truthy.api.configure('G-ABC1234567', true);
-  assert.equal(truthy.api.setConsent('true', 1), true);
+  await truthy.api.configure('G-ABC1234567', true);
+  assert.equal(await truthy.api.setConsent('true', 1), true);
   assert.deepEqual(plain(truthy.api.read()), { usage: false, recordings: false, decided: true, configured: true, active: false });
   assert.equal(truthy.dom.appended.length, 0);
 
   for (const raw of ['{broken', 'null', 'false', '{"usage":"true","decided":1}']) {
     const env = browser({ storage: { 'spellbook.privacy.v2': raw }, trapDom: true });
-    assert.deepEqual(plain(env.api.configure('G-ABC1234567', true)), {
+    assert.deepEqual(plain(await env.api.configure('G-ABC1234567', true)), {
       usage: false,
       recordings: false,
       decided: false,
@@ -381,8 +443,8 @@ test('truthy non-booleans, corrupt/blocked storage, and missing DOM fail closed'
 
   // Blocked storage fails closed on opt-in and preserves in-memory revocation.
   const blocked = browser({ blocked: true, withDom: true });
-  blocked.api.configure('G-ABC1234567', true);
-  assert.equal(blocked.api.setConsent(true, false), false);
+  await blocked.api.configure('G-ABC1234567', true);
+  assert.equal(await blocked.api.setConsent(true, false), false);
   assert.equal(blocked.dom.appended.length, 0);
   assert.equal(blocked.api.track('page_view'), false);
   assert.equal(blocked.api.revoke(), false);
@@ -390,8 +452,8 @@ test('truthy non-booleans, corrupt/blocked storage, and missing DOM fail closed'
 
   // Missing DOM fails closed on opt-in without activating tracking.
   const noDom = browser({ withDom: false });
-  noDom.api.configure('G-ABC1234567', true);
-  assert.equal(noDom.api.setConsent(true, false), false);
+  await noDom.api.configure('G-ABC1234567', true);
+  assert.equal(await noDom.api.setConsent(true, false), false);
   assert.deepEqual(plain(noDom.api.read()), { usage: false, recordings: false, decided: false, configured: true, active: false });
   assert.equal(noDom.api.track('page_view'), false);
 });

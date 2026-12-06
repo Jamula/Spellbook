@@ -12,6 +12,11 @@ window.spellbookPrivacy = (() => {
   let unsavedChoice = false;
   let ga4Active = false;
   let loadedId = null;
+  let loadingId = null;
+  let pendingLoad = null;
+  let pendingResolve = null;
+  let pendingTimer = null;
+  let loadGeneration = 0;
 
   function normalizeMeasurementId(raw) {
     if (typeof raw !== 'string') return null;
@@ -61,9 +66,21 @@ window.spellbookPrivacy = (() => {
 
   function syncFromStorage() {
     readFromStorage();
-    if (!choice.usage && (ga4Active || loadedId !== null)) {
+    if (!choice.usage && (ga4Active || loadedId !== null || loadingId !== null)) {
       disableGa4();
     }
+  }
+
+  function clearPendingLoad(result) {
+    if (pendingTimer !== null) {
+      try { clearTimeout(pendingTimer); } catch { /* Ignore missing timer cleanup. */ }
+      pendingTimer = null;
+    }
+    const resolve = pendingResolve;
+    pendingResolve = null;
+    pendingLoad = null;
+    loadingId = null;
+    if (typeof resolve === 'function') resolve(result);
   }
 
   function clearGaCookies() {
@@ -100,10 +117,12 @@ window.spellbookPrivacy = (() => {
   }
 
   function disableGa4() {
-    const wasLoaded = ga4Active || loadedId !== null;
-    const idToDisable = loadedId || measurementId;
+    loadGeneration++;
+    const wasLoaded = ga4Active || loadedId !== null || loadingId !== null;
+    const idToDisable = loadedId || loadingId || measurementId;
     ga4Active = false;
     loadedId = null;
+    clearPendingLoad(false);
     if (idToDisable) {
       try { window[`ga-disable-${idToDisable}`] = true; } catch { /* Ignore immutable window properties. */ }
     }
@@ -136,24 +155,29 @@ window.spellbookPrivacy = (() => {
   function enableGa4() {
     if (!measurementId || !choice.usage) {
       disableGa4();
-      return false;
+      return Promise.resolve(false);
     }
-    if (ga4Active && loadedId === measurementId) return true;
-    if (loadedId && loadedId !== measurementId) disableGa4();
+    if (ga4Active && loadedId === measurementId) return Promise.resolve(true);
+    if (pendingLoad && loadingId === measurementId) return pendingLoad;
+    if ((loadedId && loadedId !== measurementId) || (loadingId && loadingId !== measurementId)) {
+      disableGa4();
+    }
 
     try {
       if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
         ga4Active = false;
-        return false;
+        return Promise.resolve(false);
       }
       const host = document.head || document.documentElement;
       if (!host || typeof host.appendChild !== 'function') {
         ga4Active = false;
-        return false;
+        return Promise.resolve(false);
       }
 
+      const targetId = measurementId;
+      const generation = ++loadGeneration;
       const safeLocation = safePageLocation();
-      window[`ga-disable-${measurementId}`] = false;
+      window[`ga-disable-${targetId}`] = false;
       window.dataLayer = Array.isArray(window.dataLayer) ? window.dataLayer : [];
       window.gtag = function gtag() { window.dataLayer.push(arguments); };
       window.gtag('consent', 'default', {
@@ -173,7 +197,7 @@ window.spellbookPrivacy = (() => {
         allow_enhanced_conversions: false
       });
       window.gtag('js', new Date());
-      window.gtag('config', measurementId, {
+      window.gtag('config', targetId, {
         send_page_view: false,
         anonymize_ip: true,
         allow_google_signals: false,
@@ -188,35 +212,55 @@ window.spellbookPrivacy = (() => {
 
       const script = document.createElement('script');
       script.async = true;
-      script.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(measurementId)}`;
+      script.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(targetId)}`;
       if (typeof script.setAttribute === 'function') {
-        script.setAttribute('data-spellbook-ga4', measurementId);
+        script.setAttribute('data-spellbook-ga4', targetId);
       }
-      script.onerror = () => {
-        if (loadedId === measurementId) ga4Active = false;
-      };
-      host.appendChild(script);
-      loadedId = measurementId;
-      ga4Active = true;
-      return true;
+
+      loadingId = targetId;
+      pendingLoad = new Promise(resolve => {
+        pendingResolve = resolve;
+        script.onload = () => {
+          syncFromStorage();
+          if (generation !== loadGeneration || !choice.usage || measurementId !== targetId) {
+            disableGa4();
+            return;
+          }
+          loadedId = targetId;
+          ga4Active = true;
+          clearPendingLoad(true);
+        };
+        script.onerror = () => {
+          if (generation !== loadGeneration) return;
+          disableGa4();
+        };
+        if (typeof setTimeout === 'function') {
+          pendingTimer = setTimeout(() => {
+            if (generation !== loadGeneration) return;
+            disableGa4();
+          }, 10000);
+        }
+        host.appendChild(script);
+      });
+      return pendingLoad;
     } catch {
       disableGa4();
-      return false;
+      return Promise.resolve(false);
     }
   }
 
-  function configure(rawMeasurementId, enhancedMeasurementDisabledConfirmed) {
+  async function configure(rawMeasurementId, enhancedMeasurementDisabledConfirmed) {
     const nextId = enhancedMeasurementDisabledConfirmed === true
       ? normalizeMeasurementId(rawMeasurementId)
       : null;
     if (nextId !== measurementId) {
-      if (ga4Active || loadedId) disableGa4();
+      if (ga4Active || loadedId || loadingId) disableGa4();
       measurementId = nextId;
     }
     syncFromStorage();
     if (measurementId && choice.usage) {
-      enableGa4();
-    } else if (ga4Active) {
+      await enableGa4();
+    } else if (ga4Active || loadedId || loadingId) {
       disableGa4();
     }
     return snapshot();
@@ -227,7 +271,7 @@ window.spellbookPrivacy = (() => {
     return snapshot();
   }
 
-  function setConsent(usage, _recordings) {
+  async function setConsent(usage, _recordings) {
     const allowUsage = usage === true;
     if (allowUsage && !measurementId) {
       choice = { usage: false, recordings: false, decided: choice.decided };
@@ -241,8 +285,9 @@ window.spellbookPrivacy = (() => {
       choice = next;
       unsavedChoice = false;
       if (allowUsage) {
-        const enabled = enableGa4();
-        if (!enabled) {
+        const enabled = await enableGa4();
+        if (!enabled && choice.usage) {
+          // Loader failed offline or was blocked; revert to undecided so UI stays accurate and retries remain possible.
           choice = { usage: false, recordings: false, decided: false };
           try { localStorage.setItem(key, JSON.stringify(choice)); } catch { /* Ignore fallback storage error. */ }
         }
@@ -266,7 +311,16 @@ window.spellbookPrivacy = (() => {
   }
 
   function revoke() {
-    return setConsent(false, false);
+    choice = { usage: false, recordings: false, decided: true };
+    disableGa4();
+    try {
+      localStorage.setItem(key, JSON.stringify(choice));
+      unsavedChoice = false;
+      return true;
+    } catch {
+      unsavedChoice = true;
+      return false;
+    }
   }
 
   function track(name, ...extra) {
