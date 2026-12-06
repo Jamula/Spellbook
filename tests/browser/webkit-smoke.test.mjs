@@ -718,3 +718,251 @@ test('desktop and iPhone WebKit render mana symbols, malformed fallbacks, and ac
     }
   }
 });
+
+test('iPhone WebKit Settings JSON backup/restore round-trips dated export, legacy import, touch targets and file picker', async () => {
+  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin, acceptDownloads: true });
+  const page = await context.newPage();
+  try {
+    await openAppReady(page);
+    await page.getByRole('textbox', { name: 'New deck name' }).fill('Backup Roundtrip');
+    await page.getByRole('button', { name: 'Create deck' }).click();
+    await page.getByRole('heading', { name: 'Backup Roundtrip', level: 1 }).waitFor();
+    await page.getByRole('combobox', { name: 'Card name' }).fill('Lightning Bolt');
+    await page.getByRole('button', { name: 'Add', exact: true }).click();
+    await page.locator('.card-row').getByText('Lightning Bolt', { exact: true }).waitFor();
+
+    // Backup/restore controls must not be duplicated in the deck editor.
+    assert.equal(await page.getByRole('button', { name: 'Export JSON backup' }).count(), 0);
+    assert.equal(await page.locator('#json-backup-import').count(), 0);
+    assert.equal(await page.locator('#json-backup-restore').count(), 0);
+
+    const version = (await page.locator('.brand-version').innerText()).replace(/^v/, '');
+    await page.getByRole('button', { name: 'Menu' }).click();
+    await page.getByRole('link', { name: 'Settings' }).click();
+    await page.getByRole('heading', { name: 'Deck backup and restore', level: 2 }).waitFor();
+
+    const exportButton = page.getByRole('button', { name: 'Export JSON backup' });
+    const importInput = page.getByLabel('Import JSON backup');
+    await importInput.waitFor();
+
+    // Verify visible native file input (no opacity:0 overlay) and >=44px touch targets + keyboard focus.
+    const metrics = await page.evaluate(() => {
+      const ids = ['#json-backup-import'];
+      const input = document.querySelector(ids[0]);
+      const style = getComputedStyle(input);
+      const exportBtn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Export JSON backup');
+      const shareBtn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Share JSON backup');
+      return {
+        opacity: style.opacity,
+        position: style.position,
+        inputHeight: input.getBoundingClientRect().height,
+        exportHeight: exportBtn.getBoundingClientRect().height,
+        shareHeight: shareBtn.getBoundingClientRect().height
+      };
+    });
+    assert.equal(metrics.opacity, '1');
+    assert.equal(metrics.position, 'static');
+    assert.ok(metrics.inputHeight >= 44, `Expected file input height >= 44, got ${metrics.inputHeight}`);
+    assert.ok(metrics.exportHeight >= 44, `Expected export button height >= 44, got ${metrics.exportHeight}`);
+    assert.ok(metrics.shareHeight >= 44, `Expected share button height >= 44, got ${metrics.shareHeight}`);
+    await importInput.focus();
+    assert.equal(await page.evaluate(() => document.activeElement?.id), 'json-backup-import');
+
+    // Verify native file picker actually opens on click in mobile WebKit.
+    const chooserPromise = page.waitForEvent('filechooser');
+    await importInput.click();
+    const chooser = await chooserPromise;
+    assert.ok(chooser);
+
+    // Export JSON backup and verify local-date filename contract + actual compiled version.
+    const localDate = await page.evaluate(() => {
+      const now = new Date();
+      return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    });
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      exportButton.click()
+    ]);
+    assert.equal(download.suggestedFilename(), `${localDate}-local-decks-${version}.json`);
+    const downloadPath = await download.path();
+    const { readFileSync } = await import('node:fs');
+    const exportedJson = readFileSync(downloadPath, 'utf8');
+    const parsedExport = JSON.parse(exportedJson);
+    assert.equal(parsedExport.length, 1);
+    assert.equal(parsedExport[0].name, 'Backup Roundtrip');
+
+    // Clear storage, reload from app root, open Settings, and round-trip the exported backup.
+    await page.evaluate(() => localStorage.clear());
+    await openAppReady(page);
+    await page.getByRole('button', { name: 'Menu' }).click();
+    await page.getByRole('link', { name: 'Settings' }).click();
+    await page.getByLabel('Import JSON backup').waitFor({ timeout: 30000 });
+    await page.getByLabel('Import JSON backup').setInputFiles({
+      name: download.suggestedFilename(),
+      mimeType: 'application/json',
+      buffer: Buffer.from(exportedJson, 'utf8')
+    });
+    await page.getByText('Imported 1 deck(s).').waitFor();
+
+    // Legacy spellbook-decks.json without optional CardDetails must also import losslessly alongside existing decks.
+    const legacyBackup = JSON.stringify([{
+      id: '11111111-1111-1111-1111-111111111111',
+      name: 'Legacy Spellbook Deck',
+      format: 'Two-Headed Giant',
+      updatedUtc: '2026-01-01T00:00:00Z',
+      cards: [{ name: 'Sol Ring', quantity: 1, section: 'Main' }]
+    }]);
+    await page.getByLabel('Import JSON backup').setInputFiles({
+      name: 'spellbook-decks.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(legacyBackup, 'utf8')
+    });
+    await page.waitForFunction(() => {
+      const decks = JSON.parse(localStorage.getItem('spellbook.decks.v1') ?? '[]');
+      return decks.some(deck => deck.name === 'Legacy Spellbook Deck');
+    });
+
+    // Verify both decks persisted in localStorage and survived reload.
+    const storedAfterImport = await page.evaluate(() => JSON.parse(localStorage.getItem('spellbook.decks.v1')));
+    assert.equal(storedAfterImport.length, 2);
+    assert.deepEqual(storedAfterImport.map(d => d.name), ['Backup Roundtrip', 'Legacy Spellbook Deck']);
+    assert.equal(storedAfterImport[0].cards[0].name, 'Lightning Bolt');
+    assert.equal(storedAfterImport[1].cards[0].name, 'Sol Ring');
+  } finally { await context.close(); }
+});
+
+test('iPhone WebKit Settings preserves decks on negative inputs and storage errors, supports recovery and share/download', async () => {
+  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin, acceptDownloads: true });
+  const page = await context.newPage();
+  try {
+    await openAppReady(page);
+    await page.evaluate(() => {
+      localStorage.setItem('spellbook.decks.v1', JSON.stringify([{
+        id: '22222222-2222-2222-2222-222222222222',
+        name: 'Existing Deck',
+        format: 'Casual 60-card',
+        cards: [{ name: 'Island', quantity: 4, section: 'Main' }]
+      }]));
+    });
+    await openAppReady(page);
+    await page.getByRole('button', { name: 'Menu' }).click();
+    await page.getByRole('link', { name: 'Settings' }).click();
+    const importInput = page.getByLabel('Import JSON backup');
+    await importInput.waitFor({ timeout: 30000 });
+
+    // Negative input: invalid JSON leaves existing decks untouched.
+    await importInput.setInputFiles({
+      name: 'corrupt.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from('{bad json', 'utf8')
+    });
+    await page.getByText(/Import failed:/).waitFor();
+    assert.equal((await page.evaluate(() => JSON.parse(localStorage.getItem('spellbook.decks.v1')))).length, 1);
+
+    // Storage error during import leaves existing decks intact.
+    await page.evaluate(() => {
+      window.__origSetItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = () => { throw new DOMException('Quota exceeded', 'QuotaExceededError'); };
+    });
+    await importInput.setInputFiles({
+      name: 'valid.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from('[{"name":"Should Not Overwrite","cards":[]}]', 'utf8')
+    });
+    await page.getByText(/Import failed:.*Quota/i).waitFor();
+    await page.evaluate(() => { Storage.prototype.setItem = window.__origSetItem; });
+    assert.deepEqual(
+      await page.evaluate(() => JSON.parse(localStorage.getItem('spellbook.decks.v1')).map(d => d.name)),
+      ['Existing Deck']
+    );
+
+    // Share JSON backup: falls back to download when Web Share file sharing is unavailable,
+    // and invokes navigator.share with a dated File when supported (including AbortError cancellation).
+    const shareButton = page.getByRole('button', { name: 'Share JSON backup' });
+    const [fallbackDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      shareButton.click()
+    ]);
+    assert.match(fallbackDownload.suggestedFilename(), /^\d{4}-\d{2}-\d{2}-local-decks-\d+\.\d+\.\d+\.json$/);
+
+    await page.evaluate(() => {
+      window.__sharedFiles = [];
+      window.__sharedPayloads = [];
+      Object.defineProperty(navigator, 'canShare', { configurable: true, value: () => true });
+      Object.defineProperty(navigator, 'share', {
+        configurable: true,
+        value: async payload => {
+          window.__sharedFiles.push(payload.files[0].name);
+          window.__sharedPayloads.push(await payload.files[0].text());
+          if (window.__sharedFiles.length === 2) {
+            const err = new Error('Cancelled');
+            err.name = 'AbortError';
+            throw err;
+          }
+        }
+      });
+    });
+
+    // Cross-tab edit updates Settings before Share without needing an extra async load on click.
+    // Open a lightweight same-origin document in a second tab to trigger a real browser storage event without booting a second WASM instance.
+    const otherTab = await context.newPage();
+    try {
+      await otherTab.goto('/manifest.webmanifest', { waitUntil: 'domcontentloaded' });
+      await otherTab.evaluate(() => {
+        const decks = JSON.parse(localStorage.getItem('spellbook.decks.v1') ?? '[]');
+        decks.push({
+          id: '33333333-3333-3333-3333-333333333333',
+          name: 'Other Tab Deck',
+          format: 'Casual 60-card',
+          cards: [{ name: 'Mountain', quantity: 2, section: 'Main' }]
+        });
+        localStorage.setItem('spellbook.decks.v1', JSON.stringify(decks));
+      });
+    } finally { await otherTab.close(); }
+    // Wait deterministically for Settings' cross-tab storage listener to synchronize the new deck.
+    await page.locator('select[aria-label="Deck to export"] option', { hasText: 'Other Tab Deck' }).waitFor({ state: 'attached' });
+
+    await shareButton.click();
+    await page.getByText('JSON backup shared.').waitFor();
+    await shareButton.click();
+    await page.getByText('Backup share was cancelled.').waitFor();
+    const { sharedNames, sharedDecks } = await page.evaluate(() => ({
+      sharedNames: window.__sharedFiles,
+      sharedDecks: JSON.parse(window.__sharedPayloads[0]).map(d => d.name)
+    }));
+    assert.equal(sharedNames.length, 2);
+    assert.match(sharedNames[0], /^\d{4}-\d{2}-\d{2}-local-decks-\d+\.\d+\.\d+\.json$/);
+    assert.deepEqual(sharedDecks, ['Existing Deck', 'Other Tab Deck']);
+
+    // Damaged storage: editor redirects to Settings without duplicated recovery controls;
+    // Settings requires confirmation before restoring.
+    await page.getByRole('button', { name: 'Menu' }).click();
+    await page.getByRole('link', { name: 'Decks' }).click();
+    await page.getByRole('button', { name: 'Open deck Existing Deck' }).waitFor({ timeout: 30000 });
+    await page.evaluate(() => localStorage.setItem('spellbook.decks.v1', '{damaged'));
+    await page.getByRole('button', { name: 'Open deck Existing Deck' }).click();
+    await page.getByRole('link', { name: 'Open Settings' }).waitFor({ timeout: 30000 });
+    assert.equal(await page.locator('#json-backup-restore').count(), 0);
+    await page.getByRole('link', { name: 'Open Settings' }).click();
+    const restoreInput = page.getByLabel('Restore JSON backup');
+    await restoreInput.waitFor();
+    assert.equal(await restoreInput.isDisabled(), true);
+    const [rawDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: 'Download raw saved data' }).click()
+    ]);
+    assert.match(rawDownload.suggestedFilename(), /^\d{4}-\d{2}-\d{2}-local-decks-\d+\.\d+\.\d+\.json$/);
+    await page.getByRole('checkbox', { name: /I understand restoring a backup/ }).check();
+    assert.equal(await restoreInput.isDisabled(), false);
+    await restoreInput.setInputFiles({
+      name: 'spellbook-decks.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from('[{"name":"Recovered Deck","cards":[{"name":"Forest","quantity":2}]}]', 'utf8')
+    });
+    await page.getByText('Restored 1 deck(s).').waitFor();
+    assert.deepEqual(
+      await page.evaluate(() => JSON.parse(localStorage.getItem('spellbook.decks.v1')).map(d => d.name)),
+      ['Recovered Deck']
+    );
+  } finally { await context.close(); }
+});

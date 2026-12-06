@@ -1,4 +1,5 @@
 @page "/settings"
+@implements IAsyncDisposable
 @inject DeckStore Store
 @inject IServiceProvider Services
 @using Microsoft.AspNetCore.Components.Forms
@@ -9,22 +10,31 @@
 <p class="muted">Privacy and data controls for this browser.</p>
 <section aria-labelledby="backup-heading">
     <h2 id="backup-heading">Deck backup and restore</h2>
-    <p><strong>Decks are stored locally in this browser.</strong> They do not sync between devices. Keep an exported JSON backup somewhere safe. On supported devices, the system file picker and browser downloads can use available Files locations such as iCloud Drive, OneDrive, or Google Drive; Spellbook does not connect to those providers directly.</p>
+    <p><strong>Decks are stored locally in this browser.</strong> They do not sync between devices. Keep an exported JSON backup somewhere safe. On supported devices, browser downloads, the system Share Sheet, and the native file picker can save to or open from Files locations such as iCloud Drive, OneDrive, or Google Drive; Spellbook does not connect to those providers directly or run automatic cloud sync.</p>
     @if (!loaded) { <p>Loading saved decks…</p> }
     else if (loadFailed)
     {
         <p role="alert">@error</p>
         <p>Download the raw data first. Restoring a backup replaces unreadable browser data.</p>
-        <button class="secondary" @onclick="ExportDamaged">Download raw saved data</button>
-        <label><input type="checkbox" @bind="confirmRecovery" /> I understand restoring a backup will replace unreadable data.</label>
-        <label class="upload">Restore JSON backup <InputFile OnChange="Recover" accept=".json,application/json" disabled="@(!confirmRecovery)" /></label>
+        <div class="toolbar">
+            <button type="button" class="secondary" @onclick="ExportDamaged">Download raw saved data</button>
+        </div>
+        <label class="recovery-confirm"><input type="checkbox" @bind="confirmRecovery" /> I understand restoring a backup will replace unreadable data.</label>
+        <div class="backup-file-picker">
+            <label for="json-backup-restore">Restore JSON backup</label>
+            <InputFile id="json-backup-restore" OnChange="Recover" accept=".json,application/json" disabled="@(!confirmRecovery)" />
+        </div>
     }
     else
     {
-        <p>Export is named with your local date, account handle when sign-in is available, and app version. Until account sign-in is implemented, the name uses <code>local</code>.</p>
+        <p>Exports are named <code>yyyy-MM-dd-&lt;user&gt;-decks-&lt;appversion&gt;.json</code> using your local date, sanitized account handle when sign-in is available (<code>local</code> until then), and the deployed app version. Legacy <code>spellbook-decks.json</code> and other valid JSON backups continue to import.</p>
         <div class="toolbar">
-            <button class="secondary" @onclick="Export">Export JSON backup</button>
-            <label class="upload">Import JSON backup <InputFile OnChange="Import" accept=".json,application/json" /></label>
+            <button type="button" class="secondary" @onclick="Export">Export JSON backup</button>
+            <button type="button" class="secondary" @onclick="Share">Share JSON backup</button>
+        </div>
+        <div class="backup-file-picker">
+            <label for="json-backup-import">Import JSON backup</label>
+            <InputFile id="json-backup-import" OnChange="Import" accept=".json,application/json" />
         </div>
     }
     @if (!string.IsNullOrEmpty(message)) { <p role="status">@message</p> }
@@ -48,18 +58,45 @@
     private bool loaded;
     private bool loadFailed;
     private bool confirmRecovery;
+    private DotNetObjectReference<Settings>? selfReference;
+    private int storageSubscriptionId;
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (!firstRender) return;
-        try { decks = await Store.LoadAsync(); }
-        catch (InvalidDataException ex) { loadFailed = true; error = ex.Message; }
+        await RefreshDecksAsync();
+        selfReference = DotNetObjectReference.Create(this);
+        storageSubscriptionId = await Store.SubscribeAsync(selfReference);
         loaded = true;
         StateHasChanged();
     }
 
+    [JSInvokable]
+    public async Task OnStorageChanged()
+    {
+        await RefreshDecksAsync();
+        StateHasChanged();
+    }
+
+    private async Task RefreshDecksAsync()
+    {
+        try
+        {
+            decks = await Store.LoadAsync();
+            loadFailed = false;
+            error = null;
+        }
+        catch (InvalidDataException ex)
+        {
+            loadFailed = true;
+            error = ex.Message;
+        }
+    }
+
     private async Task Export()
     {
+        await RefreshDecksAsync();
+        if (loadFailed) return;
         try
         {
             var account = Services.GetService(typeof(AccountSessionBoundary)) as AccountSessionBoundary;
@@ -67,6 +104,21 @@
             message = "JSON backup downloaded. Store it somewhere safe.";
         }
         catch (JSException) { message = "Could not download the backup. Try your browser's download controls."; }
+    }
+
+    private async Task Share()
+    {
+        try
+        {
+            var outcome = await Store.ShareAsync(decks);
+            message = outcome switch
+            {
+                "shared" => "JSON backup shared.",
+                "cancelled" => "Backup share was cancelled.",
+                _ => "JSON backup downloaded. Store it somewhere safe."
+            };
+        }
+        catch (JSException) { message = "Could not share or download the backup. Try Export JSON backup instead."; }
     }
 
     private async Task ExportDamaged()
@@ -103,6 +155,8 @@
         try
         {
             var imported = Store.ParseImport(await ReadBackup(e));
+            await RefreshDecksAsync();
+            if (loadFailed) return;
             foreach (var deck in imported) deck.Id = Guid.NewGuid();
             var candidate = decks.Concat(imported).ToList();
             await Store.SaveAsync(candidate);
@@ -125,9 +179,17 @@
 
     private static async Task<string> ReadBackup(InputFileChangeEventArgs e)
     {
-        if (e.File.Size > 2_000_000) throw new InvalidDataException("Backup must be smaller than 2 MB.");
-        using var stream = e.File.OpenReadStream(2_000_000);
+        if (e.File.Size > DeckStore.MaxBackupBytes) throw new InvalidDataException("Backup must be smaller than 10 MB.");
+        using var stream = e.File.OpenReadStream(DeckStore.MaxBackupBytes);
         using var reader = new StreamReader(stream);
         return await reader.ReadToEndAsync();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        var id = storageSubscriptionId;
+        storageSubscriptionId = 0;
+        await Store.UnsubscribeAsync(id);
+        selfReference?.Dispose();
     }
 }

@@ -56,7 +56,7 @@ else
         var deck = new Deck { Name = newName.Trim() };
         decks.Add(deck);
         try { await Store.SaveAsync(decks); Navigation.NavigateTo($"/deck/{deck.Id}"); }
-        catch (JSException ex) { decks.Remove(deck); message = $"Could not save this deck: {ex.Message}"; }
+        catch (Exception ex) when (ex is JSException or InvalidDataException) { decks.Remove(deck); message = $"Could not save this deck: {ex.Message}"; }
     }
     private void Edit(Deck deck) => Navigation.NavigateTo($"/deck/{deck.Id}");
     private async Task Rename(Deck deck, ChangeEventArgs e)
@@ -66,12 +66,12 @@ else
         var oldName = deck.Name;
         deck.Name = name;
         try { await Store.SaveAsync(decks); message = "Deck name saved."; }
-        catch (JSException ex) { deck.Name = oldName; message = $"Could not rename this deck: {ex.Message}"; }
+        catch (Exception ex) when (ex is JSException or InvalidDataException) { deck.Name = oldName; message = $"Could not rename this deck: {ex.Message}"; }
     }
     private async Task Delete(Deck deck)
     {
         decks.Remove(deck);
         try { await Store.SaveAsync(decks); }
-        catch (JSException ex) { decks.Add(deck); message = $"Could not delete this deck: {ex.Message}"; }
+        catch (Exception ex) when (ex is JSException or InvalidDataException) { decks.Add(deck); message = $"Could not delete this deck: {ex.Message}"; }
     }
 }

@@ -306,6 +306,40 @@ public sealed class ExternalDeckImportComponentTests
         TestChecks.IsFalse(FetchButton(component).HasAttribute("disabled"));
     }
 
+    [TestMethod]
+    public async Task ImportingServiceDeckIntoFullSettingsCollectionDisplaysLimitAndPreservesReview()
+    {
+        var maxDecks = Enumerable.Range(0, DeckStore.MaxDeckCount)
+            .Select(i => new Spellbook.Models.Deck { Name = $"Deck {i}" })
+            .ToList();
+        using var context = new BunitContext();
+        context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(System.Text.Json.JsonSerializer.Serialize(maxDecks));
+        context.JSInterop.Setup<int>("spellbookStorage.subscribe", _ => true).SetResult(1);
+        context.JSInterop.SetupVoid("spellbookStorage.unsubscribe", _ => true).SetVoidResult();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
+        context.Services.AddScoped<DeckStore>();
+        context.Services.AddSingleton(new ExternalDeckImportService(
+            new StubTransport((_, _) => Task.FromResult(DeckResponse("Service Deck 501", "Sol Ring", 1))),
+            [new StubProviderAdapter(DeckProviderKind.Scryfall, enabled: true)]));
+
+        var page = context.Render<Spellbook.Pages.Settings>();
+        page.WaitForAssertion(() => TestChecks.Contains("Import from deck service URL or ID", page.Markup));
+        var external = page.FindComponent<ExternalDeckImport>();
+        external.Find("[aria-label='Deck service']").Change(nameof(DeckProviderKind.Scryfall));
+        external.Find("[aria-label='Public deck URL or ID']").Change(ScryfallUuidOne);
+        await FetchButton(external).ClickAsync();
+        TestChecks.Contains("Review: Service Deck 501 · 1 cards", external.Markup);
+
+        external.Find("input[type=checkbox]").Change(true);
+        await external.FindAll("button").Single(b => b.TextContent == "Import reviewed service deck").ClickAsync();
+
+        TestChecks.Contains("Could not save the imported deck: A backup can contain at most 500 decks.", external.Markup);
+        TestChecks.Contains("Review: Service Deck 501 · 1 cards", external.Markup);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
+    }
+
     private static AngleSharp.Dom.IElement FetchButton(IRenderedComponent<ExternalDeckImport> component) =>
         component.FindAll("button").Single(button =>
             button.TextContent is "Fetch deck preview" or "Fetching deck…");

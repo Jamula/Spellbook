@@ -57,6 +57,8 @@ public sealed class DeckEditorTests
         var existing = new Deck { Name = "Existing" };
         using var context = CreateContext(JsonSerializer.Serialize(new[] { existing }));
         context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
+        context.JSInterop.Setup<int>("spellbookStorage.subscribe", _ => true).SetResult(1);
+        context.JSInterop.SetupVoid("spellbookStorage.unsubscribe", _ => true).SetVoidResult();
         context.JSInterop.SetupVoid("spellbookStorage.set", _ => true)
             .SetException(new JSException("Quota exceeded"));
         var page = context.Render<Settings>();
@@ -80,10 +82,150 @@ public sealed class DeckEditorTests
     }
 
     [TestMethod]
+    public void DeckEditorReloadsAndReportsLimitWhenSaveExceedsMaxBackupSize()
+    {
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true };
+        var filler = new string('X', 160);
+        var typeFiller = new string('T', 400);
+        var target = new Deck { Name = "Editable Target", Cards = [new DeckCard { Name = "Island", Quantity = 1 }] };
+        var nearLimitDecks = new List<Deck> { target };
+        var fullDeck = () => new Deck
+        {
+            Name = $"Near Limit {nearLimitDecks.Count}",
+            Cards = Enumerable.Range(0, 1000).Select(c => new DeckCard
+            {
+                Name = $"Card-{nearLimitDecks.Count:D2}-{c:D4}-{filler}",
+                Quantity = 1,
+                Details = new CardDetails { TypeLine = typeFiller, ManaCost = "{1}{W}" }
+            }).ToList()
+        };
+        // Compute deck count dynamically so the fixture works identically on Linux (LF) and Windows (CRLF).
+        var oneDeckBytes = System.Text.Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(new[] { fullDeck() }, options));
+        var fullCount = (DeckStore.MaxBackupBytes - 100_000) / oneDeckBytes;
+        for (var d = 0; d < fullCount; d++) nearLimitDecks.Add(fullDeck());
+
+        var currentBytes = System.Text.Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(nearLimitDecks, options));
+        var sampleCardBytes = System.Text.Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(new DeckCard
+        {
+            Name = $"Pad-0000-{filler}",
+            Quantity = 1,
+            Details = new CardDetails { TypeLine = typeFiller, ManaCost = "{1}{W}" }
+        }, options)) + 60;
+        var padDecks = new List<Deck>();
+        while (DeckStore.MaxBackupBytes - currentBytes > 5_000)
+        {
+            var padDeck = new Deck { Name = $"Padding Deck {nearLimitDecks.Count}" };
+            nearLimitDecks.Add(padDeck);
+            padDecks.Add(padDeck);
+            var batch = Math.Clamp((DeckStore.MaxBackupBytes - currentBytes - 2_000) / sampleCardBytes, 1, 990);
+            for (var c = 0; c < batch; c++)
+            {
+                padDeck.Cards.Add(new DeckCard
+                {
+                    Name = $"Pad-{nearLimitDecks.Count}-{c:D4}-{filler}",
+                    Quantity = 1,
+                    Details = new CardDetails { TypeLine = typeFiller, ManaCost = "{1}{W}" }
+                });
+            }
+            currentBytes = System.Text.Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(nearLimitDecks, options));
+            while (currentBytes > DeckStore.MaxBackupBytes && padDeck.Cards.Count > 0)
+            {
+                padDeck.Cards.RemoveAt(padDeck.Cards.Count - 1);
+                currentBytes = System.Text.Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(nearLimitDecks, options));
+            }
+            if (batch == 1) break;
+        }
+        // Fine-tune existing padding cards' TypeLine (400 -> up to 500 chars) to hit MaxBackupBytes exactly.
+        var finalSerialized = JsonSerializer.Serialize(nearLimitDecks, options);
+        foreach (var card in padDecks.SelectMany(deck => deck.Cards))
+        {
+            var gap = DeckStore.MaxBackupBytes - System.Text.Encoding.UTF8.GetByteCount(finalSerialized);
+            if (gap <= 0) break;
+            var add = Math.Min(gap, 500 - card.Details!.TypeLine!.Length);
+            if (add <= 0) continue;
+            card.Details.TypeLine += new string('L', add);
+            finalSerialized = JsonSerializer.Serialize(nearLimitDecks, options);
+        }
+        TestChecks.AreEqual(DeckStore.MaxBackupBytes, System.Text.Encoding.UTF8.GetByteCount(finalSerialized));
+
+        using var context = CreateContext(finalSerialized);
+        var page = context.Render<Home>(p => p.Add(c => c.DeckId, target.Id));
+        page.WaitForAssertion(() => TestChecks.Contains("Editable Target", page.Markup));
+
+        page.Find("[aria-label='Card name']").Change("Overflow-" + new string('Z', 190));
+        Button(page, "Add").Click();
+
+        TestChecks.Contains("Could not save changes: Backup must be smaller than 10 MB.", page.Markup);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
+        TestChecks.AreEqual(1, page.FindAll(".card-row").Count);
+    }
+
+    [TestMethod]
+    public void DeckEditorSaveFailureGatesRenameDeleteVideoAndScannedCardSuccessAndEntersRecoveryWhenReloadFails()
+    {
+        var deck = new Deck { Name = "Save Failure Deck", Cards = [new DeckCard { Name = "Island", Quantity = 1 }] };
+        using var context = CreateContext(JsonSerializer.Serialize(new[] { deck }));
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true)
+            .SetException(new JSException("Quota exceeded"));
+        context.JSInterop.Setup<ScryfallCard?>("spellbookScryfall.exact", _ => true)
+            .SetResult(new ScryfallCard { Name = "Plains", ManaValue = 0, TypeLine = "Basic Land", Colors = [] });
+        context.JSInterop.Setup<string>("spellbookMedia.prepareVideo", _ => true).SetResult("blob:video");
+        context.JSInterop.SetupVoid("spellbookMedia.releaseVideo", _ => true).SetVoidResult();
+        context.JSInterop.Setup<JsonElement>("spellbookMedia.scanVideo", _ => true)
+            .SetResult(JsonDocument.Parse("""{"cancelled":false,"frames":[{"time":0.5,"text":"Sol Ring","sampleIndex":0}]}""").RootElement);
+
+        var page = context.Render<Home>(p => p.Add(c => c.DeckId, deck.Id));
+        page.WaitForAssertion(() => TestChecks.Contains("Save Failure Deck", page.Markup));
+
+        // SaveCardName must not report success when Persist fails.
+        page.Find("button[aria-label='Edit card name for Island']").Click();
+        page.Find("input[aria-label='New card name for Island']").Input("Plains");
+        page.Find("button[aria-label='Save card name for Island']").Click();
+        TestChecks.Contains("Could not save changes: Quota exceeded", page.Markup);
+        TestChecks.DoesNotContain("Card name verified and saved.", page.Markup);
+
+        // DeleteDeck must not navigate away when Persist fails.
+        page.Find("button[aria-label='Delete deck']").Click();
+        Button(page, "Confirm delete").Click();
+        TestChecks.Contains("Could not save changes: Quota exceeded", page.Markup);
+        TestChecks.Contains("Save Failure Deck", page.Markup);
+
+        // AddVideoCandidates must keep reviewed candidates and not report success when Persist fails.
+        page.FindComponents<InputFile>()[0].UploadFiles(
+            InputFileContent.CreateFromBinary([1, 2], "clip.mov", contentType: "video/quicktime"));
+        page.WaitForAssertion(() => TestChecks.Single(page.FindAll("#card-video-preview")));
+        Button(page, "Scan video for cards").Click();
+        page.WaitForAssertion(() => TestChecks.Contains("Review cards found in video", page.Markup));
+        Button(page, "Add reviewed cards").Click();
+        TestChecks.Contains("Could not save changes: Quota exceeded", page.Markup);
+        TestChecks.Contains("Review cards found in video", page.Markup);
+        TestChecks.DoesNotContain("Reviewed video cards were added", page.Markup);
+
+        // ConfirmScannedCard must not report success when AddCard/Persist fails.
+        page.FindComponents<InputFile>()[0].UploadFiles(
+            InputFileContent.CreateFromBinary([1, 2], "card.png", contentType: "image/png"));
+        page.WaitForAssertion(() => TestChecks.Single(page.FindAll(".scan-preview")));
+        page.Find("[aria-label='Name from photo']").Change("Sol Ring");
+        Button(page, "Add confirmed card").Click();
+        TestChecks.Contains("Could not save changes: Quota exceeded", page.Markup);
+        TestChecks.DoesNotContain("Confirmed card added", page.Markup);
+
+        // When browser storage also becomes unreadable during rollback, enter loadFailed and expose Settings recovery.
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetException(new JSException("Storage unavailable"));
+        page.Find("[aria-label='Card name']").Change("Forest");
+        Button(page, "Add").Click();
+        TestChecks.Contains("Saved decks could not be loaded.", page.Markup);
+        TestChecks.AreEqual("/settings", page.Find("a[href='/settings']").GetAttribute("href"));
+    }
+
+    [TestMethod]
     public void EmptySettingsCanImportDeckListAndKeepsItInTheLocalCollection()
     {
         using var context = CreateContext("[]");
         context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
+        context.JSInterop.Setup<int>("spellbookStorage.subscribe", _ => true).SetResult(1);
+        context.JSInterop.SetupVoid("spellbookStorage.unsubscribe", _ => true).SetVoidResult();
         var page = context.Render<Settings>();
         page.WaitForAssertion(() => TestChecks.Contains("Deck-list import and export", page.Markup));
         TestChecks.Contains("<h2 id=\"deck-list-import-heading\">Import</h2>", page.Markup);
@@ -102,33 +244,17 @@ public sealed class DeckEditorTests
     }
 
     [TestMethod]
-    public void RecoverUnreadableStorageAfterKeepingRawCopyAndConfirmingReplacement()
+    public void DamagedStorageInEditorDirectsToSettingsWithoutOverwritingOrDuplicatingControls()
     {
         using var context = CreateContext("not json");
         var page = context.Render<Home>();
         page.WaitForAssertion(() => TestChecks.Contains("Saved decks could not be loaded.", page.Markup));
 
-        Button(page, "Download raw saved data").Click();
-        var rawDownload = TestChecks.Single(context.JSInterop.Invocations["spellbookStorage.download"]);
-        TestChecks.IsTrue(System.Text.RegularExpressions.Regex.IsMatch(
-            TestChecks.IsType<string>(rawDownload.Arguments[0]),
-            @"^\d{4}-\d{2}-\d{2}-local-decks-[A-Za-z0-9._-]+\.json$"));
-        TestChecks.AreEqual("not json", rawDownload.Arguments[1]);
-
-        var restore = page.FindComponents<InputFile>().Single();
-        TestChecks.IsTrue(restore.Find("input").HasAttribute("disabled"));
-        page.Find("input[type=checkbox]").Change(true);
-
-        restore.UploadFiles(InputFileContent.CreateFromText("not json", "invalid.json"));
-        TestChecks.Contains("Recovery failed; original saved data was not intentionally replaced", page.Markup);
+        TestChecks.AreEqual("/settings", page.Find("a[href='/settings']").GetAttribute("href"));
+        TestChecks.Empty(page.FindComponents<InputFile>());
+        TestChecks.DoesNotContain("Download raw saved data", page.Markup);
+        TestChecks.DoesNotContain("Restore JSON backup", page.Markup);
         TestChecks.DoesNotContain(context.JSInterop.Invocations.Select(call => call.Identifier), "spellbookStorage.set");
-
-        var recovered = new Deck { Name = "Recovered", Cards = [new DeckCard { Name = "Island" }] };
-        restore.UploadFiles(InputFileContent.CreateFromText(JsonSerializer.Serialize(new[] { recovered }), "backup.json"));
-
-        TestChecks.Contains("Restored 1 deck(s).", page.Markup);
-        TestChecks.AreEqual("Recovered", page.Find("h2").TextContent);
-        TestChecks.AreEqual("Recovered", TestChecks.Single(SavedDecks(context)).Name);
     }
 
     [TestMethod]

@@ -1,5 +1,5 @@
 # Physical-device acceptance checklist
-Tracking #4, #17, #31, #79. Record actual app version, date, device/iOS/Safari version, network and pass/fail evidence. Use disposable test decks and non-sensitive test media. A simulator is not physical-device acceptance.
+Tracking #4, #17, #31, #37, #79. Record actual app version, date, device/iOS/Safari version, network and pass/fail evidence. Use disposable test decks and non-sensitive test media. A simulator is not physical-device acceptance.
 
 | Check | Procedure | Pass condition |
 | --- | --- | --- |
@@ -7,7 +7,7 @@ Tracking #4, #17, #31, #79. Record actual app version, date, device/iOS/Safari v
 | Install | Safari Share > Add to Home Screen; launch icon | Correct icon/name and standalone view |
 | Persistence | Create test deck, add a card, edit quantity; quit and relaunch | Same deck and quantity |
 | Offline | After successful online load, disconnect network and relaunch; edit disposable deck; reconnect | Expected offline behavior documented, no silent loss; manual entry available when app loads |
-| Backup | Export JSON to Files; restore in isolated test context | Filename, contents and deck data verified; no overwriting unrelated decks |
+| Backup (#37) | In Settings, tap Export JSON backup and Share JSON backup to save to Files (iCloud Drive, OneDrive, or Google Drive if configured); tap Import JSON backup and restore both the new dated backup and a legacy `spellbook-decks.json` in an isolated test context | Native iOS file picker opens reliably; filename matches `yyyy-MM-dd-local-decks-<appversion>.json`; deck data round-trips without overwriting unrelated decks |
 | Scanner | Select short privacy-safe iPhone MOV, scan immediately, cancel, retry | Results or specific recoverable error; cancelled work does not add cards; no automatic upload |
 | Feedback | Use disposable text only after credentials configured and explicit public consent | Exactly one public issue, correct URL, error preserves text |
 | Release | Use existing release runbook only after protection settings verified | Tested immutable artifact promoted and prior known-good artifact restored; no bypass |
