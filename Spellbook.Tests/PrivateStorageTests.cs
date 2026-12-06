@@ -1,3 +1,5 @@
+using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using Microsoft.JSInterop;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -135,6 +137,78 @@ public sealed class PrivateStorageTests
         TestChecks.Throws<InvalidDataException>(() => DeckValidation.NormalizeEnvelope(new StoredDeckEnvelope { SchemaVersion = 1, DeckId = Guid.Empty, OwnerId = Alice.OwnerId, Revision = 1, Deck = validDeck }));
         TestChecks.Throws<InvalidDataException>(() => DeckValidation.NormalizeEnvelope(new StoredDeckEnvelope { SchemaVersion = 1, DeckId = deckId, OwnerId = Alice.OwnerId, Revision = 0, Deck = validDeck }));
         TestChecks.Throws<InvalidDataException>(() => DeckValidation.NormalizeEnvelope(new StoredDeckEnvelope { SchemaVersion = 1, DeckId = deckId, OwnerId = Alice.OwnerId, Revision = 1, Deck = new Deck { Name = "" } }));
+    }
+
+    [TestMethod]
+    public void DeckValidationAcceptsServerShapedBoundaryEnvelopeWithJsIsoTimestamp()
+    {
+        TestChecks.AreEqual("2026-12-05T00:00:00.000Z", DeckValidation.FormatCanonicalUtcTimestamp(DateTimeOffset.Parse("2026-12-05T00:00:00.000Z")));
+        TestChecks.AreEqual("2026-12-05T00:00:00.123Z", DeckValidation.FormatCanonicalUtcTimestamp(DateTimeOffset.Parse("2026-12-05T00:00:00.123Z")));
+        TestChecks.AreEqual("2026-12-05T00:00:00.120Z", DeckValidation.FormatCanonicalUtcTimestamp(DateTimeOffset.Parse("2026-12-05T02:00:00.120+02:00")));
+        TestChecks.AreEqual("2026-12-05T00:00:00.1234567Z", DeckValidation.FormatCanonicalUtcTimestamp(DateTimeOffset.Parse("2026-12-05T00:00:00.1234567+00:00")));
+        TestChecks.AreEqual("2026-12-05T00:00:00.0005Z", DeckValidation.FormatCanonicalUtcTimestamp(DateTimeOffset.Parse("2026-12-05T00:00:00.0005000+00:00")));
+
+        var deckId = Guid.Parse("00000000-0000-4000-8000-000000000001");
+        var jsWireOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
+        var clientDeserializeOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+
+        foreach (var jsTimestamp in new[] { "2026-12-05T00:00:00.000Z", "2026-12-05T00:00:00.123Z" })
+        {
+            var cardNames = Enumerable.Range(0, 1000)
+                .Select(i => i == 0 ? "0000-💡-" + new string('a', 90) : $"{i:D4}-{new string('a', 95)}")
+                .ToArray();
+            var section = new string('s', 75);
+
+            string SerializeServerDeck(string deckName) => JsonSerializer.Serialize(new
+            {
+                id = deckId.ToString("D"),
+                name = deckName,
+                format = "Modern",
+                updatedUtc = jsTimestamp,
+                cards = cardNames.Select(name => new
+                {
+                    name,
+                    quantity = 4,
+                    section,
+                    details = (CardDetails?)null
+                })
+            }, jsWireOptions);
+
+            var remaining = PrivateStorageLimits.MaxDeckPayloadBytes - Encoding.UTF8.GetByteCount(SerializeServerDeck("Élan 💡"));
+            TestChecks.IsTrue(remaining > 0);
+            for (var i = 0; i < cardNames.Length && remaining > 0; i++)
+            {
+                var add = Math.Min(remaining, 200 - cardNames[i].Length);
+                cardNames[i] += new string('x', add);
+                remaining -= add;
+            }
+            TestChecks.AreEqual(0, remaining);
+
+            var exactDeckJson = SerializeServerDeck("Élan 💡");
+            TestChecks.AreEqual(PrivateStorageLimits.MaxDeckPayloadBytes, Encoding.UTF8.GetByteCount(exactDeckJson));
+            TestChecks.Contains($"\"updatedUtc\":\"{jsTimestamp}\"", exactDeckJson);
+
+            var exactEnvelopeJson =
+                $$"""{"schemaVersion":1,"deckId":"{{deckId:D}}","ownerId":"{{Alice.OwnerId}}","revision":1,"createdUtc":"{{jsTimestamp}}","updatedUtc":"{{jsTimestamp}}","deck":{{exactDeckJson}},"clientRequestId":null}""";
+            var exactEnvelope = JsonSerializer.Deserialize<StoredDeckEnvelope>(exactEnvelopeJson, clientDeserializeOptions);
+            Assert.IsNotNull(exactEnvelope);
+            TestChecks.AreEqual(PrivateStorageLimits.MaxDeckPayloadBytes, DeckValidation.GetPersistedPayloadByteCount(exactEnvelope.Deck));
+
+            var normalized = DeckValidation.NormalizeEnvelope(exactEnvelope);
+            TestChecks.AreEqual(deckId, normalized.Deck.Id);
+            TestChecks.AreEqual("Élan 💡", normalized.Deck.Name);
+
+            var overLimitDeckJson = SerializeServerDeck("Élan 💡!");
+            TestChecks.AreEqual(PrivateStorageLimits.MaxDeckPayloadBytes + 1, Encoding.UTF8.GetByteCount(overLimitDeckJson));
+            var overLimitEnvelopeJson =
+                $$"""{"schemaVersion":1,"deckId":"{{deckId:D}}","ownerId":"{{Alice.OwnerId}}","revision":1,"createdUtc":"{{jsTimestamp}}","updatedUtc":"{{jsTimestamp}}","deck":{{overLimitDeckJson}},"clientRequestId":null}""";
+            var overLimitEnvelope = JsonSerializer.Deserialize<StoredDeckEnvelope>(overLimitEnvelopeJson, clientDeserializeOptions);
+            Assert.IsNotNull(overLimitEnvelope);
+            TestChecks.Throws<InvalidDataException>(() => DeckValidation.NormalizeEnvelope(overLimitEnvelope));
+        }
     }
 
     [TestMethod]

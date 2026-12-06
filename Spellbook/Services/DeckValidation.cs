@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -12,6 +13,14 @@ public static class DeckValidation
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
 
+    public static string FormatCanonicalUtcTimestamp(DateTimeOffset timestamp)
+    {
+        var utc = timestamp.ToUniversalTime();
+        return utc.Ticks % TimeSpan.TicksPerMillisecond == 0
+            ? utc.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture)
+            : utc.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff", CultureInfo.InvariantCulture).TrimEnd('0') + "Z";
+    }
+
     public static int GetPersistedPayloadByteCount(Deck deck)
     {
         var persisted = new
@@ -19,7 +28,7 @@ public static class DeckValidation
             deck.Id,
             deck.Name,
             deck.Format,
-            deck.UpdatedUtc,
+            UpdatedUtc = FormatCanonicalUtcTimestamp(deck.UpdatedUtc),
             Cards = deck.Cards.Select(c => new
             {
                 c.Name,
