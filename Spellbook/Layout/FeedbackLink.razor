@@ -1,3 +1,4 @@
+@using Spellbook.Services
 @inject IJSRuntime JS
 @inject IServiceProvider Services
 
@@ -6,7 +7,7 @@
     <p class="feedback-notice">Share bugs and suggestions without leaving Spellbook. Submitted issues are public; review your text and do not include private deck or account information.</p>
     <dialog class="feedback-dialog" @ref="dialog">
         <h2>Send feedback</h2>
-        <p>This creates a public issue in Jamula/Spellbook. No decks, photos, browser storage, or device details are included automatically.</p>
+        <p>This creates a public issue in Jamula/Spellbook. No decks, photos, videos, browser storage, or device details are included automatically.</p>
         <label for="feedback-kind">Feedback type</label>
         <select id="feedback-kind" @bind="kind">
             <option>Bug</option>
@@ -17,7 +18,67 @@
         <input id="feedback-subject" maxlength="120" @bind="subject" @bind:event="oninput" />
         <label for="feedback-details">Description and reproduction steps</label>
         <textarea id="feedback-details" maxlength="4000" @bind="details" @bind:event="oninput"></textarea>
+
+        @if (available)
+        {
+            <div class="feedback-video-section">
+                @if (videoUploadsAvailable)
+                {
+                    <label for="feedback-video">Optional short video (MP4, MOV, WebM · up to @FeedbackVideoPolicy.FormatSize(maxVideoBytes), @maxVideoDurationSeconds s max)</label>
+                    <p class="feedback-video-hint">Videos stay on your device until you attach one here and submit. Attached videos are linked in the public GitHub issue.</p>
+                    <input id="feedback-video"
+                           type="file"
+                           accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm"
+                           @ref="videoInput"
+                           @onchange="SelectVideo"
+                           disabled="@sending" />
+                    @if (inspectingVideo)
+                    {
+                        <p class="feedback-video-hint" role="status">Checking selected video…</p>
+                    }
+                    @if (!string.IsNullOrEmpty(videoError))
+                    {
+                        <p class="error-note feedback-video-error" role="alert">@videoError</p>
+                    }
+                    @if (attachedVideo is not null)
+                    {
+                        <div class="feedback-video-preview-card">
+                            <video class="feedback-video-preview"
+                                   src="@attachedVideo.PreviewUrl"
+                                   controls
+                                   playsinline
+                                   muted
+                                   preload="metadata"
+                                   aria-label="Selected feedback video preview"></video>
+                            <p class="feedback-video-meta">
+                                <strong>@attachedVideo.DisplayName</strong>
+                                · @attachedVideo.ContentType
+                                · @FeedbackVideoPolicy.FormatSize(attachedVideo.SizeBytes)
+                                · @FeedbackVideoPolicy.FormatDuration(attachedVideo.DurationSeconds)
+                            </p>
+                            <p class="feedback-video-hint">Your local filename stays on your device and is not included in the GitHub issue.</p>
+                            <div class="feedback-video-actions">
+                                <button type="button" class="secondary" disabled="@sending" @onclick="ReplaceVideo">Replace video</button>
+                                <button type="button" class="secondary" disabled="@sending" @onclick="RemoveVideo">Remove video</button>
+                            </div>
+                        </div>
+                    }
+                }
+                else
+                {
+                    <p class="feedback-video-unavailable">Optional video attachments are currently unavailable because feedback media storage is not configured. You can still submit text-only feedback below.</p>
+                }
+            </div>
+        }
+
         <label class="feedback-consent"><input type="checkbox" @bind="approved" /> I have reviewed this text and understand that the GitHub issue will be public.</label>
+        @if (attachedVideo is not null)
+        {
+            <label class="feedback-consent feedback-video-consent">
+                <input type="checkbox" @bind="videoApproved" />
+                I have reviewed the attached video and understand that both this report and the video link will be public in Jamula/Spellbook.
+            </label>
+        }
         @if (!string.IsNullOrEmpty(status)) { <p role="status">@status</p> }
         @if (!string.IsNullOrEmpty(issueUrl)) { <p><a href="@issueUrl" target="_blank" rel="noopener noreferrer">View created GitHub issue</a></p> }
         @if (!available && !string.IsNullOrEmpty(status))
@@ -34,57 +95,189 @@
 
 @code {
     private ElementReference dialog;
+    private ElementReference videoInput;
     private string kind = "Bug";
     private string subject = "";
     private string details = "";
     private bool approved;
+    private bool videoApproved;
     private bool sending;
+    private bool inspectingVideo;
+    private int videoInspectionVersion;
     private bool available;
+    private bool videoUploadsAvailable;
+    private long maxVideoBytes = FeedbackVideoPolicy.MaxBytes;
+    private int maxVideoDurationSeconds = FeedbackVideoPolicy.MaxDurationSeconds;
+    private AttachedFeedbackVideo? attachedVideo;
+    private string videoError = "";
     private string status = "";
     private string? issueUrl;
-    private bool CanSubmit => available && !sending && approved && subject.Trim().Length is >= 3 and <= 120 && details.Trim().Length is >= 10 and <= 4000;
+
+    private bool CanSubmit => available
+        && !sending
+        && !inspectingVideo
+        && approved
+        && (attachedVideo is null || videoApproved)
+        && subject.Trim().Length is >= 3 and <= 120
+        && details.Trim().Length is >= 10 and <= 4000;
 
     private async Task Open()
     {
+        videoInspectionVersion++;
+        inspectingVideo = false;
         status = "";
         issueUrl = null;
+        videoError = "";
+        attachedVideo = null;
+        videoApproved = false;
         available = false;
-        try { available = await JS.InvokeAsync<bool>("spellbookFeedback.open", dialog); }
-        catch (JSException) { available = false; }
+        videoUploadsAvailable = false;
+        maxVideoBytes = FeedbackVideoPolicy.MaxBytes;
+        maxVideoDurationSeconds = FeedbackVideoPolicy.MaxDurationSeconds;
+        try
+        {
+            var config = await JS.InvokeAsync<FeedbackOpenResult>("spellbookFeedback.open", dialog);
+            available = config.Enabled;
+            videoUploadsAvailable = config.Enabled && config.VideoUploadsEnabled;
+            maxVideoBytes = config.MaxVideoBytes > 0 ? config.MaxVideoBytes : FeedbackVideoPolicy.MaxBytes;
+            maxVideoDurationSeconds = config.MaxVideoDurationSeconds > 0
+                ? config.MaxVideoDurationSeconds
+                : FeedbackVideoPolicy.MaxDurationSeconds;
+        }
+        catch (JSException)
+        {
+            available = false;
+        }
         if (Services.GetService(typeof(AnalyticsConsentService)) is AnalyticsConsentService analytics)
             await analytics.TrackEventAsync(AnalyticsEventAllowlist.FeedbackOpened);
         if (!available)
+        {
             status = "In-app feedback is unavailable because secure submission is not configured or could not be reached.";
+        }
     }
-    private Task Close() => JS.InvokeVoidAsync("spellbookFeedback.close", dialog).AsTask();
+
+    private Task Close()
+    {
+        videoInspectionVersion++;
+        inspectingVideo = false;
+        attachedVideo = null;
+        videoApproved = false;
+        videoError = "";
+        return JS.InvokeVoidAsync("spellbookFeedback.close", dialog).AsTask();
+    }
+
+    private async Task SelectVideo(ChangeEventArgs _)
+    {
+        if (!available || !videoUploadsAvailable || sending) return;
+        var version = ++videoInspectionVersion;
+        inspectingVideo = true;
+        videoError = "";
+        FeedbackVideoSelection selection;
+        try
+        {
+            selection = await JS.InvokeAsync<FeedbackVideoSelection>(
+                "spellbookFeedback.inspectSelectedVideo",
+                videoInput,
+                maxVideoBytes,
+                maxVideoDurationSeconds);
+        }
+        catch (JSException)
+        {
+            if (version == videoInspectionVersion)
+            {
+                inspectingVideo = false;
+                videoError = "Could not inspect the selected video. Your text is still here; try another MP4, MOV, or WebM clip.";
+            }
+            return;
+        }
+
+        if (version != videoInspectionVersion) return;
+        inspectingVideo = false;
+
+        if (!selection.Selected) return;
+
+        if (!selection.Valid)
+        {
+            videoError = string.IsNullOrWhiteSpace(selection.Error)
+                ? "That video could not be attached. Choose an MP4, MOV, or WebM clip within the size and length limits."
+                : selection.Error;
+            return;
+        }
+
+        var validationError = FeedbackVideoPolicy.Validate(
+            selection.ContentType,
+            selection.SizeBytes,
+            selection.DurationSeconds,
+            maxVideoBytes,
+            maxVideoDurationSeconds);
+        if (validationError is not null || string.IsNullOrWhiteSpace(selection.PreviewUrl))
+        {
+            await JS.InvokeVoidAsync("spellbookFeedback.clearVideo", videoInput);
+            videoError = validationError ?? "Video preview could not be prepared. Choose a different clip.";
+            return;
+        }
+
+        attachedVideo = new AttachedFeedbackVideo(
+            string.IsNullOrWhiteSpace(selection.Name) ? "Selected video" : selection.Name,
+            FeedbackVideoPolicy.NormalizeMimeType(selection.ContentType),
+            selection.SizeBytes,
+            selection.DurationSeconds!.Value,
+            selection.PreviewUrl);
+        videoApproved = false;
+    }
+
+    private Task ReplaceVideo() => JS.InvokeVoidAsync("spellbookFeedback.openVideoPicker", videoInput).AsTask();
+
+    private Task RemoveVideo()
+    {
+        videoInspectionVersion++;
+        inspectingVideo = false;
+        attachedVideo = null;
+        videoApproved = false;
+        videoError = "";
+        return JS.InvokeVoidAsync("spellbookFeedback.clearVideo", videoInput).AsTask();
+    }
 
     private async Task Send()
     {
-        if (sending || !available) return;
+        if (!CanSubmit) return;
         issueUrl = null;
-        if (!approved || subject.Trim().Length is < 3 or > 120 || details.Trim().Length is < 10 or > 4000)
-        {
-            status = "Enter a title (3–120 characters), description (10–4000 characters), and confirm public visibility.";
-            return;
-        }
+        var hasVideo = attachedVideo is not null;
         sending = true;
-        status = "Submitting your feedback…";
+        status = hasVideo ? "Uploading video and submitting your feedback…" : "Submitting your feedback…";
         try
         {
-            var result = await JS.InvokeAsync<string>("spellbookFeedback.submit", kind, subject.Trim(), details.Trim());
-            if (!Uri.TryCreate(result, UriKind.Absolute, out var uri) ||
-                uri.Scheme != Uri.UriSchemeHttps || uri.Host != "github.com" ||
-                !uri.AbsolutePath.StartsWith("/Jamula/Spellbook/issues/", StringComparison.Ordinal))
+            var result = await JS.InvokeAsync<string>(
+                "spellbookFeedback.submit",
+                kind,
+                subject.Trim(),
+                details.Trim(),
+                hasVideo,
+                videoApproved);
+            if (!FeedbackVideoPolicy.IsValidGitHubIssueUrl(result))
+            {
                 throw new JSException("Invalid issue result");
+            }
+
             issueUrl = result;
-            status = "Your feedback was submitted. The GitHub issue is ready to view.";
+            if (hasVideo)
+            {
+                attachedVideo = null;
+                videoApproved = false;
+                videoError = "";
+            }
+
+            status = hasVideo
+                ? "Your feedback and video attachment were submitted. The GitHub issue is ready to view."
+                : "Your feedback was submitted. The GitHub issue is ready to view.";
         }
         catch (JSException ex)
         {
-            status = ex.Message.Contains("Complete the spam prevention challenge", StringComparison.OrdinalIgnoreCase)
-                ? "Complete the spam prevention challenge before submitting. Your text is still here."
-                : "Feedback could not be submitted. Your text is still here; please try again.";
+            status = FeedbackVideoPolicy.MapSubmitError(ex.Message, hasVideo);
         }
-        finally { sending = false; }
+        finally
+        {
+            sending = false;
+        }
     }
 }

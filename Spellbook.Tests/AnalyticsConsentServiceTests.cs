@@ -274,7 +274,8 @@ public sealed class AnalyticsConsentServiceTests
         context.JSInterop.SetupVoid("spellbookStorage.download", _ => true).SetVoidResult();
         context.JSInterop.Setup<int>("spellbookStorage.subscribe", _ => true).SetResult(1);
         context.JSInterop.SetupVoid("spellbookStorage.unsubscribe", _ => true).SetVoidResult();
-        context.JSInterop.Setup<bool>("spellbookFeedback.open", _ => true).SetResult(false);
+        context.JSInterop.Setup<FeedbackOpenResult>("spellbookFeedback.open", _ => true)
+            .SetResult(new FeedbackOpenResult(false));
         context.JSInterop.Setup<string[]?>("spellbookTheme.load").SetResult(null);
         context.JSInterop.Setup<AnalyticsConsentState?>("spellbookPrivacy.configure", "G-ABC1234567", true)
             .SetResult(new AnalyticsConsentState(Usage: true, Recordings: false, Decided: true, Configured: true, Active: true));
