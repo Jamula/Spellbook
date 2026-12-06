@@ -397,10 +397,10 @@ test("validates schema, role types and actual sanitized UTF-8 size", async () =>
   }
   for (const role of ["rolesReviewed", "draw", "ramp", "removal"]) {
     const deck = sampleDeck();
-    deck.cards[0].details[role] = "false";
-    assert.equal((await post(deck)).status, 400);
-    deck.cards[0].details[role] = null;
-    assert.equal((await post(deck)).status, 400);
+    for (const invalid of ["false", 1, null]) {
+      deck.cards[0].details[role] = invalid;
+      assert.equal((await post(deck)).status, 400);
+    }
   }
   const deck = {
     name: "large", format: "Modern",
@@ -415,7 +415,19 @@ test("validates schema, role types and actual sanitized UTF-8 size", async () =>
     const saved = await store.createForOwner("owner", sampleDeck(), null);
     assert.equal((await store.updateForOwner("owner", saved.envelope.deckId, 1, deck, null)).status, "invalid");
   }
-  assert.equal((await post({ ...sampleDeck(), schemaVersion: 1 })).status, 201);
+  const validDeck = { ...sampleDeck(), schemaVersion: 1 };
+  validDeck.cards[0].details = { ...validDeck.cards[0].details, rolesReviewed: true, draw: true, ramp: false };
+  const createdRes = await post(validDeck);
+  assert.equal(createdRes.status, 201);
+  const created = await createdRes.json();
+  assert.equal(created.deck.cards[0].details.rolesReviewed, true);
+  assert.equal(created.deck.cards[0].details.draw, true);
+  assert.equal(created.deck.cards[0].details.ramp, false);
+  assert.equal(created.deck.cards[0].details.removal, false);
+  const putOversized = await handler(makeRequest(`/api/decks/${created.deckId}`, {
+    method: "PUT", token: "token-alice", headers: { "If-Match": formatRevisionEtag(1) }, body: deck
+  }));
+  assert.equal(putOversized.status, 400);
 });
 
 for (const kind of ["memory", "D1"]) {

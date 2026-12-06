@@ -161,8 +161,7 @@ public sealed class PrivateDeckSyncService(
                 }
                 _recoveryReady = true;
             }
-            catch (OperationCanceledException) { throw; }
-            catch (Exception)
+            catch (Exception ex) when (IsLocalStorageFailure(ex))
             {
                 EnsureCurrent(owner, generation);
                 LastError = "Recovery drafts could not be loaded; cloud saves are disabled.";
@@ -290,8 +289,7 @@ public sealed class PrivateDeckSyncService(
             await recoveryStore.SaveRecoveryDraftAsync(owner.OwnerId, draft, cancellationToken);
             EnsureCurrent(owner, generation);
         }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception)
+        catch (Exception ex) when (IsLocalStorageFailure(ex))
         {
             EnsureCurrent(owner, generation);
             var failure = DeckWriteResult.Invalid("Recovery draft could not be saved locally; cloud save was not attempted.");
@@ -319,8 +317,7 @@ public sealed class PrivateDeckSyncService(
                 EnsureCurrent(owner, generation);
                 drafts.Remove(draft.Key);
             }
-            catch (OperationCanceledException) { throw; }
-            catch (Exception)
+            catch (Exception ex) when (IsLocalStorageFailure(ex))
             {
                 EnsureCurrent(owner, generation);
                 LastError = "Cloud save succeeded, but its local recovery draft could not be removed.";
@@ -523,11 +520,7 @@ public sealed class PrivateDeckSyncService(
             await localStore.ExportRecoveryBackupAsync(owner.DisplayHandle, recoveryJson, cancellationToken);
             EnsureCurrent(owner, generation);
         }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
+        catch (Exception ex) when (IsLocalStorageFailure(ex))
         {
             EnsureCurrent(owner, generation);
             LastError = "Migration aborted because the recovery backup could not be created. Local decks were not changed.";
@@ -666,9 +659,8 @@ public sealed class PrivateDeckSyncService(
             if (page.Items.Count > PrivateStorageLimits.DefaultPageSize || (page.HasMore && page.Items.Count == 0))
                 throw new InvalidDataException("Cloud deck pagination did not make progress.");
 
-            foreach (var item in page.Items)
+            foreach (var normalized in page.Items.Select(item => NormalizeOwnedEnvelope(item, owner)))
             {
-                var normalized = NormalizeOwnedEnvelope(item, owner);
                 if (cursor.HasValue && normalized.DeckId.CompareTo(cursor.Value) <= 0)
                     throw new InvalidDataException("Cloud deck pagination is not strictly ordered by deck ID.");
                 cursor = normalized.DeckId;
@@ -788,6 +780,9 @@ public sealed class PrivateDeckSyncService(
             throw new InvalidDataException("Recovery backup exceeds the restore limit.");
         _ = new DeckStore(null!).ParseImport(json);
     }
+
+    private static bool IsLocalStorageFailure(Exception ex) =>
+        ex is IOException or InvalidDataException or JsonException or JSException;
 
     private static bool IsTransient(Exception ex, CancellationToken cancellationToken) =>
         ex is HttpRequestException or TimeoutException ||

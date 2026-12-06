@@ -427,6 +427,29 @@ public sealed class PrivateDeckSyncReviewTests
         Assert.AreEqual(0, repo.Keys.Count);
     }
 
+    [TestMethod]
+    public async Task MigrationBackupHandlesLocalStorageFailureAndPropagatesUnexpectedExceptions()
+    {
+        var repo = new TestRepository();
+        var local = new LocalStore { Decks = [new Deck { Name = "Local" }] };
+        var service = new PrivateDeckSyncService(repo, local);
+        await service.SignInAsync(Alice);
+        var preview = await service.PreviewMigrationAsync();
+
+        local.ExportHook = () => throw new JSException("Download blocked");
+        var blocked = await service.ExecuteMigrationAsync(preview, [], true);
+        Assert.IsFalse(blocked.Succeeded);
+        Assert.IsFalse(blocked.RecoveryExportCompleted);
+        Assert.IsTrue(blocked.LocalDataPreserved);
+        Assert.AreEqual(StorageSyncState.ErrorPreservingLocal, service.State);
+        Assert.AreEqual(0, repo.Keys.Count);
+
+        local.ExportHook = () => throw new InvalidOperationException("Unexpected failure");
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
+            await service.ExecuteMigrationAsync(preview, [], true));
+        Assert.AreEqual(0, repo.Keys.Count);
+    }
+
     private sealed class LocalStore : ILocalDeckBackingStore, IRecoveryDraftBackingStore
     {
         public List<Deck> Decks { get; set; } = [];
