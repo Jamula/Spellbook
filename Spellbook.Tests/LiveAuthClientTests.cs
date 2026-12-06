@@ -623,6 +623,17 @@ public sealed class LiveAuthClientTests
 
         TestChecks.Throws<InvalidOperationException>(() =>
             boundary.CompleteSignIn(alice, BaseTime.AddHours(1), validated.SignInAttemptGeneration, "tok"));
+
+        // Disabling and re-enabling the same config invalidates any persisted PKCE transaction in IPkceAuthRequestStore.
+        var txStore = new MemoryTransactionStore();
+        var storeBoundary = new AccountSessionBoundary(initialConfig, clock, transactionStore: txStore);
+        var persistedReq = await storeBoundary.BeginSignInAsync("/settings");
+        Assert.IsNotNull(persistedReq);
+        storeBoundary.ApplyRuntimeConfig(RuntimeAuthConfig.Disabled);
+        storeBoundary.ApplyRuntimeConfig(new RuntimeAuthConfig(true, true, initialConfig));
+        var staleStoredCallback = await storeBoundary.ValidateCallbackAsync(new AuthCallbackParameters("stale-code", persistedReq.State));
+        TestChecks.IsFalse(staleStoredCallback.Succeeded);
+        TestChecks.AreEqual("missing_request", staleStoredCallback.ErrorCode);
     }
 
     private sealed class ThrowingTransactionStore : IPkceAuthRequestStore

@@ -169,7 +169,8 @@ public sealed class PrivateDeckSyncService(
         IReadOnlyList<Deck> reviewedLocalSnapshot,
         string localSnapshotHash,
         string cloudSnapshotHash,
-        IReadOnlyList<MigrationPlanItem> immutableItems)
+        IReadOnlyList<MigrationPlanItem> immutableItems,
+        IReadOnlyDictionary<Guid, StoredDeckEnvelope> reviewedCloudById)
     {
         public string Id { get; } = Guid.NewGuid().ToString("N");
         public object Service { get; } = service;
@@ -179,6 +180,7 @@ public sealed class PrivateDeckSyncService(
         public string LocalSnapshotHash { get; } = localSnapshotHash;
         public string CloudSnapshotHash { get; } = cloudSnapshotHash;
         public IReadOnlyList<MigrationPlanItem> ImmutableItems { get; } = immutableItems;
+        public IReadOnlyDictionary<Guid, StoredDeckEnvelope> ReviewedCloudById { get; } = reviewedCloudById;
         public bool ExecutionStarted { get; set; }
     }
 
@@ -705,7 +707,15 @@ public sealed class PrivateDeckSyncService(
             immutableItems.Add(ClonePlanItem(item));
         }
 
-        var preview = new MigrationPreview(owner.OwnerId, items, newCount, identicalCount, idConflictCount, nameCollisionCount);
+        var reviewedCloudSnapshot = cloudDecks.Select(DeckValidation.CloneEnvelope).ToList();
+        var preview = new MigrationPreview(
+            owner.OwnerId,
+            items,
+            newCount,
+            identicalCount,
+            idConflictCount,
+            nameCollisionCount,
+            reviewedCloudSnapshot);
         PreviewIdentities.Add(preview, new PreviewIdentity(
             _instanceIdentity,
             generation,
@@ -713,7 +723,8 @@ public sealed class PrivateDeckSyncService(
             reviewedLocalSnapshot,
             LocalSnapshotHash(reviewedLocalSnapshot),
             CloudSnapshotHash(cloudDecks),
-            immutableItems));
+            immutableItems,
+            cloudDecks.ToDictionary(d => d.DeckId, DeckValidation.CloneEnvelope)));
         return preview;
     }
 
@@ -793,7 +804,8 @@ public sealed class PrivateDeckSyncService(
                 ? chosen
                 : new MigrationDeckDecision(item.LocalDeck.Id, item.RecommendedAction, ItemIndex: index);
 
-            var idempotencyKey = $"migrate-{previewIdentity.Id}-{index}-{decision.Action}-{PayloadHash(item.LocalDeck, decision.CopyName, item.MatchingCloudById?.Revision)}";
+            var targetCloudDeck = ResolveUpdateTarget(item, decision, previewIdentity.ReviewedCloudById);
+            var idempotencyKey = $"migrate-{previewIdentity.Id}-{index}-{decision.Action}-{PayloadHash(item.LocalDeck, decision.CopyName, targetCloudDeck?.Revision, targetCloudDeck?.DeckId)}";
 
             switch (decision.Action)
             {
@@ -813,15 +825,15 @@ public sealed class PrivateDeckSyncService(
 
                 case MigrationAction.UpdateCloud:
                 {
-                    if (item.MatchingCloudById is null)
+                    if (targetCloudDeck is null)
                     {
-                        errors.Add($"Cannot update cloud deck for '{item.LocalDeck.Name}' without a matching cloud deck ID.");
+                        errors.Add($"Cannot update cloud deck for '{item.LocalDeck.Name}' without a matching or selected cloud deck target.");
                         break;
                     }
 
                     var write = await SaveCloudDeckAsync(
-                        item.MatchingCloudById.DeckId,
-                        item.MatchingCloudById.Revision,
+                        targetCloudDeck.DeckId,
+                        targetCloudDeck.Revision,
                         item.LocalDeck,
                         idempotencyKey,
                         cancellationToken);
@@ -1388,8 +1400,25 @@ public sealed class PrivateDeckSyncService(
 
     private static RecoveryDraft CloneDraft(RecoveryDraft draft) => draft with { Deck = DeckValidation.CloneDeck(draft.Deck) };
 
-    private static string PayloadHash(Deck deck, string? copyName = null, long? revision = null) =>
-        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { deck, copyName, revision }, ExportOptions)))[..32];
+    private static StoredDeckEnvelope? ResolveUpdateTarget(
+        MigrationPlanItem item,
+        MigrationDeckDecision decision,
+        IReadOnlyDictionary<Guid, StoredDeckEnvelope> reviewedCloudById)
+    {
+        if (decision.TargetCloudDeckId is Guid explicitTargetId)
+        {
+            if (!reviewedCloudById.TryGetValue(explicitTargetId, out var target))
+                return null;
+            if (decision.ExpectedCloudRevision is long expectedRev && target.Revision != expectedRev)
+                return null;
+            return target;
+        }
+
+        return item.MatchingCloudById;
+    }
+
+    private static string PayloadHash(Deck deck, string? copyName = null, long? revision = null, Guid? targetDeckId = null) =>
+        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { deck, copyName, revision, targetDeckId }, ExportOptions)))[..32];
 
     private static void EnsureRestorableBackup(string json, int count)
     {

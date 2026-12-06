@@ -334,6 +334,133 @@ public sealed class AccountStoragePanelTests
         TestChecks.AreEqual(bobOwner.OwnerId, sync.ActiveOwner?.OwnerId);
     }
 
+    [TestMethod]
+    public async Task MigrationAllowsExplicitCloudTargetUpdateWhenIdsDifferAndAbortsStaleInitClickOnSwitch()
+    {
+        using var context = new BunitContext();
+        var clock = new FixedTimeProvider(BaseTime);
+        var repo = new InMemoryPrivateDeckRepository(clock);
+        var alice = CreateAlice();
+        var owner = VerifiedOwnerContext.Create(alice.AccountKey, alice.DisplayHandle);
+
+        // Cloud deck received a server-assigned ID different from the local deck's ID.
+        var uploaded = (await repo.CreateAsync(owner, CreateDeck("Mono Red"))).Envelope!;
+        var editedLocal = new Deck
+        {
+            Id = Guid.NewGuid(),
+            Name = "Mono Red",
+            Format = "Modern",
+            UpdatedUtc = BaseTime.AddMinutes(5),
+            Cards =
+            [
+                new DeckCard { Name = "Lightning Bolt", Quantity = 4, Section = "Main" },
+                new DeckCard { Name = "Mountain", Quantity = 20, Section = "Main" }
+            ]
+        };
+        var localStore = new FakeLocalBackingStore([editedLocal]);
+        var sync = new PrivateDeckSyncService(repo, localStore, timeProvider: clock);
+        var boundary = new AccountSessionBoundary(CreateConfig(), clock, storageEnabled: true);
+        boundary.CompleteSignIn(alice, BaseTime.AddHours(1), accessToken: "tok");
+
+        var panel = context.Render<AccountStoragePanel>(p => p
+            .Add(x => x.Session, boundary)
+            .Add(x => x.Sync, sync));
+
+        panel.FindAll("button").Single(b => b.TextContent.Trim() == "Preview local-to-cloud migration").Click();
+        var actionSelect = panel.Find("ul[aria-label='Migration plan items'] select");
+        actionSelect.Change(MigrationAction.UpdateCloud.ToString());
+
+        // Switching to UpdateCloud shows explicit target selector prefilled with the same-name cloud deck; clearing it disables confirm.
+        panel.FindAll("input[type=checkbox]")[0].Change(true);
+        panel.FindAll("ul[aria-label='Migration plan items'] select")[1].Change("");
+        TestChecks.IsTrue(panel.FindAll("button").Single(b => b.TextContent.Trim() == "Confirm and migrate").HasAttribute("disabled"));
+
+        // Re-select the reviewed cloud target and confirm: updates existing cloud deck in place (rev 1 -> rev 2) without duplicating.
+        panel.FindAll("ul[aria-label='Migration plan items'] select")[1].Change(uploaded.DeckId.ToString("D"));
+        panel.FindAll("button").Single(b => b.TextContent.Trim() == "Confirm and migrate").Click();
+        TestChecks.Contains("0 uploaded, 1 updated, 0 copied, 0 skipped", panel.Find("[role=status]").TextContent);
+
+        var refreshed = await repo.GetAsync(owner, uploaded.DeckId);
+        Assert.IsNotNull(refreshed);
+        TestChecks.AreEqual(2, refreshed.Revision);
+        TestChecks.AreEqual(24, refreshed.Deck.CardCount);
+        TestChecks.AreEqual(1, (await repo.ListAsync(owner)).TotalCount);
+
+        // Service rejects unknown target ID or mismatched revision on explicit UpdateCloud target.
+        var badPreview = await sync.PreviewMigrationAsync();
+        var wrongTarget = await sync.ExecuteMigrationAsync(
+            badPreview,
+            [new MigrationDeckDecision(editedLocal.Id, MigrationAction.UpdateCloud, ItemIndex: 0, TargetCloudDeckId: Guid.NewGuid(), ExpectedCloudRevision: 1)],
+            userConfirmed: true);
+        TestChecks.IsFalse(wrongTarget.Succeeded);
+
+        var wrongRev = await sync.ExecuteMigrationAsync(
+            badPreview,
+            [new MigrationDeckDecision(editedLocal.Id, MigrationAction.UpdateCloud, ItemIndex: 0, TargetCloudDeckId: uploaded.DeckId, ExpectedCloudRevision: 99)],
+            userConfirmed: true);
+        TestChecks.IsFalse(wrongRev.Succeeded);
+
+        // Account switch while a click awaits initialization must abort Account A's click so it never executes for Account B.
+        var gate = new TaskCompletionSource<DeckPageResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gatedRepo = new GatedListRepository(gate);
+        var gatedSync = new PrivateDeckSyncService(gatedRepo, localStore, maxTransientRetries: 0, timeProvider: clock);
+        var switchBoundary = new AccountSessionBoundary(CreateConfig(), clock, storageEnabled: true);
+        var bob = AccountIdentity.Create("https://spellbook-test.us.auth0.com/", "auth0|bob", "Bob");
+        switchBoundary.CompleteSignIn(alice, BaseTime.AddHours(1), accessToken: "tok-a");
+
+        var switchPanel = context.Render<AccountStoragePanel>(p => p
+            .Add(x => x.Session, switchBoundary)
+            .Add(x => x.Sync, gatedSync));
+
+        // Release initial render sign-in, then clear sync owner so the next click genuinely awaits EnsureSyncInitializedAsync on exportGate.
+        gate.SetResult(new DeckPageResult([], 0, 0, 50, false));
+        switchPanel.WaitForAssertion(() => TestChecks.AreEqual(owner.OwnerId, gatedSync.ActiveOwner?.OwnerId));
+        var exportGate = new TaskCompletionSource<DeckPageResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        gatedRepo.Gate = exportGate;
+        gatedRepo.Entered = entered;
+        gatedSync.SignOut();
+
+        // Click Export under Alice; wait until EnsureSyncInitializedAsync is inside ListAsync, then switch to Bob mid-flight.
+        var clickTask = switchPanel.InvokeAsync(() =>
+            switchPanel.FindAll("button").Single(b => b.TextContent.Trim() == "Export cloud account data").ClickAsync());
+        await entered.Task;
+        switchBoundary.CompleteSignIn(bob, BaseTime.AddHours(1), accessToken: "tok-b");
+        exportGate.SetResult(new DeckPageResult([], 0, 0, 50, false));
+        await clickTask;
+
+        TestChecks.AreEqual(0, gatedRepo.ExportCalls);
+    }
+
+    private sealed class GatedListRepository(TaskCompletionSource<DeckPageResult> initialGate) : IPrivateDeckRepository
+    {
+        public TaskCompletionSource<DeckPageResult> Gate { get; set; } = initialGate;
+        public TaskCompletionSource? Entered { get; set; }
+        public int ExportCalls { get; private set; }
+
+        public Task<DeckPageResult> ListAsync(VerifiedOwnerContext? owner, DeckPageRequest? page = null, CancellationToken cancellationToken = default)
+        {
+            Entered?.TrySetResult();
+            return Gate.Task.WaitAsync(cancellationToken);
+        }
+
+        public Task<StoredDeckEnvelope?> GetAsync(VerifiedOwnerContext? owner, Guid deckId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<StoredDeckEnvelope?>(null);
+        public Task<DeckWriteResult> CreateAsync(VerifiedOwnerContext? owner, Deck deck, string? idempotencyKey = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult(DeckWriteResult.Offline());
+        public Task<DeckWriteResult> UpdateAsync(VerifiedOwnerContext? owner, Guid deckId, long expectedRevision, Deck deck, string? idempotencyKey = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult(DeckWriteResult.Offline());
+        public Task<DeckDeleteResult> DeleteAsync(VerifiedOwnerContext? owner, Guid deckId, long expectedRevision, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new DeckDeleteResult(DeckWriteStatus.Offline));
+        public Task<UserAccountExport> ExportAllAsync(VerifiedOwnerContext? owner, CancellationToken cancellationToken = default)
+        {
+            ExportCalls++;
+            return Task.FromResult(new UserAccountExport(1, BaseTime, owner!.OwnerId, []));
+        }
+        public Task<AccountDeletionResult> DeleteAllForOwnerAsync(VerifiedOwnerContext? owner, bool confirmed, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new AccountDeletionResult(false, 0, true));
+    }
+
     private sealed class FailOnNthCreateRepository(IPrivateDeckRepository inner, int failAttemptNumber) : IPrivateDeckRepository
     {
         private int createCalls;

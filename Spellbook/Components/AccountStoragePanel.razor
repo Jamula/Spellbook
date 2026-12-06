@@ -6,11 +6,13 @@
 
 @if (IsVisible && SyncService is not null)
 {
+    var cloudDecks = SyncService.CachedCloudDecks;
+    var pendingConflicts = SyncService.PendingConflicts;
     <section class="account-storage-panel decklist-transfer" aria-labelledby="account-storage-heading" data-clarity-mask="true">
         <h2 id="account-storage-heading">Account cloud sync and migration</h2>
         <p>
             Status: <strong>@FormatState(SyncService.State)</strong> ·
-            Synced cloud decks: <strong>@SyncService.CachedCloudDecks.Count</strong>.
+            Synced cloud decks: <strong>@cloudDecks.Count</strong>.
             Local decks in this browser are never deleted automatically.
         </p>
 
@@ -29,11 +31,11 @@
             <p role="status" class="note">@statusMessage</p>
         }
 
-        @if (SyncService.CachedCloudDecks.Count > 0)
+        @if (cloudDecks.Count > 0)
         {
             <h3>Cloud decks</h3>
             <ul aria-label="Synced cloud decks">
-                @foreach (var envelope in SyncService.CachedCloudDecks)
+                @foreach (var envelope in cloudDecks)
                 {
                     <li>
                         <strong>@envelope.Deck.Name</strong> · @envelope.Deck.Format ·
@@ -43,12 +45,12 @@
             </ul>
         }
 
-        @if (SyncService.PendingConflicts.Count > 0)
+        @if (pendingConflicts.Count > 0)
         {
             <div aria-labelledby="sync-conflicts-heading">
-                <h3 id="sync-conflicts-heading">Sync conflicts (@SyncService.PendingConflicts.Count)</h3>
+                <h3 id="sync-conflicts-heading">Sync conflicts (@pendingConflicts.Count)</h3>
                 <p>Choose how to resolve each deck that changed on another device.</p>
-                @foreach (var conflict in SyncService.PendingConflicts)
+                @foreach (var conflict in pendingConflicts)
                 {
                     <div class="note">
                         <p>
@@ -88,27 +90,44 @@
                 }
                 else
                 {
+                    var availableTargets = migrationPreview.CloudDecks ?? [];
                     <ul aria-label="Migration plan items">
                         @foreach (var item in migrationPreview.Items)
                         {
                             var idx = item.ItemIndex;
+                            var chosenAction = GetSelectedAction(idx, item.RecommendedAction);
                             <li>
                                 <strong>@item.LocalDeck.Name</strong> — @item.Reason
                                 <label>
                                     Action for @item.LocalDeck.Name
-                                    <select value="@GetSelectedAction(idx, item.RecommendedAction)"
+                                    <select value="@chosenAction"
                                             disabled="@busy"
-                                            @onchange="e => UpdateDecision(idx, e.Value?.ToString())">
+                                            @onchange="e => UpdateDecision(idx, item, e.Value?.ToString())">
                                         <option value="@MigrationAction.UploadNew">Upload as new</option>
                                         <option value="@MigrationAction.SkipIdentical">Skip identical</option>
                                         <option value="@MigrationAction.KeepBothAsCopy">Keep both as copy</option>
-                                        @if (item.MatchingCloudById is not null)
+                                        @if (item.MatchingCloudById is not null || availableTargets.Count > 0)
                                         {
                                             <option value="@MigrationAction.UpdateCloud">Update cloud deck</option>
                                         }
                                         <option value="@MigrationAction.KeepCloud">Keep cloud version</option>
                                     </select>
                                 </label>
+                                @if (chosenAction == MigrationAction.UpdateCloud && item.MatchingCloudById is null && availableTargets.Count > 0)
+                                {
+                                    <label>
+                                        Cloud deck to update for @item.LocalDeck.Name
+                                        <select value="@GetSelectedCloudTargetValue(idx)"
+                                                disabled="@busy"
+                                                @onchange="e => UpdateCloudTarget(idx, e.Value?.ToString())">
+                                            <option value="">Select cloud deck…</option>
+                                            @foreach (var target in availableTargets)
+                                            {
+                                                <option value="@target.DeckId.ToString("D")">@target.Deck.Name (rev @target.Revision)</option>
+                                            }
+                                        </select>
+                                    </label>
+                                }
                             </li>
                         }
                     </ul>
@@ -117,7 +136,7 @@
                         I understand a local JSON recovery backup will be downloaded before uploading. My local browser decks will not be deleted.
                     </label>
                     <div class="toolbar">
-                        <button type="button" disabled="@(!confirmMigration || busy)" @onclick="ConfirmMigrationAsync">
+                        <button type="button" disabled="@(!confirmMigration || busy || !HasValidMigrationTargets())" @onclick="ConfirmMigrationAsync">
                             Confirm and migrate
                         </button>
                         <button type="button" class="secondary" disabled="@busy" @onclick="CancelMigrationPreview">
@@ -149,6 +168,7 @@
     private AccountSessionBoundary? subscribedBoundary;
     private MigrationPreview? migrationPreview;
     private readonly Dictionary<int, MigrationAction> selectedActions = [];
+    private readonly Dictionary<int, Guid> selectedCloudTargets = [];
     private bool confirmMigration;
     private bool confirmAccountDeletion;
     private bool busy;
@@ -204,6 +224,7 @@
         initializedOwnerId = null;
         migrationPreview = null;
         selectedActions.Clear();
+        selectedCloudTargets.Clear();
         confirmMigration = false;
         confirmAccountDeletion = false;
         statusMessage = null;
@@ -246,11 +267,13 @@
 
     private async Task RunSignedInActionAsync(Func<PrivateDeckSyncService, long, Task> action)
     {
+        ReconcileActiveAccount();
+        var startGeneration = actionGeneration;
         await EnsureSyncInitializedAsync();
-        if (SyncService is not { ActiveOwner: not null } sync)
+        if (startGeneration != actionGeneration || SyncService is not { ActiveOwner: not null } sync)
             return;
 
-        await RunGuardedAsync(generation => action(sync, generation));
+        await RunGuardedAsync(generation => action(sync, generation), expectedGeneration: startGeneration);
     }
 
     private Task RefreshAsync() => RunSignedInActionAsync(async (sync, generation) =>
@@ -272,6 +295,7 @@
         {
             migrationPreview = preview;
             selectedActions.Clear();
+            selectedCloudTargets.Clear();
             foreach (var item in migrationPreview.Items)
                 selectedActions[item.ItemIndex] = item.RecommendedAction;
             confirmMigration = false;
@@ -285,11 +309,29 @@
             return;
 
         var previewToRun = migrationPreview;
+        var cloudById = (previewToRun.CloudDecks ?? []).ToDictionary(d => d.DeckId);
         var decisions = previewToRun.Items
-            .Select(item => new MigrationDeckDecision(
-                item.LocalDeck.Id,
-                GetSelectedAction(item.ItemIndex, item.RecommendedAction),
-                ItemIndex: item.ItemIndex))
+            .Select(item =>
+            {
+                var action = GetSelectedAction(item.ItemIndex, item.RecommendedAction);
+                Guid? targetId = null;
+                long? expectedRevision = null;
+                if (action == MigrationAction.UpdateCloud &&
+                    item.MatchingCloudById is null &&
+                    selectedCloudTargets.TryGetValue(item.ItemIndex, out var chosenTargetId) &&
+                    cloudById.TryGetValue(chosenTargetId, out var targetEnvelope))
+                {
+                    targetId = targetEnvelope.DeckId;
+                    expectedRevision = targetEnvelope.Revision;
+                }
+
+                return new MigrationDeckDecision(
+                    item.LocalDeck.Id,
+                    action,
+                    ItemIndex: item.ItemIndex,
+                    TargetCloudDeckId: targetId,
+                    ExpectedCloudRevision: expectedRevision);
+            })
             .ToList();
 
         var result = await sync.ExecuteMigrationAsync(previewToRun, decisions, userConfirmed: true);
@@ -299,6 +341,7 @@
             {
                 migrationPreview = null;
                 selectedActions.Clear();
+                selectedCloudTargets.Clear();
                 confirmMigration = false;
                 statusMessage = $"Migration complete (recovery backup downloaded; local decks preserved): {result.UploadedCount} uploaded, {result.UpdatedCount} updated, {result.CopiedCount} copied, {result.SkippedCount} skipped.";
             }
@@ -314,6 +357,7 @@
     {
         migrationPreview = null;
         selectedActions.Clear();
+        selectedCloudTargets.Clear();
         confirmMigration = false;
         statusMessage = "Migration preview cancelled. Local decks were not changed.";
     }
@@ -349,6 +393,7 @@
             confirmAccountDeletion = false;
             migrationPreview = null;
             selectedActions.Clear();
+            selectedCloudTargets.Clear();
             confirmMigration = false;
             if (result.Succeeded)
                 statusMessage = $"Deleted {result.DeletedDeckCount} cloud deck(s). Local browser decks were not deleted.";
@@ -360,18 +405,57 @@
     private MigrationAction GetSelectedAction(int index, MigrationAction fallback) =>
         selectedActions.TryGetValue(index, out var action) ? action : fallback;
 
-    private void UpdateDecision(int index, string? value)
+    private string GetSelectedCloudTargetValue(int index) =>
+        selectedCloudTargets.TryGetValue(index, out var id) ? id.ToString("D") : "";
+
+    private void UpdateDecision(int index, MigrationPlanItem item, string? value)
     {
-        if (Enum.TryParse<MigrationAction>(value, out var parsed))
-            selectedActions[index] = parsed;
+        if (!Enum.TryParse<MigrationAction>(value, out var parsed))
+            return;
+
+        selectedActions[index] = parsed;
+        if (parsed == MigrationAction.UpdateCloud &&
+            item.MatchingCloudById is null &&
+            !selectedCloudTargets.ContainsKey(index) &&
+            item.MatchingCloudByName is { } nameMatch)
+        {
+            selectedCloudTargets[index] = nameMatch.DeckId;
+        }
     }
 
-    private async Task RunGuardedAsync(Func<long, Task> action)
+    private void UpdateCloudTarget(int index, string? value)
+    {
+        if (Guid.TryParse(value, out var parsed))
+            selectedCloudTargets[index] = parsed;
+        else
+            selectedCloudTargets.Remove(index);
+    }
+
+    private bool HasValidMigrationTargets()
+    {
+        if (migrationPreview is null)
+            return false;
+
+        foreach (var item in migrationPreview.Items)
+        {
+            if (GetSelectedAction(item.ItemIndex, item.RecommendedAction) == MigrationAction.UpdateCloud &&
+                item.MatchingCloudById is null &&
+                !selectedCloudTargets.ContainsKey(item.ItemIndex))
+                return false;
+        }
+
+        return true;
+    }
+
+    private async Task RunGuardedAsync(Func<long, Task> action, long? expectedGeneration = null)
     {
         if (busy)
             return;
 
-        var generation = actionGeneration;
+        var generation = expectedGeneration ?? actionGeneration;
+        if (generation != actionGeneration)
+            return;
+
         busy = true;
         alertMessage = null;
         statusMessage = null;

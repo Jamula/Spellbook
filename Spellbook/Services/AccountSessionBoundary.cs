@@ -63,6 +63,8 @@ public sealed class AccountSessionBoundary
         {
             sessionGeneration++;
             pendingRequest = null;
+            if (transactionStore is not null)
+                pendingTransactionCleanup = true;
             StopExpiryTimer();
             if (state.Status == AccountSessionStatus.Authenticated || accessToken is not null)
             {

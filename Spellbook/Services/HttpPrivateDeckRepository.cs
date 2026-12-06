@@ -346,11 +346,13 @@ public sealed class HttpPrivateDeckRepository : IPrivateDeckRepository, IStreami
                 }
             }
 
-            if (!sawDecks ||
+            if (reader.TokenType != JsonTokenType.EndObject ||
+                !sawDecks ||
                 schemaVersion != PrivateStorageLimits.CurrentSchemaVersion ||
                 !string.Equals(ownerId, verified.OwnerId, StringComparison.Ordinal))
                 throw new InvalidDataException("Account export owner or schema is invalid.");
 
+            await reader.EnsureEndOfStreamAsync(cancellationToken);
             return new AccountExportSummary(schemaVersion.Value, exportedUtc, verified.OwnerId, deckCount);
         }
         catch (JsonException ex)
@@ -420,6 +422,24 @@ public sealed class HttpPrivateDeckRepository : IPrivateDeckRepository, IStreami
             while (true)
             {
                 if (TrySkipSingleValue())
+                    return;
+
+                await FillMoreAsync(cancellationToken);
+            }
+        }
+
+        public async ValueTask EnsureEndOfStreamAsync(CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                for (var i = 0; i < validBytes; i++)
+                {
+                    if (buffer[i] is not ((byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n'))
+                        throw new InvalidDataException("Invalid account export response.");
+                }
+
+                validBytes = 0;
+                if (isFinalBlock)
                     return;
 
                 await FillMoreAsync(cancellationToken);

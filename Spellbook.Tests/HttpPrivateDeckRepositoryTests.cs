@@ -479,7 +479,7 @@ public sealed class HttpPrivateDeckRepositoryTests
             ownerId = owner.OwnerId,
             extraMeta = new { ignored = true },
             decks = new[] { envelope1, envelope2 }
-        }, JsonOptions);
+        }, JsonOptions) + "  \r\n\t ";
 
         var repo = new HttpPrivateDeckRepository(
             new HttpClient(new StubHandler(async (req, ct) =>
@@ -531,7 +531,9 @@ public sealed class HttpPrivateDeckRepositoryTests
             $$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{owner.OwnerId}}","decks":[""",
             $$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{owner.OwnerId}}","decks":[{"deckId":"not-a-guid"}]}""",
             $$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{owner.OwnerId}}","decks":[{"deckId":""",
-            $$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{owner.OwnerId}}","extra":{"unterminated":"""
+            $$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{owner.OwnerId}}","extra":{"unterminated":""",
+            $$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{owner.OwnerId}}","decks":[]} trailing-garbage""",
+            $$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{owner.OwnerId}}","decks":[]} {"second":true}"""
         };
         foreach (var badRepo in badExportPayloads.Select(bad => new HttpPrivateDeckRepository(
             new HttpClient(new StubHandler((_, _) => Task.FromResult(StreamResponse(HttpStatusCode.OK, new ChunkedReadStream(Encoding.UTF8.GetBytes(bad), 7)))))
@@ -540,6 +542,14 @@ public sealed class HttpPrivateDeckRepositoryTests
         {
             await TestChecks.ThrowsAsync<InvalidDataException>(() => badRepo.ExportAllAsync(owner));
         }
+
+        // Late stream failure after the root closing brace is surfaced instead of silently succeeding.
+        var lateFailJson = $$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{owner.OwnerId}}","decks":[]}""";
+        var lateFailRepo = new HttpPrivateDeckRepository(
+            new HttpClient(new StubHandler((_, _) => Task.FromResult(StreamResponse(HttpStatusCode.OK, new LateFailingStream(Encoding.UTF8.GetBytes(lateFailJson))))))
+            { BaseAddress = BaseAddress },
+            boundary);
+        await TestChecks.ThrowsAsync<IOException>(() => lateFailRepo.ExportAllAsync(owner));
 
         // Oversized single deck element (>1 MiB) is rejected without unbounded buffering.
         var hugeDeckJson = $$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{owner.OwnerId}}","decks":[{"pad":"{{new string('a', 1_100_000)}}"}]}""";
@@ -554,6 +564,28 @@ public sealed class HttpPrivateDeckRepositoryTests
             { BaseAddress = BaseAddress },
             boundary);
         await TestChecks.ThrowsAsync<HttpRequestException>(() => errorExportRepo.ExportAllAsync(owner));
+    }
+
+    private sealed class LateFailingStream(byte[] prefix) : Stream
+    {
+        private bool sentPrefix;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => prefix.Length;
+        public override long Position { get => sentPrefix ? prefix.Length : 0; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (sentPrefix)
+                throw new IOException("connection reset after payload");
+            Array.Copy(prefix, 0, buffer, offset, prefix.Length);
+            sentPrefix = true;
+            return prefix.Length;
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private sealed class ChunkedReadStream(byte[] data, int maxChunkSize) : Stream
