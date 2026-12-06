@@ -215,6 +215,8 @@ jobs:
         run: node --test tests/auth-boundary.test.mjs
       - name: Test private deck storage security boundary
         run: node --test tests/deck-storage-boundary.test.mjs
+      - name: Test live Auth0 and D1 Pages Function routes
+        run: node --test tests/live-account-routes.test.mjs
       - name: Test browser storage helpers
         run: node --test tests/storage.test.mjs
       - name: Test Scryfall substring search

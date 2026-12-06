@@ -650,10 +650,20 @@ export function createDeckStorageHandler({ verifyRequest, store, allowedOrigin }
         });
       }
       if (path === "/api/account/data" && method === "DELETE") {
-        const body = await readBoundedJson(request, 1024);
-        if (body.error) return body.error;
-        if (body.value?.confirm !== true) {
-          return jsonResponse({ error: "Explicit confirmation ({ confirm: true }) is required." }, 400);
+        const confirmHeader = request.headers.get("X-Confirm-Delete");
+        if (confirmHeader !== null && confirmHeader.trim() !== "true") {
+          return jsonResponse({ error: "Explicit confirmation (X-Confirm-Delete: true or { confirm: true }) is required." }, 400);
+        }
+        const headerConfirmed = confirmHeader !== null && confirmHeader.trim() === "true";
+        const hasBody = request.body !== null && request.headers.get("content-length") !== "0";
+        if (hasBody || (!headerConfirmed && request.headers.has("content-type"))) {
+          const body = await readBoundedJson(request, 1024);
+          if (body.error) return body.error;
+          if (body.value?.confirm !== true) {
+            return jsonResponse({ error: "Explicit confirmation (X-Confirm-Delete: true or { confirm: true }) is required." }, 400);
+          }
+        } else if (!headerConfirmed) {
+          return jsonResponse({ error: "Explicit confirmation (X-Confirm-Delete: true or { confirm: true }) is required." }, 400);
         }
         const deleted = await store.deleteAllByOwner(ownerId);
         return jsonResponse({ deleted: true, deletedDeckCount: deleted.deletedCount }, 200);
