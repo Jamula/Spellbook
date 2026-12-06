@@ -1,6 +1,7 @@
 @page "/"
 @inject DeckStore Store
 @inject NavigationManager Navigation
+@inject IServiceProvider Services
 
 <h1>My decks</h1>
 <p class="muted">Create and manage your decks. Changes stay in this browser.</p>
@@ -55,7 +56,13 @@ else
         if (string.IsNullOrWhiteSpace(newName) || newName.Trim().Length > 160) { message = "Deck name must be 1–160 characters."; return; }
         var deck = new Deck { Name = newName.Trim() };
         decks.Add(deck);
-        try { await Store.SaveAsync(decks); Navigation.NavigateTo($"/deck/{deck.Id}"); }
+        try
+        {
+            await Store.SaveAsync(decks);
+            if (Services.GetService(typeof(AnalyticsConsentService)) is AnalyticsConsentService analytics)
+                await analytics.TrackEventAsync(AnalyticsEventAllowlist.DeckCreated);
+            Navigation.NavigateTo($"/deck/{deck.Id}");
+        }
         catch (Exception ex) when (ex is JSException or InvalidDataException) { decks.Remove(deck); message = $"Could not save this deck: {ex.Message}"; }
     }
     private void Edit(Deck deck) => Navigation.NavigateTo($"/deck/{deck.Id}");

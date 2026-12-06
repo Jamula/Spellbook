@@ -1,4 +1,7 @@
 @inherits LayoutComponentBase
+@inject IServiceProvider Services
+@inject NavigationManager Navigation
+@implements IDisposable
 
 <div class="shell" @onkeydown="HandleShellKeyDown">
     <header class="shell-header">
@@ -23,6 +26,7 @@
     </header>
 
     <main>@Body</main>
+    <PrivacyNoticeBanner />
     <footer>
         Prototype · Your decks stay in this browser until exported. No paid APIs.
         <FeedbackLink />
@@ -32,6 +36,36 @@
 @code {
     private bool navigationOpen;
     private ElementReference navigationToggle;
+    private AnalyticsConsentService? analytics;
+    private bool subscribedLocation;
+
+    protected override void OnInitialized()
+    {
+        analytics = Services.GetService(typeof(AnalyticsConsentService)) as AnalyticsConsentService;
+        if (analytics is { IsGa4Configured: true })
+        {
+            Navigation.LocationChanged += HandleLocationChanged;
+            subscribedLocation = true;
+        }
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender || analytics is not { IsGa4Configured: true }) return;
+        if (!analytics.IsInitialized)
+        {
+            await analytics.InitializeAsync();
+        }
+        await analytics.TrackEventAsync(AnalyticsEventAllowlist.PageView);
+    }
+
+    private void HandleLocationChanged(object? sender, LocationChangedEventArgs args)
+    {
+        if (analytics is { IsGa4Configured: true })
+        {
+            _ = analytics.TrackEventAsync(AnalyticsEventAllowlist.PageView);
+        }
+    }
 
     private void ToggleNavigation() => navigationOpen = !navigationOpen;
 
@@ -47,5 +81,13 @@
     {
         if (args.Key == "Escape" && navigationOpen)
             await CloseAndRestoreFocus();
+    }
+
+    public void Dispose()
+    {
+        if (subscribedLocation)
+        {
+            Navigation.LocationChanged -= HandleLocationChanged;
+        }
     }
 }

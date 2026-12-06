@@ -101,6 +101,8 @@
         {
             var account = Services.GetService(typeof(AccountSessionBoundary)) as AccountSessionBoundary;
             await Store.ExportAsync(decks, account?.BackupUserIdentifier);
+            if (Services.GetService(typeof(AnalyticsConsentService)) is AnalyticsConsentService analytics)
+                await analytics.TrackEventAsync(AnalyticsEventAllowlist.BackupExported);
             message = "JSON backup downloaded. Store it somewhere safe.";
         }
         catch (JSException) { message = "Could not download the backup. Try your browser's download controls."; }
