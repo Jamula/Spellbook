@@ -151,29 +151,16 @@ public sealed class HttpPrivateDeckRepositoryTests
         await TestChecks.ThrowsAsync<InvalidOperationException>(() => noBaseRepo.ListAsync(owner));
 
         // Server error responses on read endpoints.
-        foreach (var (status, expectedType) in new[]
-        {
-            (HttpStatusCode.Unauthorized, typeof(UnauthorizedAccessException)),
-            (HttpStatusCode.Forbidden, typeof(UnauthorizedAccessException)),
-            (HttpStatusCode.TooManyRequests, typeof(HttpRequestException)),
-            (HttpStatusCode.ServiceUnavailable, typeof(HttpRequestException)),
-            (HttpStatusCode.BadRequest, typeof(InvalidDataException))
-        })
-        {
-            var errRepo = new HttpPrivateDeckRepository(
-                new HttpClient(new StubHandler((_, _) => Task.FromResult(JsonResponse(status, new { error = "err" }))))
-                { BaseAddress = BaseAddress },
-                boundary);
-            try
-            {
-                await errRepo.ListAsync(owner);
-                Assert.Fail($"Expected {expectedType.Name}");
-            }
-            catch (Exception ex)
-            {
-                TestChecks.AreEqual(expectedType, ex.GetType());
-            }
-        }
+        HttpPrivateDeckRepository RepoForStatus(HttpStatusCode status) => new(
+            new HttpClient(new StubHandler((_, _) => Task.FromResult(JsonResponse(status, new { error = "err" }))))
+            { BaseAddress = BaseAddress },
+            boundary);
+
+        await TestChecks.ThrowsAsync<UnauthorizedAccessException>(() => RepoForStatus(HttpStatusCode.Unauthorized).ListAsync(owner));
+        await TestChecks.ThrowsAsync<UnauthorizedAccessException>(() => RepoForStatus(HttpStatusCode.Forbidden).ListAsync(owner));
+        await TestChecks.ThrowsAsync<HttpRequestException>(() => RepoForStatus(HttpStatusCode.TooManyRequests).ListAsync(owner));
+        await TestChecks.ThrowsAsync<HttpRequestException>(() => RepoForStatus(HttpStatusCode.ServiceUnavailable).ListAsync(owner));
+        await TestChecks.ThrowsAsync<InvalidDataException>(() => RepoForStatus(HttpStatusCode.BadRequest).ListAsync(owner));
 
         // Malformed JSON, missing items, or cross-owner envelope throws InvalidDataException.
         var badBodies = new[]
@@ -183,11 +170,10 @@ public sealed class HttpPrivateDeckRepositoryTests
             """{"totalCount":0}""",
             JsonSerializer.Serialize(new { items = new[] { SampleEnvelope("someone-else") }, totalCount = 1, limit = 50, hasMore = false }, JsonOptions)
         };
-        foreach (var body in badBodies)
+        foreach (var badRepo in badBodies.Select(body => new HttpPrivateDeckRepository(
+            new HttpClient(new StubHandler((_, _) => Task.FromResult(RawResponse(HttpStatusCode.OK, body)))) { BaseAddress = BaseAddress },
+            boundary)))
         {
-            var badRepo = new HttpPrivateDeckRepository(
-                new HttpClient(new StubHandler((_, _) => Task.FromResult(RawResponse(HttpStatusCode.OK, body)))) { BaseAddress = BaseAddress },
-                boundary);
             await TestChecks.ThrowsAsync<InvalidDataException>(() => badRepo.ListAsync(owner));
         }
     }
@@ -256,15 +242,15 @@ public sealed class HttpPrivateDeckRepositoryTests
         TestChecks.AreEqual("Burn Server", conflict.ConflictDetails.ServerVersion.Deck.Name);
 
         // Unreadable or cross-owner 409 conflict falls back to InvalidInput.
-        foreach (var badConflictBody in new[]
+        var badConflictBodies = new[]
         {
             "{bad-json",
             JsonSerializer.Serialize(new { error = "conflict", currentRevision = 2, serverVersion = SampleEnvelope("other-owner", deckId, 2) }, JsonOptions)
-        })
+        };
+        foreach (var badConflictRepo in badConflictBodies.Select(badConflictBody => new HttpPrivateDeckRepository(
+            new HttpClient(new StubHandler((_, _) => Task.FromResult(RawResponse(HttpStatusCode.Conflict, badConflictBody)))) { BaseAddress = BaseAddress },
+            boundary)))
         {
-            var badConflictRepo = new HttpPrivateDeckRepository(
-                new HttpClient(new StubHandler((_, _) => Task.FromResult(RawResponse(HttpStatusCode.Conflict, badConflictBody)))) { BaseAddress = BaseAddress },
-                boundary);
             TestChecks.AreEqual(DeckWriteStatus.InvalidInput, (await badConflictRepo.UpdateAsync(owner, deckId, 1, SampleDeck())).Status);
         }
 
@@ -413,17 +399,17 @@ public sealed class HttpPrivateDeckRepositoryTests
         }
 
         // Export rejects wrong owner/schema/missing decks.
-        foreach (var badExport in new object[]
+        var badExports = new object[]
         {
             new { schemaVersion = 99, exportedUtc = BaseTime, ownerId = owner.OwnerId, decks = Array.Empty<object>() },
             new { schemaVersion = 1, exportedUtc = BaseTime, ownerId = "other-owner", decks = Array.Empty<object>() },
             new { schemaVersion = 1, exportedUtc = BaseTime, ownerId = owner.OwnerId }
-        })
+        };
+        foreach (var badExportRepo in badExports.Select(badExport => new HttpPrivateDeckRepository(
+            new HttpClient(new StubHandler((_, _) => Task.FromResult(JsonResponse(HttpStatusCode.OK, badExport))))
+            { BaseAddress = BaseAddress },
+            boundary)))
         {
-            var badExportRepo = new HttpPrivateDeckRepository(
-                new HttpClient(new StubHandler((_, _) => Task.FromResult(JsonResponse(HttpStatusCode.OK, badExport))))
-                { BaseAddress = BaseAddress },
-                boundary);
             await TestChecks.ThrowsAsync<InvalidDataException>(() => badExportRepo.ExportAllAsync(owner));
         }
 
@@ -547,12 +533,11 @@ public sealed class HttpPrivateDeckRepositoryTests
             $$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{owner.OwnerId}}","decks":[{"deckId":""",
             $$"""{"schemaVersion":1,"exportedUtc":"2026-12-06T12:00:00Z","ownerId":"{{owner.OwnerId}}","extra":{"unterminated":"""
         };
-        foreach (var bad in badExportPayloads)
+        foreach (var badRepo in badExportPayloads.Select(bad => new HttpPrivateDeckRepository(
+            new HttpClient(new StubHandler((_, _) => Task.FromResult(StreamResponse(HttpStatusCode.OK, new ChunkedReadStream(Encoding.UTF8.GetBytes(bad), 7)))))
+            { BaseAddress = BaseAddress },
+            boundary)))
         {
-            var badRepo = new HttpPrivateDeckRepository(
-                new HttpClient(new StubHandler((_, _) => Task.FromResult(StreamResponse(HttpStatusCode.OK, new ChunkedReadStream(Encoding.UTF8.GetBytes(bad), 7)))))
-                { BaseAddress = BaseAddress },
-                boundary);
             await TestChecks.ThrowsAsync<InvalidDataException>(() => badRepo.ExportAllAsync(owner));
         }
 

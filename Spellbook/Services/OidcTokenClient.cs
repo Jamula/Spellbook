@@ -251,6 +251,9 @@ public sealed class OidcTokenClient
 
     private static TokenExchangeResult MapProviderError(string body)
     {
+        var fallback = TokenExchangeResult.Failure(
+            "token_exchange_failed",
+            "The identity provider could not complete sign-in. Your local decks remain available in guest mode.");
         try
         {
             using var document = JsonDocument.Parse(body);
@@ -261,14 +264,13 @@ public sealed class OidcTokenClient
             {
                 return TokenExchangeResult.Failure(mapped.Code, mapped.Message);
             }
+
+            return fallback;
         }
         catch (JsonException)
         {
+            return fallback;
         }
-
-        return TokenExchangeResult.Failure(
-            "token_exchange_failed",
-            "The identity provider could not complete sign-in. Your local decks remain available in guest mode.");
     }
 
     private static JsonDocument? TryDecodeJwtPayload(string token)
@@ -361,21 +363,13 @@ public sealed class OidcTokenClient
         }
     }
 
-    private static string? ExtractSafeDisplayHandle(JsonElement idClaims)
-    {
-        foreach (var claimName in new[] { "nickname", "preferred_username", "name" })
-        {
-            var raw = ReadRequiredString(idClaims, claimName);
-            if (raw is null)
-                continue;
-
-            var trimmed = raw.Trim();
-            if (trimmed.Length <= 64 && !AccountIdentity.ContainsControlCharacters(trimmed))
-                return trimmed;
-        }
-
-        return null;
-    }
+    private static string? ExtractSafeDisplayHandle(JsonElement idClaims) =>
+        new[] { "nickname", "preferred_username", "name" }
+            .Select(claimName => ReadRequiredString(idClaims, claimName)?.Trim())
+            .FirstOrDefault(trimmed =>
+                trimmed is not null &&
+                trimmed.Length <= 64 &&
+                !AccountIdentity.ContainsControlCharacters(trimmed));
 
     private static string? ReadRequiredString(JsonElement element, string propertyName)
     {

@@ -156,7 +156,7 @@ public sealed class LiveAuthClientTests
         var noOriginClient = new AuthConfigClient(new HttpClient(new StubHandler((_, _) => throw new InvalidOperationException())));
         TestChecks.IsFalse((await noOriginClient.LoadAsync()).Enabled);
 
-        foreach (var handler in new Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>[]
+        var failingHandlers = new Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>[]
         {
             (_, _) => Task.FromResult(CreateResponse(HttpStatusCode.NotFound)),
             (_, _) => Task.FromResult(CreateResponse(HttpStatusCode.ServiceUnavailable)),
@@ -164,9 +164,9 @@ public sealed class LiveAuthClientTests
             (_, _) => Task.FromResult(CreateStreamResponse(HttpStatusCode.OK, new UnboundedLengthStream(new byte[AuthConfigClient.MaxResponseBytes + 32]))),
             (_, _) => Task.FromException<HttpResponseMessage>(new HttpRequestException("offline")),
             (_, _) => Task.FromException<HttpResponseMessage>(new TaskCanceledException("timeout"))
-        })
+        };
+        foreach (var client in failingHandlers.Select(handler => new AuthConfigClient(new HttpClient(new StubHandler(handler)) { BaseAddress = AppOrigin })))
         {
-            var client = new AuthConfigClient(new HttpClient(new StubHandler(handler)) { BaseAddress = AppOrigin });
             var loaded = await client.LoadAsync();
             TestChecks.IsFalse(loaded.Enabled);
         }

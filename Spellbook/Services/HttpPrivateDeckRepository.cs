@@ -602,28 +602,29 @@ public sealed class HttpPrivateDeckRepository : IPrivateDeckRepository, IStreami
 
         if (response.StatusCode == HttpStatusCode.Conflict && deckId.HasValue && expectedRevision.HasValue)
         {
+            var unreadableConflict = DeckWriteResult.Invalid(
+                error ?? "The deck was updated on another device, but server details were unreadable.");
             var conflictDto = TryDeserialize<ConflictResponseDto>(body);
-            if (conflictDto?.ServerVersion is not null)
-            {
-                try
-                {
-                    var serverVersion = NormalizeOwnedEnvelope(conflictDto.ServerVersion, owner);
-                    var currentRevision = conflictDto.CurrentRevision > 0 ? conflictDto.CurrentRevision : serverVersion.Revision;
-                    return DeckWriteResult.Conflict(
-                        new DeckConflictDetails(
-                            deckId.Value,
-                            expectedRevision.Value,
-                            currentRevision,
-                            serverVersion,
-                            DeckValidation.CloneDeck(localAttempt)),
-                        error);
-                }
-                catch (InvalidDataException)
-                {
-                }
-            }
+            if (conflictDto?.ServerVersion is null)
+                return unreadableConflict;
 
-            return DeckWriteResult.Invalid(error ?? "The deck was updated on another device, but server details were unreadable.");
+            try
+            {
+                var serverVersion = NormalizeOwnedEnvelope(conflictDto.ServerVersion, owner);
+                var currentRevision = conflictDto.CurrentRevision > 0 ? conflictDto.CurrentRevision : serverVersion.Revision;
+                return DeckWriteResult.Conflict(
+                    new DeckConflictDetails(
+                        deckId.Value,
+                        expectedRevision.Value,
+                        currentRevision,
+                        serverVersion,
+                        DeckValidation.CloneDeck(localAttempt)),
+                    error);
+            }
+            catch (InvalidDataException)
+            {
+                return unreadableConflict;
+            }
         }
 
         return response.StatusCode switch
