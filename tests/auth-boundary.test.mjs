@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 import {
   authorizePrivateRequest,
   assertResourceOwner,
@@ -338,4 +340,39 @@ test('cross-origin mutating requests are blocked before token verification', asy
   assert.equal(res.ok, false);
   assert.equal(res.response.status, 403);
   assert.equal(jwksFetched, 0);
+});
+
+test('browser auth transaction store persists single-use entries and durably invalidates prior generations on revoke', () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-transaction.js', import.meta.url), 'utf8');
+  const backing = new Map();
+  const sessionStorage = {
+    getItem: key => (backing.has(key) ? backing.get(key) : null),
+    setItem: (key, value) => backing.set(key, String(value)),
+    removeItem: key => backing.delete(key)
+  };
+  const context = vm.createContext({ window: {}, sessionStorage });
+  vm.runInContext(script, context);
+  const store = context.window.spellbookAuthTransaction;
+
+  const txKey = 'spellbook.pkce.transaction.v1';
+  const genKey = 'spellbook.pkce.generation.v1';
+
+  store.save(txKey, '{"state":"s1"}', genKey);
+  assert.equal(store.take(txKey, genKey), '{"state":"s1"}');
+  assert.equal(store.take(txKey, genKey), null);
+
+  // Revoking invalidates an un-cleared transaction even across reload/fresh consumer.
+  store.save(txKey, '{"state":"stale"}', genKey);
+  store.revoke(genKey);
+  assert.equal(store.take(txKey, genKey), null);
+
+  // Fresh save under the incremented generation succeeds, and corrupt JSON fails closed.
+  store.save(txKey, '{"state":"fresh"}', genKey);
+  assert.equal(store.take(txKey, genKey), '{"state":"fresh"}');
+  sessionStorage.setItem(txKey, '{not-json');
+  assert.equal(store.take(txKey, genKey), null);
+
+  store.save(txKey, '{"state":"cleared"}', genKey);
+  store.clear(txKey);
+  assert.equal(store.take(txKey, genKey), null);
 });

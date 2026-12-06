@@ -239,8 +239,14 @@ public sealed class AccountAuthTests
         var ok = PkceAuthFlow.ValidateCallback(pending, new AuthCallbackParameters("auth-code-1", pending.State), BaseTime.AddMinutes(1));
         TestChecks.IsTrue(ok.Succeeded);
         TestChecks.AreEqual("auth-code-1", ok.Code);
+        TestChecks.AreEqual(pending.CodeVerifier, ok.CodeVerifier);
+        TestChecks.AreEqual(pending.Nonce, ok.Nonce);
+        TestChecks.AreEqual(pending.CodeChallenge, PkceAuthFlow.CreateChallenge(ok.CodeVerifier!));
         TestChecks.AreEqual("/settings", ok.ReturnUrl);
         TestChecks.Contains("Succeeded=True", ok.ToString());
+        TestChecks.DoesNotContain("auth-code-1", ok.ToString());
+        TestChecks.DoesNotContain(pending.CodeVerifier, ok.ToString());
+        TestChecks.DoesNotContain(pending.Nonce, ok.ToString());
 
         var missingPending = PkceAuthFlow.ValidateCallback(null, new AuthCallbackParameters("code", pending.State), BaseTime);
         TestChecks.IsFalse(missingPending.Succeeded);
@@ -271,6 +277,17 @@ public sealed class AccountAuthTests
         TestChecks.IsFalse(providerError.Succeeded);
         TestChecks.AreEqual("temporarily_unavailable", providerError.ErrorCode);
         TestChecks.Contains("guest mode", providerError.Message);
+        TestChecks.Contains("ErrorCode=[REDACTED]", providerError.ToString());
+
+        var untrustedProviderError = PkceAuthFlow.ValidateCallback(
+            pending,
+            new AuthCallbackParameters(null, pending.State, "token_leak_alice@example.test"),
+            BaseTime.AddMinutes(1));
+        TestChecks.IsFalse(untrustedProviderError.Succeeded);
+        TestChecks.AreEqual("provider_error", untrustedProviderError.ErrorCode);
+        TestChecks.DoesNotContain("token_leak_alice@example.test", untrustedProviderError.ErrorCode!);
+        TestChecks.DoesNotContain("token_leak_alice@example.test", untrustedProviderError.Message);
+        TestChecks.DoesNotContain("token_leak_alice@example.test", untrustedProviderError.ToString());
 
         var missingCode = PkceAuthFlow.ValidateCallback(pending, new AuthCallbackParameters("  ", pending.State), BaseTime.AddMinutes(1));
         TestChecks.IsFalse(missingCode.Succeeded);
@@ -292,6 +309,11 @@ public sealed class AccountAuthTests
         TestChecks.AreEqual(request.State, restored.State);
         TestChecks.AreEqual(request.Nonce, restored.Nonce);
         TestChecks.IsNull(await store.TakeAsync());
+
+        await store.SaveAsync(request);
+        await store.RevokeAsync();
+        TestChecks.IsNull(await new BrowserPkceAuthRequestStore(storage).TakeAsync());
+        await store.ClearAsync();
     }
 
     [TestMethod]
@@ -307,12 +329,18 @@ public sealed class AccountAuthTests
         TestChecks.IsNull(boundary.BackupUserIdentifier);
         TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner());
 
-        // User A completes PKCE sign-in and cannot replay the callback.
+        // User A completes PKCE sign-in across reload and receives CodeVerifier/Nonce for exchange, while replay fails.
         var reqA = await boundary.BeginSignInAsync("/settings");
         Assert.IsNotNull(reqA);
         var reloadedBoundary = new AccountSessionBoundary(CreateTestConfig(), clock, transactionStore: transactionStore);
         var callbackA = await reloadedBoundary.ValidateCallbackAsync(new AuthCallbackParameters("code-a", reqA.State));
         TestChecks.IsTrue(callbackA.Succeeded);
+        TestChecks.AreEqual("code-a", callbackA.Code);
+        TestChecks.AreEqual(reqA.CodeVerifier, callbackA.CodeVerifier);
+        TestChecks.AreEqual(reqA.Nonce, callbackA.Nonce);
+        TestChecks.AreEqual(reqA.CodeChallenge, PkceAuthFlow.CreateChallenge(callbackA.CodeVerifier!));
+        TestChecks.DoesNotContain(reqA.CodeVerifier, callbackA.ToString());
+        TestChecks.DoesNotContain(reqA.Nonce, callbackA.ToString());
         var replayA = await reloadedBoundary.ValidateCallbackAsync(new AuthCallbackParameters("code-a", reqA.State));
         TestChecks.IsFalse(replayA.Succeeded);
         TestChecks.AreEqual("missing_request", replayA.ErrorCode);
@@ -565,16 +593,19 @@ public sealed class AccountAuthTests
     private sealed class MemoryPkceAuthRequestStore : IPkceAuthRequestStore
     {
         private PkceAuthRequest? request;
+        private long savedGeneration;
+        private long currentGeneration;
 
         public ValueTask SaveAsync(PkceAuthRequest value, CancellationToken cancellationToken = default)
         {
             request = value;
+            savedGeneration = currentGeneration;
             return ValueTask.CompletedTask;
         }
 
         public ValueTask<PkceAuthRequest?> TakeAsync(CancellationToken cancellationToken = default)
         {
-            var value = request;
+            var value = savedGeneration == currentGeneration ? request : null;
             request = null;
             return ValueTask.FromResult(value);
         }
@@ -584,11 +615,18 @@ public sealed class AccountAuthTests
             request = null;
             return ValueTask.CompletedTask;
         }
+
+        public ValueTask RevokeAsync(CancellationToken cancellationToken = default)
+        {
+            currentGeneration++;
+            return ValueTask.CompletedTask;
+        }
     }
 
     private sealed class FakeBrowserSessionStorage : IJSRuntime
     {
-        private readonly Dictionary<string, string> values = [];
+        private readonly Dictionary<string, (long Generation, string Payload)> transactions = [];
+        private readonly Dictionary<string, long> generations = [];
 
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) =>
             InvokeAsync<TValue>(identifier, CancellationToken.None, args);
@@ -601,14 +639,25 @@ public sealed class AccountAuthTests
             var key = args?[0]?.ToString() ?? string.Empty;
             object? result = null;
             if (identifier == "spellbookAuthTransaction.save")
-                values[key] = args?[1]?.ToString() ?? string.Empty;
+            {
+                var generationKey = args?[2]?.ToString() ?? string.Empty;
+                generations.TryGetValue(generationKey, out var generation);
+                transactions[key] = (generation, args?[1]?.ToString() ?? string.Empty);
+            }
             else if (identifier == "spellbookAuthTransaction.take")
             {
-                values.Remove(key, out var stored);
-                result = stored;
+                var generationKey = args?[1]?.ToString() ?? string.Empty;
+                generations.TryGetValue(generationKey, out var currentGeneration);
+                if (transactions.Remove(key, out var entry) && entry.Generation == currentGeneration)
+                    result = entry.Payload;
+            }
+            else if (identifier == "spellbookAuthTransaction.revoke")
+            {
+                generations.TryGetValue(key, out var currentGeneration);
+                generations[key] = currentGeneration + 1;
             }
             else if (identifier == "spellbookAuthTransaction.clear")
-                values.Remove(key);
+                transactions.Remove(key);
 
             return ValueTask.FromResult(result is null ? default! : (TValue)result);
         }

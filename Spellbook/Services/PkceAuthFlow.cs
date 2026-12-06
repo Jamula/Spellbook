@@ -65,6 +65,17 @@ public static class PkceAuthFlow
             now + ttl);
     }
 
+    private static readonly Dictionary<string, string> KnownProviderErrorCodes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["access_denied"] = "access_denied",
+        ["login_required"] = "login_required",
+        ["interaction_required"] = "interaction_required",
+        ["consent_required"] = "consent_required",
+        ["temporarily_unavailable"] = "temporarily_unavailable",
+        ["server_error"] = "server_error",
+        ["invalid_request"] = "invalid_request"
+    };
+
     public static AuthCallbackResult ValidateCallback(
         PkceAuthRequest? pendingRequest,
         AuthCallbackParameters callback,
@@ -83,8 +94,10 @@ public static class PkceAuthFlow
 
         if (!string.IsNullOrWhiteSpace(callback.Error))
         {
-            var normalizedError = callback.Error.Trim();
-            var message = string.Equals(normalizedError, "access_denied", StringComparison.OrdinalIgnoreCase)
+            var normalizedError = KnownProviderErrorCodes.TryGetValue(callback.Error.Trim(), out var knownCode)
+                ? knownCode
+                : "provider_error";
+            var message = normalizedError == "access_denied"
                 ? "Sign-in was cancelled. Your local decks remain available in guest mode."
                 : "The identity provider could not complete sign-in. Your local decks remain available in guest mode.";
             return new AuthCallbackResult(false, null, "/", normalizedError, message);
@@ -93,7 +106,14 @@ public static class PkceAuthFlow
         if (string.IsNullOrWhiteSpace(callback.Code))
             return new AuthCallbackResult(false, null, "/", "missing_code", "Sign-in callback did not include an authorization code.");
 
-        return new AuthCallbackResult(true, callback.Code.Trim(), SafeReturnUrl.Normalize(pendingRequest.ReturnUrl), null, "Authorization callback verified.");
+        return new AuthCallbackResult(
+            true,
+            callback.Code.Trim(),
+            SafeReturnUrl.Normalize(pendingRequest.ReturnUrl),
+            null,
+            "Authorization callback verified.",
+            pendingRequest.CodeVerifier,
+            pendingRequest.Nonce);
     }
 
     private static string GenerateToken(int byteLength)

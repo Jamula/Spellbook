@@ -1,3 +1,5 @@
+using Microsoft.JSInterop;
+
 namespace Spellbook.Services;
 
 public sealed class AccountSessionBoundary
@@ -163,6 +165,19 @@ public sealed class AccountSessionBoundary
             pendingTransactionCleanup = true;
             try
             {
+                await transactionStore.RevokeAsync(CancellationToken.None);
+            }
+            catch (JSException ex)
+            {
+                LastCleanupError = ex;
+            }
+            catch (InvalidOperationException ex)
+            {
+                LastCleanupError = ex;
+            }
+
+            try
+            {
                 await transactionStore.ClearAsync(cancellationToken);
                 pendingTransactionCleanup = false;
             }
@@ -171,7 +186,11 @@ public sealed class AccountSessionBoundary
                 NotifySessionChanged();
                 throw;
             }
-            catch (Exception ex)
+            catch (JSException ex)
+            {
+                LastCleanupError = ex;
+            }
+            catch (InvalidOperationException ex)
             {
                 LastCleanupError = ex;
             }
@@ -231,7 +250,12 @@ public sealed class AccountSessionBoundary
             LastCleanupError = null;
             return true;
         }
-        catch (Exception ex)
+        catch (JSException ex)
+        {
+            LastCleanupError = ex;
+            return false;
+        }
+        catch (InvalidOperationException ex)
         {
             LastCleanupError = ex;
             return false;
@@ -256,7 +280,11 @@ public sealed class AccountSessionBoundary
             {
                 subscriber();
             }
-            catch (Exception ex)
+            catch (JSException ex)
+            {
+                LastNotificationError = ex;
+            }
+            catch (InvalidOperationException ex)
             {
                 LastNotificationError = ex;
             }

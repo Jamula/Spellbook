@@ -1,3 +1,4 @@
+using Microsoft.JSInterop;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Spellbook.Services;
 
@@ -29,7 +30,7 @@ public sealed class AccountSessionCleanupTests
         var returnPath = await boundary.SignOutAsync("/settings");
         TestChecks.AreEqual("/settings", returnPath);
         TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
-        var cleanupError = TestChecks.IsType<InvalidOperationException>(boundary.LastCleanupError);
+        var cleanupError = TestChecks.IsType<JSException>(boundary.LastCleanupError);
         TestChecks.Contains("sessionStorage unavailable", cleanupError.Message);
 
         // Stale pre-signout transaction must be cleared and rejected rather than honored.
@@ -39,13 +40,58 @@ public sealed class AccountSessionCleanupTests
         TestChecks.AreEqual("missing_request", staleCallback.ErrorCode);
         TestChecks.AreEqual(2, store.ClearAttempts);
 
-        // A fresh sign-in after recovery succeeds normally.
+        // A fresh sign-in after recovery succeeds normally and returns CodeVerifier and Nonce.
         var freshRequest = await boundary.BeginSignInAsync("/settings");
         Assert.IsNotNull(freshRequest);
         var freshCallback = await boundary.ValidateCallbackAsync(
             new AuthCallbackParameters("fresh-code", freshRequest.State));
         TestChecks.IsTrue(freshCallback.Succeeded);
         TestChecks.AreEqual("fresh-code", freshCallback.Code);
+        TestChecks.AreEqual(freshRequest.CodeVerifier, freshCallback.CodeVerifier);
+        TestChecks.AreEqual(freshRequest.Nonce, freshCallback.Nonce);
+    }
+
+    [TestMethod]
+    public async Task ReloadedBoundaryRejectsStaleTransactionAfterSignOutClearFailureOrCancellation()
+    {
+        var clock = new FixedTimeProvider(BaseTime);
+        var store = new FaultyTransactionStore { FailNextClear = true };
+        var boundary = new AccountSessionBoundary(CreateTestConfig(), clock, transactionStore: store);
+
+        var staleAfterClearError = await boundary.BeginSignInAsync("/settings");
+        Assert.IsNotNull(staleAfterClearError);
+        await boundary.SignOutAsync("/settings");
+
+        // Simulate a full WASM reload creating a brand-new boundary with no in-memory flags.
+        var reloadedAfterClearError = new AccountSessionBoundary(CreateTestConfig(), clock, transactionStore: store);
+        var rejectedAfterClearError = await reloadedAfterClearError.ValidateCallbackAsync(
+            new AuthCallbackParameters("stale-code", staleAfterClearError.State));
+        TestChecks.IsFalse(rejectedAfterClearError.Succeeded);
+        TestChecks.AreEqual("missing_request", rejectedAfterClearError.ErrorCode);
+
+        // Repeat when SignOutAsync is cancelled during ClearAsync.
+        var staleAfterCancel = await reloadedAfterClearError.BeginSignInAsync("/settings");
+        Assert.IsNotNull(staleAfterCancel);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await TestChecks.ThrowsAsync<OperationCanceledException>(
+            () => reloadedAfterClearError.SignOutAsync("/settings", cts.Token).AsTask());
+
+        var reloadedAfterCancel = new AccountSessionBoundary(CreateTestConfig(), clock, transactionStore: store);
+        var rejectedAfterCancel = await reloadedAfterCancel.ValidateCallbackAsync(
+            new AuthCallbackParameters("stale-cancel-code", staleAfterCancel.State));
+        TestChecks.IsFalse(rejectedAfterCancel.Succeeded);
+        TestChecks.AreEqual("missing_request", rejectedAfterCancel.ErrorCode);
+
+        // When RevokeAsync or ClearAsync fails with JSException or InvalidOperationException, LastCleanupError is recorded and sign-out completes.
+        store.NextRevokeFailure = new JSException("revoke js unavailable");
+        await reloadedAfterCancel.SignOutAsync("/settings");
+        TestChecks.IsType<JSException>(reloadedAfterCancel.LastCleanupError);
+
+        store.NextRevokeFailure = new InvalidOperationException("revoke state unavailable");
+        store.NextClearFailure = new InvalidOperationException("clear state unavailable");
+        await reloadedAfterCancel.SignOutAsync("/settings");
+        TestChecks.IsType<InvalidOperationException>(reloadedAfterCancel.LastCleanupError);
     }
 
     [TestMethod]
@@ -75,13 +121,16 @@ public sealed class AccountSessionCleanupTests
     public void AccountSwitchCleanupFailureRevokesPriorUserRecordsErrorAndBlocksNewUserUntilCleared()
     {
         var clock = new FixedTimeProvider(BaseTime);
-        var failCleanup = false;
+        var failWithJsException = false;
+        var failWithInvalidOp = false;
         var boundary = new AccountSessionBoundary(
             CreateTestConfig(),
             clock,
             () =>
             {
-                if (failCleanup)
+                if (failWithJsException)
+                    throw new JSException("js cache unavailable");
+                if (failWithInvalidOp)
                     throw new InvalidOperationException("private cache write locked");
             });
 
@@ -92,7 +141,13 @@ public sealed class AccountSessionCleanupTests
         var notifications = 0;
         boundary.SessionChanged += () => notifications++;
 
-        failCleanup = true;
+        failWithJsException = true;
+        TestChecks.Throws<InvalidOperationException>(
+            () => boundary.CompleteSignIn(bob, BaseTime.AddMinutes(30)));
+        TestChecks.IsType<JSException>(boundary.LastCleanupError);
+
+        failWithJsException = false;
+        failWithInvalidOp = true;
         TestChecks.Throws<InvalidOperationException>(
             () => boundary.CompleteSignIn(bob, BaseTime.AddMinutes(30)));
 
@@ -102,7 +157,7 @@ public sealed class AccountSessionCleanupTests
         var error = TestChecks.IsType<InvalidOperationException>(boundary.LastCleanupError);
         TestChecks.Contains("private cache write locked", error.Message);
 
-        failCleanup = false;
+        failWithInvalidOp = false;
         var signedIn = boundary.CompleteSignIn(bob, BaseTime.AddMinutes(30));
         TestChecks.AreEqual(AccountSessionStatus.Authenticated, signedIn.Status);
         TestChecks.IsNull(boundary.LastCleanupError);
@@ -117,18 +172,21 @@ public sealed class AccountSessionCleanupTests
         var alice = AccountIdentity.Create("https://auth.example.test/tenant", "sub-alice", "Alice");
 
         Action failingSubscriber = () => throw new InvalidOperationException("listener disposed");
+        Action jsFailingSubscriber = () => throw new JSException("interop disconnected");
         var healthyNotifications = 0;
         boundary.SessionChanged += failingSubscriber;
+        boundary.SessionChanged += jsFailingSubscriber;
         boundary.SessionChanged += () => healthyNotifications++;
 
         boundary.CompleteSignIn(alice, BaseTime.AddMinutes(20));
 
         TestChecks.AreEqual(1, healthyNotifications);
-        var error = TestChecks.IsType<InvalidOperationException>(boundary.LastNotificationError);
-        TestChecks.Contains("listener disposed", error.Message);
+        var error = TestChecks.IsType<JSException>(boundary.LastNotificationError);
+        TestChecks.Contains("interop disconnected", error.Message);
         TestChecks.AreEqual(AccountSessionStatus.Authenticated, boundary.GetSession().Status);
 
         boundary.SessionChanged -= failingSubscriber;
+        boundary.SessionChanged -= jsFailingSubscriber;
         await boundary.SignOutAsync();
 
         TestChecks.AreEqual(2, healthyNotifications);
@@ -147,6 +205,8 @@ public sealed class AccountSessionCleanupTests
         var ok = await boundary.ValidateCallbackAsync(new AuthCallbackParameters("code-1", request.State));
         TestChecks.IsTrue(ok.Succeeded);
         TestChecks.AreEqual("code-1", ok.Code);
+        TestChecks.AreEqual(request.CodeVerifier, ok.CodeVerifier);
+        TestChecks.AreEqual(request.Nonce, ok.Nonce);
 
         var replay = await boundary.ValidateCallbackAsync(new AuthCallbackParameters("code-1", request.State));
         TestChecks.IsFalse(replay.Succeeded);
@@ -161,21 +221,26 @@ public sealed class AccountSessionCleanupTests
     private sealed class FaultyTransactionStore : IPkceAuthRequestStore
     {
         private PkceAuthRequest? stored;
+        private long savedGeneration;
+        private long currentGeneration;
 
         public bool FailNextClear { get; set; }
+        public Exception? NextClearFailure { get; set; }
+        public Exception? NextRevokeFailure { get; set; }
         public int ClearAttempts { get; private set; }
 
         public ValueTask SaveAsync(PkceAuthRequest request, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
             stored = request;
+            savedGeneration = currentGeneration;
             return ValueTask.CompletedTask;
         }
 
         public ValueTask<PkceAuthRequest?> TakeAsync(CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var value = stored;
+            var value = savedGeneration == currentGeneration ? stored : null;
             stored = null;
             return ValueTask.FromResult(value);
         }
@@ -184,13 +249,32 @@ public sealed class AccountSessionCleanupTests
         {
             ClearAttempts++;
             cancellationToken.ThrowIfCancellationRequested();
+            if (NextClearFailure is { } nextClearFailure)
+            {
+                NextClearFailure = null;
+                throw nextClearFailure;
+            }
+
             if (FailNextClear)
             {
                 FailNextClear = false;
-                throw new InvalidOperationException("sessionStorage unavailable");
+                throw new JSException("sessionStorage unavailable");
             }
 
             stored = null;
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask RevokeAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (NextRevokeFailure is { } nextRevokeFailure)
+            {
+                NextRevokeFailure = null;
+                throw nextRevokeFailure;
+            }
+
+            currentGeneration++;
             return ValueTask.CompletedTask;
         }
     }
