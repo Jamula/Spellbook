@@ -192,6 +192,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Set up Node.js 26.13.1
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26.13.1'
+          package-manager-cache: false
       - name: Install .NET 10
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
@@ -208,6 +213,10 @@ jobs:
         run: node --test tests/feedback-worker.test.mjs
       - name: Test OIDC authorization and per-user isolation boundary
         run: node --test tests/auth-boundary.test.mjs
+      - name: Test private deck storage security boundary
+        run: node --test tests/deck-storage-boundary.test.mjs
+      - name: Test browser storage helpers
+        run: node --test tests/storage.test.mjs
       - name: Test Scryfall substring search
         run: node --test tests/scryfall-search.test.mjs
       - name: Test with Cobertura coverage
