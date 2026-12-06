@@ -67,6 +67,50 @@ public sealed class DeckNavigationTests
     }
 
     [TestMethod]
+    public void DeckCollectionRollsBackAndShowsLimitWhenCreatingPastMaxDeckCount()
+    {
+        var maxDecks = Enumerable.Range(0, DeckStore.MaxDeckCount).Select(i => new Deck { Name = $"Deck {i}" }).ToList();
+        using var context = new BunitContext();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(maxDecks));
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
+        context.Services.AddScoped<DeckStore>();
+        var page = context.Render<Decks>();
+        page.WaitForAssertion(() => TestChecks.AreEqual(DeckStore.MaxDeckCount, page.FindAll(".deck-tile").Count));
+
+        page.Find("input[aria-label='New deck name']").Change("Deck 501");
+        page.Find(".toolbar button").Click();
+
+        TestChecks.Contains("Could not save this deck: A backup can contain at most 500 decks.", page.Markup);
+        TestChecks.AreEqual(DeckStore.MaxDeckCount, page.FindAll(".deck-tile").Count);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
+        TestChecks.AreEqual("/", new Uri(context.Services.GetRequiredService<NavigationManager>().Uri).AbsolutePath);
+    }
+
+    [TestMethod]
+    public void SettingsDeckListImportPreservesReviewAndShowsLimitWhenCollectionIsFull()
+    {
+        var maxDecks = Enumerable.Range(0, DeckStore.MaxDeckCount).Select(i => new Deck { Name = $"Deck {i}" }).ToList();
+        using var context = new BunitContext();
+        SetupSettingsStorage(context, JsonSerializer.Serialize(maxDecks));
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
+        context.Services.AddScoped<DeckStore>();
+        var page = context.Render<Settings>();
+        page.WaitForAssertion(() => TestChecks.Contains("Deck-list import and export", page.Markup));
+
+        var transfer = page.FindComponent<Spellbook.Components.DeckListTransfer>();
+        transfer.Find("textarea").Change("4 Lightning Bolt");
+        transfer.FindAll("button").Single(b => b.TextContent == "Review deck list").Click();
+        transfer.Find("input[type=checkbox]").Change(true);
+        transfer.FindAll("button").Single(b => b.TextContent == "Import reviewed deck").Click();
+
+        TestChecks.Contains("Could not save the imported deck: A backup can contain at most 500 decks.", transfer.Markup);
+        TestChecks.Contains("Review: Imported deck", transfer.Markup);
+        TestChecks.AreEqual("4 Lightning Bolt", transfer.Find("textarea").GetAttribute("value"));
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
+    }
+
+    [TestMethod]
     public void DeckCollectionRejectsOverlongRenameWithoutSaving()
     {
         using var context = new BunitContext();
@@ -531,9 +575,7 @@ public sealed class DeckNavigationTests
     {
         var existing = new Deck { Name = "Existing", Cards = [new DeckCard { Name = "Island", Quantity = 2 }] };
         using var context = new BunitContext();
-        context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
-        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
-            .SetResult(JsonSerializer.Serialize(new[] { existing }));
+        SetupSettingsStorage(context, JsonSerializer.Serialize(new[] { existing }));
         context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.JSInterop.SetupVoid("spellbookStorage.download", _ => true).SetVoidResult();
         context.Services.AddScoped<DeckStore>();
@@ -583,9 +625,7 @@ public sealed class DeckNavigationTests
         var emptyDeck = new Deck { Name = "Empty" };
         var populatedDeck = new Deck { Name = "Populated", Cards = [new DeckCard { Name = "Opt", Quantity = 4 }] };
         using var context = new BunitContext();
-        context.JSInterop.Setup<string[]?>("spellbookTheme.load", _ => true).SetResult(null);
-        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
-            .SetResult(JsonSerializer.Serialize(new[] { emptyDeck, populatedDeck }));
+        SetupSettingsStorage(context, JsonSerializer.Serialize(new[] { emptyDeck, populatedDeck }));
         context.JSInterop.SetupVoid("spellbookStorage.download", _ => true)
             .SetException(new JSException("download denied"));
         context.Services.AddScoped<DeckStore>();

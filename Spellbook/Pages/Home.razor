@@ -545,8 +545,18 @@ else
             selected.Name = selected.Name.Trim();
             selected.UpdatedUtc = DateTimeOffset.UtcNow;
         }
-        await Store.SaveAsync(decks);
-        lastSavedName = selected?.Name ?? "";
+        try
+        {
+            await Store.SaveAsync(decks);
+            lastSavedName = selected?.Name ?? "";
+        }
+        catch (Exception ex) when (ex is InvalidDataException or JSException)
+        {
+            decks = await Store.LoadAsync();
+            selected = decks.FirstOrDefault(d => d.Id == selectedDeckId);
+            lastSavedName = selected?.Name ?? "";
+            message = $"Could not save changes: {ex.Message}";
+        }
     }
     private static string CardLabel(DeckCard card) => card.Section == "Main" ? card.Name : $"{card.Name} ({card.Section})";
     private async Task MediaSelected(InputFileChangeEventArgs e)

@@ -74,6 +74,12 @@
     {
         if (!confirmed || preview is null) return;
         try { await OnImport.InvokeAsync(preview.Deck); }
+        catch (InvalidDataException ex)
+        {
+            isError = true;
+            message = $"Could not save the imported deck: {ex.Message}";
+            return;
+        }
         catch (JSException)
         {
             isError = true;

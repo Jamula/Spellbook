@@ -82,6 +82,88 @@ public sealed class DeckEditorTests
     }
 
     [TestMethod]
+    public void DeckEditorReloadsAndReportsLimitWhenSaveExceedsMaxBackupSize()
+    {
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true };
+        var filler = new string('X', 160);
+        var typeFiller = new string('T', 480);
+        var target = new Deck { Name = "Editable Target", Cards = [new DeckCard { Name = "Island", Quantity = 1 }] };
+        var nearLimitDecks = new List<Deck> { target };
+        for (var d = 0; d < 9; d++)
+        {
+            nearLimitDecks.Add(new Deck
+            {
+                Name = $"Near Limit {d}",
+                Cards = Enumerable.Range(0, 1000).Select(c => new DeckCard
+                {
+                    Name = $"Card-{d:D2}-{c:D4}-{filler}",
+                    Quantity = 1,
+                    Details = new CardDetails { TypeLine = typeFiller, ManaCost = "{1}{W}" }
+                }).ToList()
+            });
+        }
+        // Add cards across bounded padding decks (<=1000 cards each) to sit within 150 bytes of 10 MB.
+        var currentBytes = System.Text.Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(nearLimitDecks, options));
+        var sampleCardBytes = System.Text.Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(new DeckCard
+        {
+            Name = $"Pad-0000-{filler}",
+            Quantity = 1,
+            Details = new CardDetails { TypeLine = typeFiller, ManaCost = "{1}{W}" }
+        }, options)) + 60;
+        var padDeck = new Deck { Name = "Padding Deck" };
+        nearLimitDecks.Add(padDeck);
+        var estimatedCards = Math.Clamp((DeckStore.MaxBackupBytes - currentBytes - 5_000) / sampleCardBytes, 0, 990);
+        for (var c = 0; c < estimatedCards; c++)
+        {
+            padDeck.Cards.Add(new DeckCard
+            {
+                Name = $"Pad-{c:D4}-{filler}",
+                Quantity = 1,
+                Details = new CardDetails { TypeLine = typeFiller, ManaCost = "{1}{W}" }
+            });
+        }
+        var finalSerialized = JsonSerializer.Serialize(nearLimitDecks, options);
+        while (System.Text.Encoding.UTF8.GetByteCount(finalSerialized) > DeckStore.MaxBackupBytes)
+        {
+            padDeck.Cards.RemoveAt(padDeck.Cards.Count - 1);
+            finalSerialized = JsonSerializer.Serialize(nearLimitDecks, options);
+        }
+        var topDeck = new Deck { Name = "TopOff Deck" };
+        nearLimitDecks.Add(topDeck);
+        finalSerialized = JsonSerializer.Serialize(nearLimitDecks, options);
+        var topIndex = 0;
+        while (DeckStore.MaxBackupBytes - System.Text.Encoding.UTF8.GetByteCount(finalSerialized) > 200)
+        {
+            var gap = DeckStore.MaxBackupBytes - System.Text.Encoding.UTF8.GetByteCount(finalSerialized);
+            topDeck.Cards.Add(new DeckCard
+            {
+                Name = $"Top-{topIndex++:D4}",
+                Quantity = 1,
+                Details = gap > 350 ? new CardDetails { TypeLine = new string('L', Math.Clamp(gap - 260, 1, 500)) } : null
+            });
+            var candidate = JsonSerializer.Serialize(nearLimitDecks, options);
+            if (System.Text.Encoding.UTF8.GetByteCount(candidate) > DeckStore.MaxBackupBytes)
+            {
+                topDeck.Cards.RemoveAt(topDeck.Cards.Count - 1);
+                break;
+            }
+            finalSerialized = candidate;
+        }
+        TestChecks.IsTrue(DeckStore.MaxBackupBytes - System.Text.Encoding.UTF8.GetByteCount(finalSerialized) <= 250);
+
+        using var context = CreateContext(finalSerialized);
+        var page = context.Render<Home>(p => p.Add(c => c.DeckId, target.Id));
+        page.WaitForAssertion(() => TestChecks.Contains("Editable Target", page.Markup));
+
+        page.Find("[aria-label='Card name']").Change("Overflow-" + new string('Z', 190));
+        Button(page, "Add").Click();
+
+        TestChecks.Contains("Could not save changes: Backup must be smaller than 10 MB.", page.Markup);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
+        TestChecks.AreEqual(1, page.FindAll(".card-row").Count);
+    }
+
+    [TestMethod]
     public void EmptySettingsCanImportDeckListAndKeepsItInTheLocalCollection()
     {
         using var context = CreateContext("[]");
