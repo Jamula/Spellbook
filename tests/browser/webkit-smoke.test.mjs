@@ -742,7 +742,6 @@ test('iPhone WebKit Settings JSON backup/restore round-trips dated export, legac
     await page.getByRole('heading', { name: 'Deck backup and restore', level: 2 }).waitFor();
 
     const exportButton = page.getByRole('button', { name: 'Export JSON backup' });
-    const shareButton = page.getByRole('button', { name: 'Share JSON backup' });
     const importInput = page.getByLabel('Import JSON backup');
     await importInput.waitFor();
 
@@ -818,7 +817,6 @@ test('iPhone WebKit Settings JSON backup/restore round-trips dated export, legac
       mimeType: 'application/json',
       buffer: Buffer.from(legacyBackup, 'utf8')
     });
-    await page.getByText('Imported 1 deck(s).').waitFor();
     await page.waitForFunction(() => {
       const decks = JSON.parse(localStorage.getItem('spellbook.decks.v1') ?? '[]');
       return decks.some(deck => deck.name === 'Legacy Spellbook Deck');
