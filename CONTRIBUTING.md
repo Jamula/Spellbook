@@ -9,7 +9,7 @@ Read [AGENTS.md](AGENTS.md), [roadmap #1](https://github.com/Jamula/Spellbook/is
 4. Track planned, built, tested, reviewed/merged, deployed and accepted separately. A merged foundation or green build does not establish functional acceptance. Record remaining criteria on the issue.
 
 ## Quality
-- Preserve **97% measured C# application line coverage**. Adopt **90% branch coverage** as the target; first measure an authentic baseline, remediate shortfalls and verify fail-closed enforcement. No missing/empty/malformed coverage report counts as a pass. Do not claim the branch gate is active before validation.
+- Preserve **97% measured C# application line coverage** and **90% measured C# branch coverage**, enforced fail-closed in CI via `CoverageChecker --require-branch`. No missing, empty, or malformed coverage report counts as a pass.
 - Use maintainable behavior-driven tests for success, invalid data, exceptions, authorization, storage/provider failure, retries, idempotency, timeout, cancellation, concurrency and recovery where applicable. Do not delete meaningful regressions to improve metrics. Keep generated/vendor exclusions justified.
 - Keep separate Node boundary tests, WebKit mobile checks, randomized usage coverage and CodeQL. Native coverage reports must correspond to the tested commit. Physical iPhone acceptance remains separate.
 
