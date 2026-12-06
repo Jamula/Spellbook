@@ -482,6 +482,78 @@ public sealed class ExternalDeckImportComponentTests
     }
 
     [TestMethod]
+    public async Task DelayedProxyAvailabilityDiscoveryDisablesFetchUntilCompleteThenPreviewsCleanly()
+    {
+        var origin = new Uri("https://spellbook-ag4.pages.dev/");
+        var requests = new List<Uri>();
+        var statusResponseTcs = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var handler = new StubHttpMessageHandler((request, _) =>
+        {
+            requests.Add(request.RequestUri!);
+            if (request.RequestUri!.AbsoluteUri == "https://spellbook-ag4.pages.dev/api/deck-import")
+            {
+                return statusResponseTcs.Task;
+            }
+
+            if (request.RequestUri.AbsoluteUri == "https://spellbook-ag4.pages.dev/api/deck-import?provider=moxfield&id=AbCdEf_12345")
+            {
+                return Task.FromResult(JsonResponse("""
+                    {
+                      "name": "Delayed Proxy Angels",
+                      "format": "Commander",
+                      "cards": [
+                        { "name": "Avacyn, Angel of Hope", "quantity": 1, "section": "Commander", "hasPrintingDetails": true },
+                        { "name": "Plains", "quantity": 35, "section": "Main", "hasPrintingDetails": false }
+                      ]
+                    }
+                    """));
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+        using var client = new HttpClient(handler, disposeHandler: false) { BaseAddress = origin };
+        using var context = new BunitContext();
+        context.Services.AddSingleton(ExternalDeckImportService.CreateWithPagesProxy(client, client.BaseAddress));
+
+        var component = context.Render<ExternalDeckImport>();
+        TestChecks.Single(requests);
+        TestChecks.AreEqual("https://spellbook-ag4.pages.dev/api/deck-import", requests[0].AbsoluteUri);
+        TestChecks.IsTrue(FetchButton(component).HasAttribute("disabled"));
+
+        // Clicking Fetch while discovery is pending must not trigger an unavailable-provider error.
+        component.Find("[aria-label='Public deck URL or ID']").Change("https://moxfield.com/decks/AbCdEf_12345");
+        await FetchButton(component).ClickAsync();
+        TestChecks.Single(requests);
+        TestChecks.Empty(component.FindAll("[role='status']"));
+        TestChecks.IsTrue(FetchButton(component).HasAttribute("disabled"));
+
+        statusResponseTcs.SetResult(JsonResponse("""
+            {
+              "proxyEnabled": true,
+              "providers": {
+                "moxfield": { "enabled": true }
+              }
+            }
+            """));
+
+        component.WaitForAssertion(() =>
+        {
+            TestChecks.Contains("Read-only public deck import is enabled via the Spellbook Pages proxy for Moxfield.", component.Markup);
+            TestChecks.IsFalse(FetchButton(component).HasAttribute("disabled"));
+        });
+        TestChecks.Empty(component.FindAll("[role='status']"));
+
+        await FetchButton(component).ClickAsync();
+
+        TestChecks.AreEqual(2, requests.Count);
+        TestChecks.AreEqual("https://spellbook-ag4.pages.dev/api/deck-import?provider=moxfield&id=AbCdEf_12345", requests[1].AbsoluteUri);
+        TestChecks.Empty(component.FindAll("[role='status']"));
+        TestChecks.Contains("Review: Delayed Proxy Angels · 36 cards", component.Markup);
+        TestChecks.Contains("1 × Avacyn, Angel of Hope · Commander", component.Markup);
+        TestChecks.Contains("35 × Plains · Main", component.Markup);
+    }
+
+    [TestMethod]
     public void DisposingComponentDuringPendingProxyAvailabilityRefreshCancelsCleanlyWithoutThrowing()
     {
         var origin = new Uri("https://spellbook-ag4.pages.dev/");
@@ -518,16 +590,21 @@ public sealed class ExternalDeckImportComponentTests
             Content = new StringContent(json, Encoding.UTF8, "application/json")
         };
 
-    private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, HttpResponseMessage> handler)
+    private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)
         : HttpMessageHandler
     {
         private readonly List<HttpResponseMessage> responses = [];
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        public StubHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, HttpResponseMessage> handler)
+            : this((request, cancellationToken) => Task.FromResult(handler(request, cancellationToken)))
         {
-            var response = handler(request, cancellationToken);
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var response = await handler(request, cancellationToken);
             responses.Add(response);
-            return Task.FromResult(response);
+            return response;
         }
 
         protected override void Dispose(bool disposing)

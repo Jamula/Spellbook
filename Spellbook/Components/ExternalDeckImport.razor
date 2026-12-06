@@ -32,7 +32,7 @@
     <label>Optional deck name override
         <input aria-label="Optional deck name override" maxlength="160" disabled="@importing" @bind="deckNameOverride" @bind:after="ClearPreview" />
     </label>
-    <button disabled="@(fetching || importing)" @onclick="FetchPreviewAsync">@(fetching ? "Fetching deck…" : "Fetch deck preview")</button>
+    <button disabled="@(fetching || importing || refreshCts is not null)" @onclick="FetchPreviewAsync">@(fetching ? "Fetching deck…" : "Fetch deck preview")</button>
     @if (!string.IsNullOrEmpty(message))
     {
         <p role="status" class="note">@message</p>
@@ -129,7 +129,7 @@
 
     private async Task FetchPreviewAsync()
     {
-        if (importing)
+        if (importing || refreshCts is not null)
         {
             return;
         }
