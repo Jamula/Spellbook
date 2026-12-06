@@ -35,12 +35,26 @@ public sealed class BrowserPkceAuthRequestStore(IJSRuntime js) : IPkceAuthReques
 
         try
         {
-            return JsonSerializer.Deserialize<PkceAuthRequest>(serialized);
+            var restored = JsonSerializer.Deserialize<PkceAuthRequest>(serialized);
+            return IsValidRestoredRequest(restored) ? restored : null;
         }
         catch (JsonException)
         {
             return null;
         }
+    }
+
+    private static bool IsValidRestoredRequest(PkceAuthRequest? request)
+    {
+        if (request is null ||
+            request.AuthorizationUri is null ||
+            string.IsNullOrWhiteSpace(request.State) ||
+            string.IsNullOrWhiteSpace(request.Nonce) ||
+            string.IsNullOrWhiteSpace(request.CodeVerifier) ||
+            string.IsNullOrWhiteSpace(request.CodeChallenge))
+            return false;
+
+        return request.ExpiresAtUtc > request.CreatedAtUtc;
     }
 
     public ValueTask ClearAsync(CancellationToken cancellationToken = default) =>

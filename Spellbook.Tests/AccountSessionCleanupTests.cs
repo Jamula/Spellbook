@@ -242,6 +242,49 @@ public sealed class AccountSessionCleanupTests
         TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner());
     }
 
+    [TestMethod]
+    public async Task DelayedSignInCompletionIsRejectedAfterSignOutOrAccountSwitch()
+    {
+        var clock = new FixedTimeProvider(BaseTime);
+        var store = new FaultyTransactionStore();
+        var boundary = new AccountSessionBoundary(CreateTestConfig(), clock, transactionStore: store);
+        var alice = AccountIdentity.Create("https://auth.example.test/tenant", "sub-alice", "Alice");
+        var bob = AccountIdentity.Create("https://auth.example.test/tenant", "sub-bob", "Bob");
+
+        // Case 1: Sign-out after ValidateCallbackAsync invalidates an in-flight code exchange for Alice.
+        var reqAlice1 = await boundary.BeginSignInAsync("/settings");
+        Assert.IsNotNull(reqAlice1);
+        var callbackAlice1 = await boundary.ValidateCallbackAsync(new AuthCallbackParameters("code-a1", reqAlice1.State));
+        TestChecks.IsTrue(callbackAlice1.Succeeded);
+        Assert.IsNotNull(callbackAlice1.SignInAttemptGeneration);
+
+        await boundary.SignOutAsync("/settings");
+        TestChecks.Throws<InvalidOperationException>(() =>
+            boundary.CompleteSignIn(alice, BaseTime.AddMinutes(30), callbackAlice1.SignInAttemptGeneration));
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner());
+
+        // Case 2: A newer sign-in and completion for Bob rejects Alice's delayed in-flight completion.
+        var reqAlice2 = await boundary.BeginSignInAsync("/settings");
+        Assert.IsNotNull(reqAlice2);
+        var callbackAlice2 = await boundary.ValidateCallbackAsync(new AuthCallbackParameters("code-a2", reqAlice2.State));
+        TestChecks.IsTrue(callbackAlice2.Succeeded);
+
+        var reqBob = await boundary.BeginSignInAsync("/settings");
+        Assert.IsNotNull(reqBob);
+        var callbackBob = await boundary.ValidateCallbackAsync(new AuthCallbackParameters("code-b", reqBob.State));
+        TestChecks.IsTrue(callbackBob.Succeeded);
+        boundary.CompleteSignIn(bob, BaseTime.AddMinutes(30), callbackBob.SignInAttemptGeneration);
+        TestChecks.AreEqual(bob.AccountKey, boundary.RequireAuthorizedOwner().AccountKey);
+
+        TestChecks.Throws<InvalidOperationException>(() =>
+            boundary.CompleteSignIn(alice, BaseTime.AddMinutes(30), callbackAlice2.SignInAttemptGeneration));
+        // Replaying Bob's already-completed generation is also rejected, while Bob remains authenticated.
+        TestChecks.Throws<InvalidOperationException>(() =>
+            boundary.CompleteSignIn(bob, BaseTime.AddMinutes(30), callbackBob.SignInAttemptGeneration));
+        TestChecks.AreEqual(bob.AccountKey, boundary.RequireAuthorizedOwner().AccountKey);
+    }
+
     private sealed class FixedTimeProvider(DateTimeOffset currentUtc) : TimeProvider
     {
         private DateTimeOffset nowUtc = currentUtc;

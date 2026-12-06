@@ -315,19 +315,32 @@ public sealed class AccountAuthTests
         TestChecks.IsNull(await new BrowserPkceAuthRequestStore(storage).TakeAsync());
         await store.ClearAsync();
 
-        // Malformed inner JSON inside an otherwise valid storage envelope must fail closed as missing_request.
-        storage.SeedRawTransaction("spellbook.pkce.transaction.v1", "spellbook.pkce.generation.v1", "{not-json");
-        TestChecks.IsNull(await store.TakeAsync());
-
-        storage.SeedRawTransaction("spellbook.pkce.transaction.v1", "spellbook.pkce.generation.v1", "{not-json");
-        var boundaryWithCorruptStore = new AccountSessionBoundary(
-            CreateTestConfig(),
-            new FakeTimeProvider(BaseTime),
-            transactionStore: store);
-        var corruptCallback = await boundaryWithCorruptStore.ValidateCallbackAsync(
-            new AuthCallbackParameters("code-corrupt", request.State));
-        TestChecks.IsFalse(corruptCallback.Succeeded);
-        TestChecks.AreEqual("missing_request", corruptCallback.ErrorCode);
+        // Malformed inner JSON and valid JSON with null/omitted transaction secrets must fail closed as missing_request.
+        var validUri = request.AuthorizationUri.AbsoluteUri;
+        var created = BaseTime.ToString("O");
+        var expires = BaseTime.AddMinutes(10).ToString("O");
+        foreach (var badPayload in new[]
+        {
+            "{not-json",
+            "null",
+            $$"""{"AuthorizationUri":null,"State":"s","Nonce":"n","CodeVerifier":"{{request.CodeVerifier}}","CodeChallenge":"{{request.CodeChallenge}}","ReturnUrl":"/","CreatedAtUtc":"{{created}}","ExpiresAtUtc":"{{expires}}"}""",
+            $$"""{"AuthorizationUri":"{{validUri}}","State":null,"Nonce":"n","CodeVerifier":"{{request.CodeVerifier}}","CodeChallenge":"{{request.CodeChallenge}}","ReturnUrl":"/","CreatedAtUtc":"{{created}}","ExpiresAtUtc":"{{expires}}"}""",
+            $$"""{"AuthorizationUri":"{{validUri}}","State":"{{request.State}}","Nonce":"","CodeVerifier":"{{request.CodeVerifier}}","CodeChallenge":"{{request.CodeChallenge}}","ReturnUrl":"/","CreatedAtUtc":"{{created}}","ExpiresAtUtc":"{{expires}}"}""",
+            $$"""{"AuthorizationUri":"{{validUri}}","State":"{{request.State}}","Nonce":"{{request.Nonce}}","CodeChallenge":"{{request.CodeChallenge}}","ReturnUrl":"/","CreatedAtUtc":"{{created}}","ExpiresAtUtc":"{{expires}}"}""",
+            $$"""{"AuthorizationUri":"{{validUri}}","State":"{{request.State}}","Nonce":"{{request.Nonce}}","CodeVerifier":"{{request.CodeVerifier}}","ReturnUrl":"/","CreatedAtUtc":"{{created}}","ExpiresAtUtc":"{{expires}}"}""",
+            $$"""{"AuthorizationUri":"{{validUri}}","State":"{{request.State}}","Nonce":"{{request.Nonce}}","CodeVerifier":"{{request.CodeVerifier}}","CodeChallenge":"{{request.CodeChallenge}}","ReturnUrl":"/","CreatedAtUtc":"{{created}}"}"""
+        })
+        {
+            storage.SeedRawTransaction("spellbook.pkce.transaction.v1", "spellbook.pkce.generation.v1", badPayload);
+            var boundaryWithCorruptStore = new AccountSessionBoundary(
+                CreateTestConfig(),
+                new FakeTimeProvider(BaseTime),
+                transactionStore: store);
+            var corruptCallback = await boundaryWithCorruptStore.ValidateCallbackAsync(
+                new AuthCallbackParameters("code-corrupt", request.State));
+            TestChecks.IsFalse(corruptCallback.Succeeded);
+            TestChecks.AreEqual("missing_request", corruptCallback.ErrorCode);
+        }
     }
 
     [TestMethod]

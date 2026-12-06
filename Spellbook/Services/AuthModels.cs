@@ -262,7 +262,8 @@ public sealed record AuthCallbackResult(
     string? ErrorCode,
     string Message,
     string? CodeVerifier = null,
-    string? Nonce = null)
+    string? Nonce = null,
+    long? SignInAttemptGeneration = null)
 {
     public override string ToString() =>
         $"AuthCallbackResult(Succeeded={Succeeded}, ReturnUrl={ReturnUrl}, ErrorCode={(ErrorCode is null ? "none" : "[REDACTED]")}, Secrets=[REDACTED])";

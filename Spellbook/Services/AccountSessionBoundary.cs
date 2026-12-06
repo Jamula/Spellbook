@@ -19,6 +19,7 @@ public sealed class AccountSessionBoundary
     private ITimer? expiryTimer;
     private bool pendingPrivateCleanup;
     private bool pendingTransactionCleanup;
+    private long sessionGeneration;
 
     public AccountSessionBoundary(
         OidcClientConfiguration? configuration = null,
@@ -75,6 +76,7 @@ public sealed class AccountSessionBoundary
             returnUrl,
             timeProvider.GetUtcNow());
 
+        sessionGeneration++;
         if (transactionStore is not null)
         {
             await transactionStore.SaveAsync(request, cancellationToken);
@@ -111,15 +113,23 @@ public sealed class AccountSessionBoundary
         {
             state = GetSession() with { Message = result.Message };
             NotifySessionChanged();
+            return result;
         }
 
-        return result;
+        var attemptGeneration = ++sessionGeneration;
+        return result with { SignInAttemptGeneration = attemptGeneration };
     }
 
-    public AuthSessionState CompleteSignIn(AccountIdentity identity, DateTimeOffset expiresAtUtc)
+    public AuthSessionState CompleteSignIn(
+        AccountIdentity identity,
+        DateTimeOffset expiresAtUtc,
+        long? signInAttemptGeneration = null)
     {
         ArgumentNullException.ThrowIfNull(identity);
         GetSession();
+
+        if (signInAttemptGeneration is { } expectedGeneration && expectedGeneration != sessionGeneration)
+            throw new InvalidOperationException("Sign-in attempt was superseded or invalidated before completion.");
 
         var now = timeProvider.GetUtcNow();
         if (expiresAtUtc <= now)
@@ -140,6 +150,7 @@ public sealed class AccountSessionBoundary
             }
         }
 
+        sessionGeneration++;
         pendingRequest = null;
         state = new AuthSessionState(
             AccountSessionStatus.Authenticated,
@@ -155,6 +166,7 @@ public sealed class AccountSessionBoundary
         string? returnUrl = null,
         CancellationToken cancellationToken = default)
     {
+        sessionGeneration++;
         pendingRequest = null;
         StopExpiryTimer();
         state = new AuthSessionState(AccountSessionStatus.Guest, null, null, SignedOutMessage);
