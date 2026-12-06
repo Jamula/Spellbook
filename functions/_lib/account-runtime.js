@@ -19,10 +19,20 @@ const MAX_JWKS_CACHE_ENTRIES = 8;
 
 const defaultJwksCache = new Map();
 const defaultInFlightFetches = new Map();
+const defaultFailedRefreshes = new Map();
 
 export function clearJwksCache() {
   defaultJwksCache.clear();
   defaultInFlightFetches.clear();
+  defaultFailedRefreshes.clear();
+}
+
+function recordFailedRefresh(failedRefreshes, jwksUri, failedAt) {
+  if (failedRefreshes.size >= MAX_JWKS_CACHE_ENTRIES && !failedRefreshes.has(jwksUri)) {
+    const oldestKey = failedRefreshes.keys().next().value;
+    failedRefreshes.delete(oldestKey);
+  }
+  failedRefreshes.set(jwksUri, failedAt);
 }
 
 function parseAuth0Domain(rawDomain) {
@@ -190,20 +200,26 @@ export function createAuth0JwksProvider({
   minRefreshIntervalMs = DEFAULT_MIN_REFRESH_INTERVAL_MS,
   timeoutMs = DEFAULT_JWKS_TIMEOUT_MS,
   cache = defaultJwksCache,
-  inFlight = defaultInFlightFetches
+  inFlight = defaultInFlightFetches,
+  failedRefreshes = defaultFailedRefreshes
 }) {
   return async function getJwks(kid) {
     const currentNow = now();
     const cached = cache.get(jwksUri);
     if (cached && currentNow < cached.expiresAt) {
       const hasKid = !kid || cached.jwks.keys.some(key => key?.kid === kid);
-      if (hasKid || currentNow - cached.fetchedAt < minRefreshIntervalMs) {
+      if (hasKid || (currentNow >= cached.fetchedAt && currentNow - cached.fetchedAt < minRefreshIntervalMs)) {
         return cached.jwks;
       }
     }
 
     if (inFlight.has(jwksUri)) {
       return await inFlight.get(jwksUri);
+    }
+
+    const lastFailedAt = failedRefreshes.get(jwksUri);
+    if (lastFailedAt !== undefined && currentNow >= lastFailedAt && currentNow - lastFailedAt < minRefreshIntervalMs) {
+      throw new Error("JWKS refresh cooldown active");
     }
 
     const activeFetch = typeof fetchImpl === "function" ? fetchImpl : globalThis.fetch;
@@ -241,8 +257,12 @@ export function createAuth0JwksProvider({
           const oldestKey = cache.keys().next().value;
           cache.delete(oldestKey);
         }
+        failedRefreshes.delete(jwksUri);
         cache.set(jwksUri, { jwks, fetchedAt, expiresAt: fetchedAt + cacheTtlMs });
         return jwks;
+      } catch (error) {
+        recordFailedRefresh(failedRefreshes, jwksUri, now());
+        throw error;
       } finally {
         clearTimeout(timer);
         inFlight.delete(jwksUri);

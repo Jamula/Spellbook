@@ -664,6 +664,7 @@ test("JWKS provider caches keys, deduplicates concurrent fetches, throttles unkn
       now: () => clockMs,
       cache: new Map(),
       inFlight: new Map(),
+      failedRefreshes: new Map(),
       fetchImpl: failingFetch
     });
     const outageRes = await handleLivePrivateStorageRequest(
@@ -673,4 +674,103 @@ test("JWKS provider caches keys, deduplicates concurrent fetches, throttles unkn
     assert.equal(outageRes.status, 503);
     assert.equal(outageRes.headers.get("cache-control"), "no-store");
   }
+});
+
+test("failed JWKS refresh enforces retry cooldown without blocking valid cached keys or extending cache expiry", async () => {
+  const { adapter } = createMigratedD1();
+  const env = createFullEnv(adapter);
+  let clockMs = Date.parse("2026-12-05T12:00:00Z");
+  const clockSec = () => Math.floor(clockMs / 1000);
+
+  let upstreamMode = "initial";
+  let fetchCount = 0;
+  const cache = new Map();
+  const inFlight = new Map();
+  const failedRefreshes = new Map();
+
+  const jwksProvider = createAuth0JwksProvider({
+    jwksUri: JWKS_URI,
+    now: () => clockMs,
+    cacheTtlMs: 300_000,
+    minRefreshIntervalMs: 30_000,
+    cache,
+    inFlight,
+    failedRefreshes,
+    fetchImpl: async () => {
+      fetchCount++;
+      if (upstreamMode === "initial") return Response.json({ keys: [rsaKey.jwk] });
+      if (upstreamMode === "outage") return new Response("upstream down", { status: 503 });
+      return Response.json({ keys: [rsaKey.jwk, rotatedRsaKey.jwk] });
+    }
+  });
+
+  const validToken = await signJwt(rsaKey, { iss: ISSUER, aud: AUDIENCE, sub: "auth0|alice", exp: clockSec() + 1800 });
+  const unknownKidToken = await signJwt(rotatedRsaKey, { iss: ISSUER, aud: AUDIENCE, sub: "auth0|alice", exp: clockSec() + 1800 });
+
+  // Initial fetch caches rsaKey at t=0 (expiresAt = t + 300s).
+  const initialRes = await handleLivePrivateStorageRequest(
+    { request: makeRequest("/api/decks", { token: validToken }), env },
+    { getJwks: jwksProvider, nowMs: clockMs }
+  );
+  assert.equal(initialRes.status, 200);
+  assert.equal(fetchCount, 1);
+  const originalExpiresAt = cache.get(JWKS_URI).expiresAt;
+
+  // Advance past the 30s cooldown while upstream is down; 5 sequential unknown-kid requests
+  // must issue only ONE upstream refresh and all 5 must fail closed with 503.
+  upstreamMode = "outage";
+  clockMs += 35_000;
+  for (let i = 0; i < 5; i++) {
+    const res = await handleLivePrivateStorageRequest(
+      { request: makeRequest("/api/decks", { token: unknownKidToken }), env },
+      { getJwks: jwksProvider, nowMs: clockMs }
+    );
+    assert.equal(res.status, 503);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+  }
+  assert.equal(fetchCount, 2);
+  assert.equal(cache.get(JWKS_URI).expiresAt, originalExpiresAt);
+
+  // Valid tokens signed by the already-cached key continue working during the failed-refresh cooldown.
+  const cachedStillWorks = await handleLivePrivateStorageRequest(
+    { request: makeRequest("/api/decks", { token: validToken }), env },
+    { getJwks: jwksProvider, nowMs: clockMs }
+  );
+  assert.equal(cachedStillWorks.status, 200);
+  assert.equal(fetchCount, 2);
+
+  // Once the 30s retry cooldown elapses and upstream recovers, the rotated key refreshes and succeeds.
+  upstreamMode = "recovered";
+  clockMs += 30_000;
+  const recoveredRes = await handleLivePrivateStorageRequest(
+    { request: makeRequest("/api/decks", { token: unknownKidToken }), env },
+    { getJwks: jwksProvider, nowMs: clockMs }
+  );
+  assert.equal(recoveredRes.status, 200);
+  assert.equal(fetchCount, 3);
+
+  // Cold-start / expired-cache outage also enforces retry cooldown across sequential calls.
+  const coldFailedRefreshes = new Map();
+  let coldFetches = 0;
+  const coldOutageProvider = createAuth0JwksProvider({
+    jwksUri: JWKS_URI,
+    now: () => clockMs,
+    cacheTtlMs: 300_000,
+    minRefreshIntervalMs: 30_000,
+    cache: new Map(),
+    inFlight: new Map(),
+    failedRefreshes: coldFailedRefreshes,
+    fetchImpl: async () => {
+      coldFetches++;
+      return new Response("upstream down", { status: 500 });
+    }
+  });
+  for (let i = 0; i < 5; i++) {
+    const res = await handleLivePrivateStorageRequest(
+      { request: makeRequest("/api/decks", { token: validToken }), env },
+      { getJwks: coldOutageProvider, nowMs: clockMs }
+    );
+    assert.equal(res.status, 503);
+  }
+  assert.equal(coldFetches, 1);
 });

@@ -88,7 +88,9 @@ In **Cloudflare Dashboard -> Workers & Pages -> `spellbook` -> Settings**:
      - **Variable name:** `DECKS_DB`
      - **D1 database:** `spellbook-decks`
 
-3. Trigger a fresh production deployment of `spellbook` so Cloudflare Pages deploys the root `functions/` directory with the new bindings and environment variables.
+3. **Deployment & release contract prerequisite (`docs/releases.md`, #31):**
+   - Do **not** trigger an ad-hoc production Git rebuild that bypasses the protected release workflow in [docs/releases.md](releases.md).
+   - Note that `.github/workflows/build.yml` and `.github/workflows/promote-release.yml` currently package and promote only static `publish/wwwroot` bytes without compiled Pages Functions. Until compiled Functions and routing metadata are included in the tested, checksummed release artifact and protected promotion/rollback flow, verify the live routes via a non-production Cloudflare Pages PR preview deployment (which deploys root `functions/`) or local `wrangler pages dev`, and promote to production strictly through the protected release workflow once Functions packaging is integrated. A static-only production deployment leaves `/api/auth/config` and `/api/decks*` unmounted and keeps Spellbook safely in guest/local-only mode.
 
 ---
 
