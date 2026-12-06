@@ -69,6 +69,7 @@
     private DeckListImport? preview;
     private long requestVersion;
     private CancellationTokenSource? fetchCts;
+    private CancellationTokenSource? refreshCts;
 
     private ExternalDeckImportService ImportService =>
         service ??= Services.GetService<ExternalDeckImportService>() ?? ExternalDeckImportService.CreateDefault();
@@ -77,6 +78,32 @@
 
     private DeckProviderDescriptor SelectedDescriptor =>
         Providers.First(provider => provider.Kind == selectedProvider);
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (ImportService.ProxyOrigin is null)
+        {
+            return;
+        }
+
+        using var cts = new CancellationTokenSource();
+        refreshCts = cts;
+        try
+        {
+            await ImportService.RefreshProxyAvailabilityAsync(cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        finally
+        {
+            if (ReferenceEquals(refreshCts, cts))
+            {
+                refreshCts = null;
+            }
+        }
+    }
 
     private void ClearPreview()
     {
@@ -178,9 +205,17 @@
         }
     }
 
+    private void CancelAvailabilityRefresh()
+    {
+        var active = refreshCts;
+        refreshCts = null;
+        active?.Cancel();
+    }
+
     public void Dispose()
     {
         requestVersion++;
         CancelActiveFetch();
+        CancelAvailabilityRefresh();
     }
 }

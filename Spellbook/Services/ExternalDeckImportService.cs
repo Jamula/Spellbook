@@ -95,36 +95,54 @@ public sealed class ExternalDeckImportService
     public ExternalDeckImportService(
         IDeckProviderTransport transport,
         IEnumerable<IDeckProviderAdapter> adapters,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        Uri? proxyOrigin = null)
     {
         this.transport = transport;
         this.adapters = adapters.ToDictionary(adapter => adapter.Provider);
         clock = timeProvider ?? TimeProvider.System;
+        ProxyOrigin = PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(proxyOrigin) ? proxyOrigin : null;
     }
+
+    public Uri? ProxyOrigin { get; }
 
     public static ExternalDeckImportService CreateDefault(HttpClient? httpClient = null) =>
         new(new HttpDeckProviderTransport(httpClient ?? FallbackHttpClient), []);
 
     public static ExternalDeckImportService CreateWithPagesProxy(
         HttpClient? httpClient,
-        Uri proxyOrigin,
+        Uri? proxyOrigin,
         IEnumerable<DeckProviderKind>? enabledProviders = null,
         TimeProvider? timeProvider = null)
     {
+        var transport = new HttpDeckProviderTransport(httpClient ?? FallbackHttpClient, timeProvider);
+        if (!PagesProxyDeckProviderAdapter.IsSafeProxyOrigin(proxyOrigin))
+        {
+            return new ExternalDeckImportService(transport, [], timeProvider);
+        }
+
+        var safeOrigin = proxyOrigin!;
         var enabledSet = enabledProviders is null
             ? new HashSet<DeckProviderKind>()
             : new HashSet<DeckProviderKind>(enabledProviders);
         var proxyAdapters = DeckProviderUrlParser.DefaultProviders
             .Select(descriptor => (IDeckProviderAdapter)new PagesProxyDeckProviderAdapter(
                 descriptor.Kind,
-                proxyOrigin,
+                safeOrigin,
                 enabledSet.Contains(descriptor.Kind)))
             .ToArray();
         return new ExternalDeckImportService(
-            new HttpDeckProviderTransport(httpClient ?? FallbackHttpClient, timeProvider),
+            transport,
             proxyAdapters,
-            timeProvider);
+            timeProvider,
+            safeOrigin);
     }
+
+    public Task<IReadOnlySet<DeckProviderKind>> RefreshProxyAvailabilityAsync(
+        CancellationToken cancellationToken = default) =>
+        ProxyOrigin is null
+            ? Task.FromResult<IReadOnlySet<DeckProviderKind>>(new HashSet<DeckProviderKind>())
+            : RefreshProxyAvailabilityAsync(ProxyOrigin, cancellationToken);
 
     public async Task<IReadOnlySet<DeckProviderKind>> RefreshProxyAvailabilityAsync(
         Uri proxyOrigin,
