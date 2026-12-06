@@ -1,5 +1,6 @@
 @page "/settings"
 @inject DeckStore Store
+@inject IServiceProvider Services
 @using Microsoft.AspNetCore.Components.Forms
 @using Microsoft.JSInterop
 @using Spellbook.Models
@@ -36,6 +37,7 @@
     </section>
 }
 <Spellbook.Layout.ThemePicker />
+<Spellbook.Layout.AccountControls />
 <Spellbook.Layout.PrivacyControls />
 
 @code {
@@ -59,7 +61,8 @@
     {
         try
         {
-            await Store.ExportAsync(decks);
+            var account = Services.GetService(typeof(AccountSessionBoundary)) as AccountSessionBoundary;
+            await Store.ExportAsync(decks, account?.BackupUserIdentifier);
             message = "JSON backup downloaded. Store it somewhere safe.";
         }
         catch (JSException) { message = "Could not download the backup. Try your browser's download controls."; }

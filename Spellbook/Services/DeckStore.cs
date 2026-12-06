@@ -36,10 +36,10 @@ public sealed class DeckStore(IJSRuntime js)
     public Task SaveAsync(List<Deck> decks) =>
         js.InvokeVoidAsync("spellbookStorage.set", Key, JsonSerializer.Serialize(decks, Options)).AsTask();
 
-    public Task ExportAsync(List<Deck> decks) =>
+    public Task ExportAsync(List<Deck> decks, string? userIdentifier = null) =>
         js.InvokeVoidAsync(
             "spellbookStorage.download",
-            DeckBackupFileName.Create(null, DeckBackupFileName.CurrentAppVersion(), DateTime.Now),
+            DeckBackupFileName.Create(userIdentifier, DeckBackupFileName.CurrentAppVersion(), DateTime.Now),
             JsonSerializer.Serialize(decks, Options)).AsTask();
 
     public List<Deck> ParseImport(string json)

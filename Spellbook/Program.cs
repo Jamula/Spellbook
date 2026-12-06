@@ -8,4 +8,6 @@ builder.RootComponents.Add<App>("#app");
 builder.RootComponents.Add<HeadOutlet>("head::after");
 builder.Services.AddScoped(_ => new HttpClient { BaseAddress = new Uri(builder.HostEnvironment.BaseAddress) });
 builder.Services.AddScoped<DeckStore>();
+builder.Services.AddScoped<IPkceAuthRequestStore, BrowserPkceAuthRequestStore>();
+builder.Services.AddScoped<AccountSessionBoundary>();
 await builder.Build().RunAsync();

@@ -1,5 +1,5 @@
 # Account and private deck storage contract (draft)
-Tracking #29, #30, #37. Guest use remains the default. No vendor selected, provisioned, or authorized by this document.
+Tracking #29, #30, #37. Guest use remains the default. No vendor selected, provisioned, or authorized by this document. See [authentication-lifecycle.md](authentication-lifecycle.md) for the #29 free-tier OIDC provider evaluation, implemented client/server security boundaries, personal data inventory, and owner approval checklist.
 
 ## Authentication boundary
 - Use managed OIDC authorization code + PKCE with state/nonce, exact redirect origins and a supported client library. No client secret in WASM.
