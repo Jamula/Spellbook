@@ -9,13 +9,14 @@ public sealed class AccountSessionBoundary
     private const string ExpiredMessage = "Your session expired. Sign in again to access account features; local decks remain untouched.";
     private const string SignedOutMessage = "Signed out. Private account state was cleared; local guest decks were not deleted.";
 
-    private readonly OidcClientConfiguration? configuration;
+    private OidcClientConfiguration? configuration;
     private readonly TimeProvider timeProvider;
     private readonly Action? onPrivateStateCleared;
     private readonly IPkceAuthRequestStore? transactionStore;
 
     private AuthSessionState state = new(AccountSessionStatus.Guest, null, null, GuestDefaultMessage);
     private PkceAuthRequest? pendingRequest;
+    private string? accessToken;
     private ITimer? expiryTimer;
     private bool pendingPrivateCleanup;
     private bool pendingTransactionCleanup;
@@ -25,9 +26,11 @@ public sealed class AccountSessionBoundary
         OidcClientConfiguration? configuration = null,
         TimeProvider? timeProvider = null,
         Action? onPrivateStateCleared = null,
-        IPkceAuthRequestStore? transactionStore = null)
+        IPkceAuthRequestStore? transactionStore = null,
+        bool storageEnabled = false)
     {
         this.configuration = configuration;
+        IsStorageEnabled = configuration is not null && storageEnabled;
         this.timeProvider = timeProvider ?? TimeProvider.System;
         this.onPrivateStateCleared = onPrivateStateCleared;
         this.transactionStore = transactionStore;
@@ -36,6 +39,61 @@ public sealed class AccountSessionBoundary
     public event Action? SessionChanged;
 
     public bool IsSignInConfigured => configuration is not null;
+
+    public bool IsStorageEnabled { get; private set; }
+
+    public OidcClientConfiguration? Configuration => configuration;
+
+    public void ApplyRuntimeConfig(RuntimeAuthConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        var nextConfig = config.Enabled ? config.OidcConfiguration : null;
+        var nextStorage = nextConfig is not null && config.StorageEnabled;
+        if (Equals(configuration, nextConfig) && IsStorageEnabled == nextStorage)
+            return;
+
+        var configChanged = !Equals(configuration, nextConfig);
+        var replacingEstablishedOrDisabling =
+            nextConfig is null || (configuration is not null && configChanged);
+
+        configuration = nextConfig;
+        IsStorageEnabled = nextStorage;
+
+        if (replacingEstablishedOrDisabling)
+        {
+            sessionGeneration++;
+            pendingRequest = null;
+            if (transactionStore is not null)
+                pendingTransactionCleanup = true;
+            StopExpiryTimer();
+            if (state.Status == AccountSessionStatus.Authenticated || accessToken is not null)
+            {
+                state = new AuthSessionState(
+                    AccountSessionStatus.Guest,
+                    null,
+                    null,
+                    nextConfig is null ? UnconfiguredMessage : GuestDefaultMessage);
+                TryClearPrivateState();
+            }
+        }
+
+        NotifySessionChanged();
+    }
+
+    public string? GetAccessToken()
+    {
+        var current = GetSession();
+        return current.Status == AccountSessionStatus.Authenticated ? accessToken : null;
+    }
+
+    public Uri? BuildLogoutUri()
+    {
+        if (configuration is null)
+            return null;
+
+        var query = $"client_id={Uri.EscapeDataString(configuration.ClientId)}&returnTo={Uri.EscapeDataString(configuration.PostLogoutRedirectUri.AbsoluteUri)}";
+        return new Uri($"{configuration.Authority}/v2/logout?{query}", UriKind.Absolute);
+    }
 
     public Exception? LastCleanupError { get; private set; }
 
@@ -123,7 +181,8 @@ public sealed class AccountSessionBoundary
     public AuthSessionState CompleteSignIn(
         AccountIdentity identity,
         DateTimeOffset expiresAtUtc,
-        long? signInAttemptGeneration = null)
+        long? signInAttemptGeneration = null,
+        string? accessToken = null)
     {
         ArgumentNullException.ThrowIfNull(identity);
         GetSession();
@@ -152,6 +211,7 @@ public sealed class AccountSessionBoundary
 
         sessionGeneration++;
         pendingRequest = null;
+        this.accessToken = string.IsNullOrWhiteSpace(accessToken) ? null : accessToken.Trim();
         state = new AuthSessionState(
             AccountSessionStatus.Authenticated,
             identity,
@@ -254,6 +314,7 @@ public sealed class AccountSessionBoundary
 
     private bool TryClearPrivateState()
     {
+        accessToken = null;
         pendingPrivateCleanup = true;
         try
         {

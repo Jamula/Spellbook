@@ -145,7 +145,13 @@ public enum MigrationAction
     KeepCloud
 }
 
-public sealed record MigrationDeckDecision(Guid LocalDeckId, MigrationAction Action, string? CopyName = null, int? ItemIndex = null);
+public sealed record MigrationDeckDecision(
+    Guid LocalDeckId,
+    MigrationAction Action,
+    string? CopyName = null,
+    int? ItemIndex = null,
+    Guid? TargetCloudDeckId = null,
+    long? ExpectedCloudRevision = null);
 
 public sealed record MigrationPlanItem(
     Deck LocalDeck,
@@ -161,7 +167,8 @@ public sealed record MigrationPreview(
     int NewCount,
     int IdenticalCount,
     int IdConflictCount,
-    int NameCollisionCount);
+    int NameCollisionCount,
+    IReadOnlyList<StoredDeckEnvelope>? CloudDecks = null);
 
 public sealed record MigrationResult(
     bool Succeeded,

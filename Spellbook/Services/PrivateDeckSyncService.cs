@@ -169,7 +169,8 @@ public sealed class PrivateDeckSyncService(
         IReadOnlyList<Deck> reviewedLocalSnapshot,
         string localSnapshotHash,
         string cloudSnapshotHash,
-        IReadOnlyList<MigrationPlanItem> immutableItems)
+        IReadOnlyList<MigrationPlanItem> immutableItems,
+        IReadOnlyDictionary<Guid, StoredDeckEnvelope> reviewedCloudById)
     {
         public string Id { get; } = Guid.NewGuid().ToString("N");
         public object Service { get; } = service;
@@ -179,6 +180,7 @@ public sealed class PrivateDeckSyncService(
         public string LocalSnapshotHash { get; } = localSnapshotHash;
         public string CloudSnapshotHash { get; } = cloudSnapshotHash;
         public IReadOnlyList<MigrationPlanItem> ImmutableItems { get; } = immutableItems;
+        public IReadOnlyDictionary<Guid, StoredDeckEnvelope> ReviewedCloudById { get; } = reviewedCloudById;
         public bool ExecutionStarted { get; set; }
     }
 
@@ -705,7 +707,15 @@ public sealed class PrivateDeckSyncService(
             immutableItems.Add(ClonePlanItem(item));
         }
 
-        var preview = new MigrationPreview(owner.OwnerId, items, newCount, identicalCount, idConflictCount, nameCollisionCount);
+        var reviewedCloudSnapshot = cloudDecks.Select(DeckValidation.CloneEnvelope).ToList();
+        var preview = new MigrationPreview(
+            owner.OwnerId,
+            items,
+            newCount,
+            identicalCount,
+            idConflictCount,
+            nameCollisionCount,
+            reviewedCloudSnapshot);
         PreviewIdentities.Add(preview, new PreviewIdentity(
             _instanceIdentity,
             generation,
@@ -713,7 +723,8 @@ public sealed class PrivateDeckSyncService(
             reviewedLocalSnapshot,
             LocalSnapshotHash(reviewedLocalSnapshot),
             CloudSnapshotHash(cloudDecks),
-            immutableItems));
+            immutableItems,
+            cloudDecks.ToDictionary(d => d.DeckId, DeckValidation.CloneEnvelope)));
         return preview;
     }
 
@@ -793,7 +804,8 @@ public sealed class PrivateDeckSyncService(
                 ? chosen
                 : new MigrationDeckDecision(item.LocalDeck.Id, item.RecommendedAction, ItemIndex: index);
 
-            var idempotencyKey = $"migrate-{previewIdentity.Id}-{index}-{decision.Action}-{PayloadHash(item.LocalDeck, decision.CopyName, item.MatchingCloudById?.Revision)}";
+            var targetCloudDeck = ResolveUpdateTarget(item, decision, previewIdentity.ReviewedCloudById);
+            var idempotencyKey = $"migrate-{previewIdentity.Id}-{index}-{decision.Action}-{PayloadHash(item.LocalDeck, decision.CopyName, targetCloudDeck?.Revision, targetCloudDeck?.DeckId)}";
 
             switch (decision.Action)
             {
@@ -813,15 +825,15 @@ public sealed class PrivateDeckSyncService(
 
                 case MigrationAction.UpdateCloud:
                 {
-                    if (item.MatchingCloudById is null)
+                    if (targetCloudDeck is null)
                     {
-                        errors.Add($"Cannot update cloud deck for '{item.LocalDeck.Name}' without a matching cloud deck ID.");
+                        errors.Add($"Cannot update cloud deck for '{item.LocalDeck.Name}' without a matching or selected cloud deck target.");
                         break;
                     }
 
                     var write = await SaveCloudDeckAsync(
-                        item.MatchingCloudById.DeckId,
-                        item.MatchingCloudById.Revision,
+                        targetCloudDeck.DeckId,
+                        targetCloudDeck.Revision,
                         item.LocalDeck,
                         idempotencyKey,
                         cancellationToken);
@@ -867,15 +879,65 @@ public sealed class PrivateDeckSyncService(
             throw new InvalidDataException("Invalid account export owner or schema.");
         export = export with { Decks = export.Decks.Select(d => NormalizeOwnedEnvelope(d, owner)).ToList() };
 
-        // Stream bounded restorable JSON chunks (<= 2 MB and <= 500 decks each) without serializing the full account
-        // or retaining prior chunks in memory, placing the part prefix before the truncatable display handle.
-        var baseHandle = owner.DisplayHandle ?? "account";
-        var chunk = new StringBuilder("[");
-        var chunkBytes = 1;
-        var chunkCount = 0;
-        var partNumber = 0;
+        await ExportChunkedDecksAsync(owner, generation, export.Decks, cancellationToken);
+        return export;
+    }
 
-        foreach (var envelope in export.Decks)
+    public async Task<AccountExportSummary> ExportAccountDataStreamingAsync(CancellationToken cancellationToken = default)
+    {
+        var owner = ActiveOwner ?? throw new UnauthorizedAccessException("Sign in to export account decks.");
+        var generation = _generation;
+        if (repository is not IStreamingPrivateDeckExporter streamingExporter)
+        {
+            var export = await ExportAccountDataAsync(cancellationToken);
+            return new AccountExportSummary(export.SchemaVersion, export.ExportedUtc, export.OwnerId, export.Decks.Count);
+        }
+
+        // Stream bounded restorable JSON chunks (<= 2 MB and <= 500 decks each) directly as decks arrive
+        // without materializing the full account in memory.
+        var writer = new ChunkedExportWriter(this, localStore, owner, generation);
+        var summary = await streamingExporter.StreamExportAsync(
+            owner,
+            async (envelope, ct) =>
+            {
+                EnsureCurrent(owner, generation);
+                await writer.AddAsync(NormalizeOwnedEnvelope(envelope, owner), ct);
+            },
+            cancellationToken);
+        EnsureCurrent(owner, generation);
+        if (!string.Equals(summary.OwnerId, owner.OwnerId, StringComparison.Ordinal) ||
+            summary.SchemaVersion != PrivateStorageLimits.CurrentSchemaVersion)
+            throw new InvalidDataException("Invalid account export owner or schema.");
+
+        await writer.CompleteAsync(cancellationToken);
+        return summary;
+    }
+
+    private async Task ExportChunkedDecksAsync(
+        VerifiedOwnerContext owner,
+        long generation,
+        IReadOnlyList<StoredDeckEnvelope> decks,
+        CancellationToken cancellationToken)
+    {
+        var writer = new ChunkedExportWriter(this, localStore, owner, generation);
+        foreach (var envelope in decks)
+            await writer.AddAsync(envelope, cancellationToken);
+        await writer.CompleteAsync(cancellationToken);
+    }
+
+    private sealed class ChunkedExportWriter(
+        PrivateDeckSyncService sync,
+        ILocalDeckBackingStore localStore,
+        VerifiedOwnerContext owner,
+        long generation)
+    {
+        private readonly string baseHandle = owner.DisplayHandle ?? "account";
+        private readonly StringBuilder chunk = new("[");
+        private int chunkBytes = 1;
+        private int chunkCount;
+        private int partNumber;
+
+        public async ValueTask AddAsync(StoredDeckEnvelope envelope, CancellationToken cancellationToken)
         {
             var deckJson = JsonSerializer.Serialize(envelope.Deck, ExportOptions);
             var deckBytes = Encoding.UTF8.GetByteCount(deckJson);
@@ -885,7 +947,7 @@ public sealed class PrivateDeckSyncService(
                 var chunkJson = chunk.ToString();
                 EnsureRestorableBackup(chunkJson, chunkCount);
                 await localStore.ExportRecoveryBackupAsync($"part-{++partNumber}-{baseHandle}", chunkJson, cancellationToken);
-                EnsureCurrent(owner, generation);
+                sync.EnsureCurrent(owner, generation);
                 chunk.Clear();
                 chunk.Append('[');
                 chunkBytes = 1;
@@ -899,14 +961,15 @@ public sealed class PrivateDeckSyncService(
             chunkCount++;
         }
 
-        chunk.Append(chunkCount == 0 ? "]" : "\n]");
-        var finalJson = chunk.ToString();
-        EnsureRestorableBackup(finalJson, chunkCount);
-        var finalHandle = partNumber == 0 ? baseHandle : $"part-{++partNumber}-{baseHandle}";
-        await localStore.ExportRecoveryBackupAsync(finalHandle, finalJson, cancellationToken);
-        EnsureCurrent(owner, generation);
-
-        return export;
+        public async ValueTask CompleteAsync(CancellationToken cancellationToken)
+        {
+            chunk.Append(chunkCount == 0 ? "]" : "\n]");
+            var finalJson = chunk.ToString();
+            EnsureRestorableBackup(finalJson, chunkCount);
+            var finalHandle = partNumber == 0 ? baseHandle : $"part-{++partNumber}-{baseHandle}";
+            await localStore.ExportRecoveryBackupAsync(finalHandle, finalJson, cancellationToken);
+            sync.EnsureCurrent(owner, generation);
+        }
     }
 
     public async Task<AccountDeletionResult> DeleteAccountDataAsync(bool userConfirmed, CancellationToken cancellationToken = default)
@@ -1337,8 +1400,25 @@ public sealed class PrivateDeckSyncService(
 
     private static RecoveryDraft CloneDraft(RecoveryDraft draft) => draft with { Deck = DeckValidation.CloneDeck(draft.Deck) };
 
-    private static string PayloadHash(Deck deck, string? copyName = null, long? revision = null) =>
-        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { deck, copyName, revision }, ExportOptions)))[..32];
+    private static StoredDeckEnvelope? ResolveUpdateTarget(
+        MigrationPlanItem item,
+        MigrationDeckDecision decision,
+        IReadOnlyDictionary<Guid, StoredDeckEnvelope> reviewedCloudById)
+    {
+        if (decision.TargetCloudDeckId is Guid explicitTargetId)
+        {
+            if (!reviewedCloudById.TryGetValue(explicitTargetId, out var target))
+                return null;
+            if (decision.ExpectedCloudRevision is long expectedRev && target.Revision != expectedRev)
+                return null;
+            return target;
+        }
+
+        return item.MatchingCloudById;
+    }
+
+    private static string PayloadHash(Deck deck, string? copyName = null, long? revision = null, Guid? targetDeckId = null) =>
+        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { deck, copyName, revision, targetDeckId }, ExportOptions)))[..32];
 
     private static void EnsureRestorableBackup(string json, int count)
     {

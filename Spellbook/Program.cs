@@ -10,7 +10,34 @@ builder.Services.AddScoped(_ => new HttpClient { BaseAddress = new Uri(builder.H
 builder.Services.AddScoped<DeckStore>();
 builder.Services.AddScoped(sp => ExternalDeckImportService.CreateDefault(sp.GetRequiredService<HttpClient>()));
 builder.Services.AddScoped<IPkceAuthRequestStore, BrowserPkceAuthRequestStore>();
-builder.Services.AddScoped<AccountSessionBoundary>();
+builder.Services.AddScoped<AuthConfigClient>(sp => new AuthConfigClient(sp.GetRequiredService<HttpClient>()));
+builder.Services.AddScoped<OidcTokenClient>(sp => new OidcTokenClient(sp.GetRequiredService<HttpClient>()));
+builder.Services.AddScoped<AccountSessionBoundary>(sp =>
+    new AccountSessionBoundary(
+        configuration: null,
+        timeProvider: null,
+        onPrivateStateCleared: null,
+        transactionStore: sp.GetRequiredService<IPkceAuthRequestStore>()));
+builder.Services.AddScoped<ILocalDeckBackingStore, DeckStoreLocalBackingStore>();
+builder.Services.AddScoped<IPrivateDeckRepository, HttpPrivateDeckRepository>();
+builder.Services.AddScoped<PrivateDeckSyncService>(sp =>
+{
+    var sync = new PrivateDeckSyncService(
+        sp.GetRequiredService<IPrivateDeckRepository>(),
+        sp.GetRequiredService<ILocalDeckBackingStore>());
+    var boundary = sp.GetRequiredService<AccountSessionBoundary>();
+    boundary.SessionChanged += () =>
+    {
+        var session = boundary.GetSession();
+        if (session.Status != AccountSessionStatus.Authenticated ||
+            session.Identity is null ||
+            (sync.ActiveOwner is not null && !string.Equals(sync.ActiveOwner.OwnerId, session.Identity.AccountKey, StringComparison.Ordinal)))
+        {
+            sync.SignOut();
+        }
+    };
+    return sync;
+});
 var ga4MeasurementId = builder.Configuration["Analytics:Ga4MeasurementId"];
 var enhancedMeasurementDisabled = bool.TryParse(
     builder.Configuration["Analytics:EnhancedMeasurementDisabledConfirmed"],

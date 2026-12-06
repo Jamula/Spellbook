@@ -48,6 +48,20 @@ public interface IPrivateDeckRepository
         CancellationToken cancellationToken = default);
 }
 
+public sealed record AccountExportSummary(
+    int SchemaVersion,
+    DateTimeOffset ExportedUtc,
+    string OwnerId,
+    int DeckCount);
+
+public interface IStreamingPrivateDeckExporter
+{
+    Task<AccountExportSummary> StreamExportAsync(
+        VerifiedOwnerContext? owner,
+        Func<StoredDeckEnvelope, CancellationToken, ValueTask> onDeck,
+        CancellationToken cancellationToken = default);
+}
+
 public interface ILocalDeckBackingStore
 {
     Task<List<Deck>> LoadDecksAsync(CancellationToken cancellationToken = default);
