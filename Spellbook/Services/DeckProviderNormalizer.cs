@@ -40,7 +40,7 @@ public static class DeckProviderNormalizer
             throw new InvalidDataException("Imported deck name must be 1–160 characters without control characters.");
         }
 
-        var warnings = new HashSet<string>();
+        var warnings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var providedFormat = string.IsNullOrWhiteSpace(payload.Format) ? null : payload.Format.Trim();
         if (providedFormat is { Length: > 80 } || providedFormat?.Any(char.IsControl) is true)
         {
@@ -59,7 +59,7 @@ public static class DeckProviderNormalizer
         else
         {
             format = "Other";
-            warnings.Add($"Provider format '{providedFormat}' is not supported by Spellbook and was saved as Other; review the format before saving.");
+            warnings.Add($"Provider format '{providedFormat}' is not supported by Spellbook and was mapped to Other; review the format before saving.");
         }
 
         var deck = new Deck { Name = trimmedName, Format = format };
@@ -230,16 +230,18 @@ public static class DeckProviderNormalizer
             {
                 recognized.Add(zone);
             }
+            else if (isSection)
+            {
+                if (trimmed.Length > 80 || trimmed.Any(char.IsControl))
+                {
+                    throw new InvalidDataException($"Card '{entry.Name.Trim()}' has an invalid section value.");
+                }
+
+                unsupportedSection = trimmed;
+            }
             else
             {
-                if (isSection)
-                {
-                    unsupportedSection = trimmed;
-                }
-                else
-                {
-                    sawUnsupported = true;
-                }
+                sawUnsupported = true;
             }
         }
 

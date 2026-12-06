@@ -1,3 +1,4 @@
+@implements IDisposable
 @using Microsoft.Extensions.DependencyInjection
 @using Microsoft.JSInterop
 @using Spellbook.Models
@@ -65,7 +66,8 @@
     private bool fetching;
     private bool confirmed;
     private DeckListImport? preview;
-    private long previewGeneration;
+    private long requestVersion;
+    private CancellationTokenSource? fetchCts;
 
     private ExternalDeckImportService ImportService =>
         service ??= Services.GetService<ExternalDeckImportService>() ?? ExternalDeckImportService.CreateDefault();
@@ -77,24 +79,36 @@
 
     private void ClearPreview()
     {
-        previewGeneration++;
+        requestVersion++;
+        CancelActiveFetch();
+        fetching = false;
         preview = null;
         confirmed = false;
         message = "";
     }
 
+    private void CancelActiveFetch()
+    {
+        var active = fetchCts;
+        fetchCts = null;
+        active?.Cancel();
+    }
+
     private async Task FetchPreviewAsync()
     {
         ClearPreview();
-        var requestGeneration = previewGeneration;
+        var version = requestVersion;
+        using var cts = new CancellationTokenSource();
+        fetchCts = cts;
         fetching = true;
         try
         {
             var result = await ImportService.FetchPreviewAsync(
                 selectedProvider,
                 deckReference,
-                deckNameOverride);
-            if (requestGeneration != previewGeneration)
+                deckNameOverride,
+                cts.Token);
+            if (version != requestVersion)
             {
                 return;
             }
@@ -108,9 +122,17 @@
                 message = result.ErrorMessage!;
             }
         }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
         finally
         {
-            fetching = false;
+            if (version == requestVersion)
+            {
+                fetchCts = null;
+                fetching = false;
+            }
         }
     }
 
@@ -136,5 +158,11 @@
         deckReference = "";
         deckNameOverride = "";
         message = "Service deck imported as a new deck.";
+    }
+
+    public void Dispose()
+    {
+        requestVersion++;
+        CancelActiveFetch();
     }
 }

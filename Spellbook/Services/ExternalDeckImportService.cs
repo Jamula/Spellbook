@@ -85,6 +85,7 @@ public sealed class ExternalDeckImportService
     public const int MaxResponseBytes = 2_000_000;
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(10);
     public static readonly TimeSpan DefaultRateLimitCooldown = TimeSpan.FromSeconds(30);
+    private static readonly HttpClient FallbackHttpClient = new();
     private readonly IDeckProviderTransport transport;
     private readonly Dictionary<DeckProviderKind, IDeckProviderAdapter> adapters;
     private readonly Dictionary<DeckProviderKind, (DateTimeOffset StartedAt, TimeSpan Duration)> rateLimitCooldowns = new();
@@ -101,7 +102,7 @@ public sealed class ExternalDeckImportService
     }
 
     public static ExternalDeckImportService CreateDefault(HttpClient? httpClient = null) =>
-        new(new HttpDeckProviderTransport(httpClient ?? new HttpClient()), []);
+        new(new HttpDeckProviderTransport(httpClient ?? FallbackHttpClient), []);
 
     public IReadOnlyList<DeckProviderDescriptor> GetProviders() =>
         DeckProviderUrlParser.DefaultProviders

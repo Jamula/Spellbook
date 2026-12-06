@@ -196,30 +196,24 @@ public sealed class ExternalDeckImportTests
     {
         var clock = new FakeTimeProvider(new DateTimeOffset(2026, 12, 5, 12, 0, 0, TimeSpan.Zero));
         HttpRequestMessage? captured = null;
-        var handler = new StubHttpMessageHandler((request, _) =>
+        using var handler = new StubHttpMessageHandler((request, _) =>
         {
             captured = request;
             return request.RequestUri!.AbsolutePath switch
             {
-                "/ok" => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent("{\"ok\":true}", Encoding.UTF8, "application/json")
-                }),
-                "/redirect" => Task.FromResult(CreateRedirectResponse("https://evil.example/steal")),
-                "/rate-delta" => Task.FromResult(CreateRateLimitedResponse(deltaSeconds: 12)),
-                "/rate-zero" => Task.FromResult(CreateRateLimitedResponse(deltaSeconds: 0)),
-                "/rate-date" => Task.FromResult(CreateRateLimitedResponse(date: clock.GetUtcNow().AddSeconds(45))),
-                "/rate-past-date" => Task.FromResult(CreateRateLimitedResponse(date: clock.GetUtcNow().AddSeconds(-5))),
-                "/rate-stalled" => Task.FromResult(CreateRateLimitedResponseWithUnreadableBody()),
-                "/large" => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent(new string('x', 200), Encoding.UTF8, "application/json")
-                }),
-                _ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound))
+                "/ok" => CreateJsonResponse("{\"ok\":true}"),
+                "/redirect" => CreateRedirectResponse("https://evil.example/steal"),
+                "/rate-delta" => CreateRateLimitedResponse(deltaSeconds: 12),
+                "/rate-zero" => CreateRateLimitedResponse(deltaSeconds: 0),
+                "/rate-date" => CreateRateLimitedResponse(date: clock.GetUtcNow().AddSeconds(45)),
+                "/rate-past-date" => CreateRateLimitedResponse(date: clock.GetUtcNow().AddSeconds(-5)),
+                "/rate-stalled" => CreateRateLimitedResponseWithUnreadableBody(),
+                "/large" => CreateJsonResponse(new string('x', 200)),
+                _ => CreateStatusResponse(HttpStatusCode.NotFound)
             };
         });
 
-        using var client = new HttpClient(handler);
+        using var client = new HttpClient(handler, disposeHandler: false);
         var transport = new HttpDeckProviderTransport(client, clock);
 
         var ok = await transport.GetAsync(new Uri("https://api.example.com/ok"), 1024, TimeSpan.FromSeconds(5), CancellationToken.None);
@@ -257,6 +251,10 @@ public sealed class ExternalDeckImportTests
         var large = await transport.GetAsync(new Uri("https://api.example.com/large"), 100, TimeSpan.FromSeconds(5), CancellationToken.None);
         TestChecks.IsTrue(large.Truncated);
         TestChecks.IsNull(large.Body);
+
+        var missing = await transport.GetAsync(new Uri("https://api.example.com/missing"), 1024, TimeSpan.FromSeconds(5), CancellationToken.None);
+        TestChecks.AreEqual(404, missing.StatusCode);
+        TestChecks.IsNull(missing.Body);
     }
 
     [TestMethod]
@@ -274,6 +272,8 @@ public sealed class ExternalDeckImportTests
         TestChecks.AreEqual(3, providers.Count);
         TestChecks.All(providers, provider => TestChecks.IsFalse(provider.IsDirectImportAvailable));
         TestChecks.AreEqual(3, ExternalDeckImportService.CreateDefault().GetProviders().Count);
+        using var explicitClient = new HttpClient();
+        TestChecks.AreEqual(3, ExternalDeckImportService.CreateDefault(explicitClient).GetProviders().Count);
 
         var moxfield = await service.FetchPreviewAsync(DeckProviderKind.Moxfield, "https://moxfield.com/decks/AbCdEf_12345");
         var archidekt = await service.FetchPreviewAsync(DeckProviderKind.Archidekt, "https://archidekt.com/decks/123456");
@@ -526,6 +526,15 @@ public sealed class ExternalDeckImportTests
         where T : IComponent =>
         component.FindAll("button").Single(b => b.TextContent == text);
 
+    private static HttpResponseMessage CreateJsonResponse(string json) =>
+        new(HttpStatusCode.OK)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        };
+
+    private static HttpResponseMessage CreateStatusResponse(HttpStatusCode statusCode) =>
+        new(statusCode);
+
     private static HttpResponseMessage CreateRedirectResponse(string location)
     {
         var response = new HttpResponseMessage(HttpStatusCode.Found);
@@ -555,11 +564,32 @@ public sealed class ExternalDeckImportTests
             ValueTask.FromException<int>(new InvalidOperationException("The response body must not be read."));
     }
 
-    private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)
+    private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, HttpResponseMessage> handler)
         : HttpMessageHandler
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            handler(request, cancellationToken);
+        private readonly List<HttpResponseMessage> responses = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var response = handler(request, cancellationToken);
+            responses.Add(response);
+            return Task.FromResult(response);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                foreach (var response in responses)
+                {
+                    response.Dispose();
+                }
+
+                responses.Clear();
+            }
+
+            base.Dispose(disposing);
+        }
     }
 
     private sealed class StubTransport(Func<Uri, CancellationToken, Task<DeckProviderHttpResponse>> handler)
