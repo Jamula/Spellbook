@@ -1,4 +1,5 @@
 @inject IServiceProvider Services
+@inject NavigationManager Navigation
 @using Spellbook.Services
 @implements IDisposable
 
@@ -20,7 +21,14 @@
     else
     {
         <p>Spellbook runs in <strong>guest mode</strong> by default. You do not need an account to create, edit, or export decks.</p>
-        <p>Optional account sign-in uses managed OIDC Authorization Code + PKCE (no client secrets, no custom password store) and is disabled until an identity provider is approved and configured.</p>
+        @if (Boundary.IsSignInConfigured)
+        {
+            <p>Optional account sign-in uses managed OIDC Authorization Code + PKCE (no client secrets, no custom password store). Local decks are never uploaded automatically without your explicit confirmation.</p>
+        }
+        else
+        {
+            <p>Optional account sign-in uses managed OIDC Authorization Code + PKCE (no client secrets, no custom password store) and is disabled until an identity provider is approved and configured.</p>
+        }
         <button type="button" disabled="@(!Boundary.IsSignInConfigured)" @onclick="StartSignIn">
             @(Boundary.IsSignInConfigured ? "Sign in" : "Sign in (unavailable)")
         </button>
@@ -54,18 +62,37 @@
         subscribedBoundary.SessionChanged += OnSessionChanged;
     }
 
+    protected override async Task OnInitializedAsync()
+    {
+        if (Session is null &&
+            Services.GetService(typeof(AuthConfigClient)) is AuthConfigClient configClient)
+        {
+            await configClient.EnsureLoadedAsync(Boundary);
+        }
+    }
+
     private async Task StartSignIn()
     {
         var request = await Boundary.BeginSignInAsync("/settings");
-        if (request is not null && OnSignInRequested.HasDelegate)
+        if (request is null)
+            return;
+
+        if (OnSignInRequested.HasDelegate)
             await OnSignInRequested.InvokeAsync(request);
+        else
+            Navigation.NavigateTo(request.AuthorizationUri.AbsoluteUri, forceLoad: true);
     }
 
     private async Task SignOut()
     {
+        var logoutUri = Boundary.BuildLogoutUri();
         var returnPath = await Boundary.SignOutAsync("/settings");
         if (OnSignedOut.HasDelegate)
             await OnSignedOut.InvokeAsync(returnPath);
+        else if (logoutUri is not null)
+            Navigation.NavigateTo(logoutUri.AbsoluteUri, forceLoad: true);
+        else
+            Navigation.NavigateTo(returnPath);
     }
 
     private void OnSessionChanged() => _ = InvokeAsync(StateHasChanged);

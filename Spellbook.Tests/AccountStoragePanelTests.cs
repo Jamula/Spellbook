@@ -1,0 +1,320 @@
+using Bunit;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.JSInterop;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Spellbook.Components;
+using Spellbook.Models;
+using Spellbook.Pages;
+using Spellbook.Services;
+
+namespace Spellbook.Tests;
+
+[TestClass]
+public sealed class AccountStoragePanelTests
+{
+    private static readonly DateTimeOffset BaseTime = DateTimeOffset.Parse("2026-12-06T12:00:00Z");
+
+    private static OidcClientConfiguration CreateConfig() =>
+        OidcClientConfiguration.Create(
+            "https://spellbook-test.us.auth0.com",
+            "spellbook-spa",
+            "https://spellbook-ag4.pages.dev/authentication/login-callback",
+            "https://spellbook-ag4.pages.dev/settings",
+            "openid profile",
+            audience: "https://spellbook-ag4.pages.dev/api");
+
+    private static AccountIdentity CreateAlice() =>
+        AccountIdentity.Create("https://spellbook-test.us.auth0.com/", "auth0|alice", "Alice");
+
+    private static Deck CreateDeck(string name, Guid? id = null) => new()
+    {
+        Id = id ?? Guid.NewGuid(),
+        Name = name,
+        Format = "Commander",
+        UpdatedUtc = BaseTime,
+        Cards = [new DeckCard { Name = "Sol Ring", Quantity = 1, Section = "Main" }]
+    };
+
+    [TestMethod]
+    public void PanelIsHiddenForGuestsAndWhenStorageIsDisabled()
+    {
+        using var context = new BunitContext();
+        var repo = new InMemoryPrivateDeckRepository(new FixedTimeProvider(BaseTime));
+        var local = new FakeLocalBackingStore();
+        var sync = new PrivateDeckSyncService(repo, local, timeProvider: new FixedTimeProvider(BaseTime));
+
+        // Guest mode: hidden.
+        var guestBoundary = new AccountSessionBoundary(CreateConfig(), new FixedTimeProvider(BaseTime), storageEnabled: true);
+        var guestCut = context.Render<AccountStoragePanel>(p => p
+            .Add(x => x.Session, guestBoundary)
+            .Add(x => x.Sync, sync));
+        TestChecks.Empty(guestCut.FindAll(".account-storage-panel"));
+
+        // Authenticated but storageEnabled: false: hidden.
+        var authOnlyBoundary = new AccountSessionBoundary(CreateConfig(), new FixedTimeProvider(BaseTime), storageEnabled: false);
+        authOnlyBoundary.CompleteSignIn(CreateAlice(), BaseTime.AddHours(1), accessToken: "tok");
+        var authOnlyCut = context.Render<AccountStoragePanel>(p => p
+            .Add(x => x.Session, authOnlyBoundary)
+            .Add(x => x.Sync, sync));
+        TestChecks.Empty(authOnlyCut.FindAll(".account-storage-panel"));
+    }
+
+    [TestMethod]
+    public async Task SettingsPanelSupportsSyncMigrationConflictResolutionExportAndConfirmedDeletion()
+    {
+        using var context = new BunitContext();
+        var clock = new FixedTimeProvider(BaseTime);
+        var repo = new InMemoryPrivateDeckRepository(clock);
+        var alice = CreateAlice();
+        var owner = VerifiedOwnerContext.Create(alice.AccountKey, alice.DisplayHandle);
+
+        // Seed one cloud deck and two local decks (one new, one matching cloud deck ID with different content).
+        var existingCloud = (await repo.CreateAsync(owner, CreateDeck("Cloud Original"))).Envelope!;
+        var localNew = CreateDeck("Local Brew");
+        var localIdConflict = CreateDeck("Cloud Original (Edited Local)", existingCloud.DeckId);
+        var localStore = new FakeLocalBackingStore([localNew, localIdConflict]);
+        var sync = new PrivateDeckSyncService(repo, localStore, timeProvider: clock);
+
+        var boundary = new AccountSessionBoundary(CreateConfig(), clock, storageEnabled: true);
+        boundary.CompleteSignIn(alice, BaseTime.AddHours(1), accessToken: "tok");
+
+        context.JSInterop.Mode = JSRuntimeMode.Loose;
+        context.Services.AddSingleton<IJSRuntime>(new FakeSettingsJsRuntime());
+        context.Services.AddScoped<DeckStore>();
+        context.Services.AddSingleton(boundary);
+        context.Services.AddSingleton(sync);
+
+        var settings = context.Render<Settings>();
+        TestChecks.Contains("Account cloud sync and migration", settings.Markup);
+        TestChecks.Contains("Cloud Original", settings.Markup);
+
+        // Manual sync refresh.
+        settings.FindAll("button").Single(b => b.TextContent.Trim() == "Sync now").Click();
+        TestChecks.Contains("Synced 1 cloud deck(s).", settings.Find(".account-storage-panel [role=status]").TextContent);
+
+        // Migration preview, decision override, cancel, re-preview, confirm with recovery download.
+        settings.FindAll("button").Single(b => b.TextContent.Trim() == "Preview local-to-cloud migration").Click();
+        TestChecks.Contains("Local-to-cloud migration preview", settings.Markup);
+        TestChecks.Contains("New: 1", settings.Markup);
+        TestChecks.Contains("ID conflicts: 1", settings.Markup);
+
+        var confirmMigrateButton = settings.FindAll("button").Single(b => b.TextContent.Trim() == "Confirm and migrate");
+        TestChecks.IsTrue(confirmMigrateButton.HasAttribute("disabled"));
+
+        // Change ID-conflict action to UpdateCloud, then cancel preview.
+        var selects = settings.FindAll(".account-storage-panel select");
+        selects[1].Change(MigrationAction.UpdateCloud.ToString());
+        settings.FindAll("button").Single(b => b.TextContent.Trim() == "Cancel preview").Click();
+        TestChecks.Contains("Migration preview cancelled.", settings.Find(".account-storage-panel [role=status]").TextContent);
+
+        // Preview again, keep KeepBothAsCopy for conflict, check confirmation box, and execute migration.
+        settings.FindAll("button").Single(b => b.TextContent.Trim() == "Preview local-to-cloud migration").Click();
+        settings.FindAll(".account-storage-panel input[type=checkbox]")[0].Change(true);
+        settings.FindAll("button").Single(b => b.TextContent.Trim() == "Confirm and migrate").Click();
+
+        TestChecks.Contains("Migration complete", settings.Find(".account-storage-panel [role=status]").TextContent);
+        TestChecks.AreEqual(1, localStore.RecoveryExports.Count);
+        TestChecks.AreEqual(2, localStore.Decks.Count); // Local decks preserved.
+
+        // Trigger a real revision conflict so the Conflict Resolution UI renders, then resolve it.
+        var freshCloud = (await repo.GetAsync(owner, existingCloud.DeckId))!;
+        await repo.UpdateAsync(owner, freshCloud.DeckId, freshCloud.Revision, CreateDeck("Remote Device Edit", freshCloud.DeckId));
+        var conflictWrite = await sync.SaveCloudDeckAsync(freshCloud.DeckId, freshCloud.Revision, CreateDeck("This Device Edit", freshCloud.DeckId));
+        TestChecks.AreEqual(DeckWriteStatus.Conflict, conflictWrite.Status);
+
+        settings.FindComponent<AccountStoragePanel>().Render();
+        TestChecks.Contains("Sync conflicts (1)", settings.Markup);
+        settings.FindAll("button").Single(b => b.TextContent.Trim() == "Save local as copy").Click();
+        TestChecks.Contains("Resolved conflict for", settings.Find(".account-storage-panel [role=status]").TextContent);
+        TestChecks.Empty(sync.PendingConflicts);
+
+        // Trigger second conflict and resolve with KeepServer.
+        var revAfter = (await repo.GetAsync(owner, existingCloud.DeckId))!;
+        await repo.UpdateAsync(owner, revAfter.DeckId, revAfter.Revision, CreateDeck("Remote Edit 2", revAfter.DeckId));
+        await sync.SaveCloudDeckAsync(revAfter.DeckId, revAfter.Revision, CreateDeck("Local Edit 2", revAfter.DeckId));
+        settings.FindComponent<AccountStoragePanel>().Render();
+        settings.FindAll("button").Single(b => b.TextContent.Trim() == "Keep server version").Click();
+        TestChecks.Empty(sync.PendingConflicts);
+
+        // Trigger third conflict and resolve with OverwriteServerWithLocal.
+        var revAfter2 = (await repo.GetAsync(owner, existingCloud.DeckId))!;
+        await repo.UpdateAsync(owner, revAfter2.DeckId, revAfter2.Revision, CreateDeck("Remote Edit 3", revAfter2.DeckId));
+        await sync.SaveCloudDeckAsync(revAfter2.DeckId, revAfter2.Revision, CreateDeck("Local Edit 3", revAfter2.DeckId));
+        settings.FindComponent<AccountStoragePanel>().Render();
+        settings.FindAll("button").Single(b => b.TextContent.Trim() == "Overwrite server with local").Click();
+        TestChecks.Empty(sync.PendingConflicts);
+
+        // Export cloud account data.
+        var exportsBefore = localStore.RecoveryExports.Count;
+        settings.FindAll("button").Single(b => b.TextContent.Trim() == "Export cloud account data").Click();
+        TestChecks.Contains("Exported", settings.Find(".account-storage-panel [role=status]").TextContent);
+        TestChecks.IsTrue(localStore.RecoveryExports.Count > exportsBefore);
+
+        // Delete cloud account data requires confirmation checkbox and preserves local decks.
+        var deleteBtn = settings.FindAll("button").Single(b => b.TextContent.Trim() == "Delete cloud account data");
+        TestChecks.IsTrue(deleteBtn.HasAttribute("disabled"));
+        settings.Find(".account-storage-panel details input[type=checkbox]").Change(true);
+        settings.FindAll("button").Single(b => b.TextContent.Trim() == "Delete cloud account data").Click();
+
+        TestChecks.Contains("Deleted", settings.Find(".account-storage-panel [role=status]").TextContent);
+        TestChecks.AreEqual(0, sync.CachedCloudDecks.Count);
+        TestChecks.AreEqual(2, localStore.Decks.Count);
+
+        // Signing out hides panel and clears PrivateDeckSyncService active owner.
+        await boundary.SignOutAsync();
+        settings.Render();
+        TestChecks.Empty(settings.FindAll(".account-storage-panel"));
+        TestChecks.IsNull(sync.ActiveOwner);
+    }
+
+    [TestMethod]
+    public async Task PanelSurfacesOfflineMigrationAndDeletionErrorsWhilePreservingLocalDecks()
+    {
+        using var context = new BunitContext();
+        var clock = new FixedTimeProvider(BaseTime);
+        var repo = new FaultingRepository();
+        var localStore = new FakeLocalBackingStore([]);
+        var sync = new PrivateDeckSyncService(repo, localStore, maxTransientRetries: 0, timeProvider: clock);
+
+        var boundary = new AccountSessionBoundary(CreateConfig(), clock, storageEnabled: true);
+        boundary.CompleteSignIn(CreateAlice(), BaseTime.AddHours(1), accessToken: "tok");
+
+        var panel = context.Render<AccountStoragePanel>(p => p
+            .Add(x => x.Session, boundary)
+            .Add(x => x.Sync, sync));
+
+        // Initial sign-in hits offline fallback and displays alert.
+        TestChecks.Contains("Offline fallback", panel.Markup);
+        TestChecks.Contains("temporarily unreachable", panel.Find("[role=alert]").TextContent);
+
+        // Manual sync while still offline.
+        panel.FindAll("button").Single(b => b.TextContent.Trim() == "Sync now").Click();
+        TestChecks.Contains("temporarily unreachable", panel.Find("[role=alert]").TextContent);
+
+        // Preview with 0 local decks when repo recovers.
+        repo.ThrowOfflineOnList = false;
+        panel.FindAll("button").Single(b => b.TextContent.Trim() == "Preview local-to-cloud migration").Click();
+        TestChecks.Contains("No local decks found", panel.Markup);
+
+        // Migration failure (recovery backup export fails) surfaces alert and preserves local decks.
+        localStore.Decks.Add(CreateDeck("Safe Local Deck"));
+        localStore.FailExport = true;
+        panel.FindAll("button").Single(b => b.TextContent.Trim() == "Preview local-to-cloud migration").Click();
+        panel.FindAll("input[type=checkbox]")[0].Change(true);
+        panel.FindAll("button").Single(b => b.TextContent.Trim() == "Confirm and migrate").Click();
+        TestChecks.Contains("Migration aborted", panel.Find("[role=alert]").TextContent);
+        TestChecks.Contains("Error (local decks preserved)", panel.Markup);
+        TestChecks.AreEqual(1, localStore.Decks.Count);
+
+        // Export exception is caught cleanly by RunGuardedAsync.
+        repo.ThrowOnExport = true;
+        panel.FindAll("button").Single(b => b.TextContent.Trim() == "Export cloud account data").Click();
+        TestChecks.Contains("Local decks remain intact.", panel.Find("[role=alert]").TextContent);
+
+        // Deletion failure surfaces alert and preserves local decks.
+        panel.Find("details input[type=checkbox]").Change(true);
+        panel.FindAll("button").Single(b => b.TextContent.Trim() == "Delete cloud account data").Click();
+        TestChecks.Contains("Delete blocked by server.", panel.Find("[role=alert]").TextContent);
+        TestChecks.AreEqual(1, localStore.Decks.Count);
+
+        // Parameter change to a different boundary re-subscribes cleanly.
+        var secondBoundary = new AccountSessionBoundary(CreateConfig(), clock, storageEnabled: true);
+        panel.Render(p => p.Add(x => x.Session, secondBoundary).Add(x => x.Sync, sync));
+        TestChecks.Empty(panel.FindAll(".account-storage-panel"));
+        await Task.CompletedTask;
+    }
+
+    private sealed class FakeLocalBackingStore(List<Deck>? initialDecks = null) : ILocalDeckBackingStore, IRecoveryDraftBackingStore
+    {
+        public List<Deck> Decks { get; } = initialDecks ?? [];
+        public List<string> RecoveryExports { get; } = [];
+        public bool FailExport { get; set; }
+        private readonly Dictionary<string, PrivateDeckSyncService.RecoveryDraft> drafts = new(StringComparer.Ordinal);
+
+        public Task<List<Deck>> LoadDecksAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(Decks.Select(DeckValidation.CloneDeck).ToList());
+
+        public Task SaveDecksAsync(List<Deck> decks, CancellationToken cancellationToken = default)
+        {
+            Decks.Clear();
+            Decks.AddRange(decks.Select(DeckValidation.CloneDeck));
+            return Task.CompletedTask;
+        }
+
+        public Task ExportRecoveryBackupAsync(string? ownerHandle, string jsonPayload, CancellationToken cancellationToken = default)
+        {
+            if (FailExport)
+                throw new JSException("download blocked");
+            RecoveryExports.Add(jsonPayload);
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<PrivateDeckSyncService.RecoveryDraft>> LoadRecoveryDraftsAsync(string ownerId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<PrivateDeckSyncService.RecoveryDraft>>(drafts.Values.ToList());
+
+        public Task SaveRecoveryDraftAsync(string ownerId, PrivateDeckSyncService.RecoveryDraft draft, CancellationToken cancellationToken = default)
+        {
+            drafts[draft.Key] = draft;
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteRecoveryDraftAsync(string ownerId, PrivateDeckSyncService.RecoveryDraft draft, CancellationToken cancellationToken = default)
+        {
+            drafts.Remove(draft.Key);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class FaultingRepository : IPrivateDeckRepository
+    {
+        public bool ThrowOfflineOnList { get; set; } = true;
+        public bool ThrowOnExport { get; set; }
+
+        public Task<DeckPageResult> ListAsync(VerifiedOwnerContext? owner, DeckPageRequest? page = null, CancellationToken cancellationToken = default)
+        {
+            if (ThrowOfflineOnList)
+                throw new HttpRequestException("offline");
+            return Task.FromResult(new DeckPageResult([], 0, 0, 50, false));
+        }
+
+        public Task<StoredDeckEnvelope?> GetAsync(VerifiedOwnerContext? owner, Guid deckId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<StoredDeckEnvelope?>(null);
+
+        public Task<DeckWriteResult> CreateAsync(VerifiedOwnerContext? owner, Deck deck, string? idempotencyKey = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult(DeckWriteResult.Offline());
+
+        public Task<DeckWriteResult> UpdateAsync(VerifiedOwnerContext? owner, Guid deckId, long expectedRevision, Deck deck, string? idempotencyKey = null, CancellationToken cancellationToken = default) =>
+            Task.FromResult(DeckWriteResult.Offline());
+
+        public Task<DeckDeleteResult> DeleteAsync(VerifiedOwnerContext? owner, Guid deckId, long expectedRevision, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new DeckDeleteResult(DeckWriteStatus.Offline, ErrorMessage: "offline", IsRetryable: true));
+
+        public Task<UserAccountExport> ExportAllAsync(VerifiedOwnerContext? owner, CancellationToken cancellationToken = default)
+        {
+            if (ThrowOnExport)
+                throw new HttpRequestException("Export unavailable.");
+            return Task.FromResult(new UserAccountExport(1, BaseTime, owner!.OwnerId, []));
+        }
+
+        public Task<AccountDeletionResult> DeleteAllForOwnerAsync(VerifiedOwnerContext? owner, bool confirmed, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new AccountDeletionResult(false, 0, LocalGuestDataPreserved: true, "Delete blocked by server."));
+    }
+
+    private sealed class FakeSettingsJsRuntime : IJSRuntime
+    {
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) =>
+            InvokeAsync<TValue>(identifier, CancellationToken.None, args);
+
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
+        {
+            if (identifier == "spellbookStorage.get")
+                return ValueTask.FromResult((TValue)(object?)"[]"!)!;
+            return ValueTask.FromResult(default(TValue)!);
+        }
+    }
+
+    private sealed class FixedTimeProvider(DateTimeOffset initialUtc) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => initialUtc;
+    }
+}

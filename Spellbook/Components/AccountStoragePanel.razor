@@ -1,0 +1,365 @@
+@inject IServiceProvider Services
+@using Microsoft.JSInterop
+@using Spellbook.Models
+@using Spellbook.Services
+@implements IDisposable
+
+@if (IsVisible && SyncService is not null)
+{
+    <section class="account-storage-panel decklist-transfer" aria-labelledby="account-storage-heading" data-clarity-mask="true">
+        <h2 id="account-storage-heading">Account cloud sync and migration</h2>
+        <p>
+            Status: <strong>@FormatState(SyncService.State)</strong> ·
+            Synced cloud decks: <strong>@SyncService.CachedCloudDecks.Count</strong>.
+            Local decks in this browser are never deleted automatically.
+        </p>
+
+        <div class="toolbar">
+            <button type="button" class="secondary" disabled="@busy" @onclick="RefreshAsync">Sync now</button>
+            <button type="button" class="secondary" disabled="@busy" @onclick="PreviewMigrationAsync">Preview local-to-cloud migration</button>
+            <button type="button" class="secondary" disabled="@busy" @onclick="ExportCloudDataAsync">Export cloud account data</button>
+        </div>
+
+        @if (!string.IsNullOrEmpty(alertMessage))
+        {
+            <p role="alert" class="note error-note">@alertMessage</p>
+        }
+        @if (!string.IsNullOrEmpty(statusMessage))
+        {
+            <p role="status" class="note">@statusMessage</p>
+        }
+
+        @if (SyncService.CachedCloudDecks.Count > 0)
+        {
+            <h3>Cloud decks</h3>
+            <ul aria-label="Synced cloud decks">
+                @foreach (var envelope in SyncService.CachedCloudDecks)
+                {
+                    <li>
+                        <strong>@envelope.Deck.Name</strong> · @envelope.Deck.Format ·
+                        @envelope.Deck.CardCount cards · rev @envelope.Revision
+                    </li>
+                }
+            </ul>
+        }
+
+        @if (SyncService.PendingConflicts.Count > 0)
+        {
+            <div aria-labelledby="sync-conflicts-heading">
+                <h3 id="sync-conflicts-heading">Sync conflicts (@SyncService.PendingConflicts.Count)</h3>
+                <p>Choose how to resolve each deck that changed on another device.</p>
+                @foreach (var conflict in SyncService.PendingConflicts)
+                {
+                    <div class="note">
+                        <p>
+                            <strong>@conflict.LocalAttempt.Name</strong> — expected rev @conflict.ExpectedRevision,
+                            server rev @conflict.CurrentRevision.
+                        </p>
+                        <div class="toolbar">
+                            <button type="button" class="secondary" disabled="@busy"
+                                    @onclick="() => ResolveConflictAsync(conflict, ConflictResolutionChoice.KeepServer)">
+                                Keep server version
+                            </button>
+                            <button type="button" disabled="@busy"
+                                    @onclick="() => ResolveConflictAsync(conflict, ConflictResolutionChoice.OverwriteServerWithLocal)">
+                                Overwrite server with local
+                            </button>
+                            <button type="button" class="secondary" disabled="@busy"
+                                    @onclick="() => ResolveConflictAsync(conflict, ConflictResolutionChoice.SaveLocalAsCopy)">
+                                Save local as copy
+                            </button>
+                        </div>
+                    </div>
+                }
+            </div>
+        }
+
+        @if (migrationPreview is not null)
+        {
+            <div aria-labelledby="migration-preview-heading">
+                <h3 id="migration-preview-heading">Local-to-cloud migration preview</h3>
+                <p>
+                    New: @migrationPreview.NewCount · Identical: @migrationPreview.IdenticalCount ·
+                    ID conflicts: @migrationPreview.IdConflictCount · Name collisions: @migrationPreview.NameCollisionCount
+                </p>
+                @if (migrationPreview.Items.Count == 0)
+                {
+                    <p>No local decks found in this browser to migrate.</p>
+                }
+                else
+                {
+                    <ul aria-label="Migration plan items">
+                        @foreach (var item in migrationPreview.Items)
+                        {
+                            var idx = item.ItemIndex;
+                            <li>
+                                <strong>@item.LocalDeck.Name</strong> — @item.Reason
+                                <label>
+                                    Action for @item.LocalDeck.Name
+                                    <select value="@GetSelectedAction(idx, item.RecommendedAction)"
+                                            disabled="@busy"
+                                            @onchange="e => UpdateDecision(idx, e.Value?.ToString())">
+                                        <option value="@MigrationAction.UploadNew">Upload as new</option>
+                                        <option value="@MigrationAction.SkipIdentical">Skip identical</option>
+                                        <option value="@MigrationAction.KeepBothAsCopy">Keep both as copy</option>
+                                        @if (item.MatchingCloudById is not null)
+                                        {
+                                            <option value="@MigrationAction.UpdateCloud">Update cloud deck</option>
+                                        }
+                                        <option value="@MigrationAction.KeepCloud">Keep cloud version</option>
+                                    </select>
+                                </label>
+                            </li>
+                        }
+                    </ul>
+                    <label class="recovery-confirm">
+                        <input type="checkbox" disabled="@busy" @bind="confirmMigration" />
+                        I understand a local JSON recovery backup will be downloaded before uploading. My local browser decks will not be deleted.
+                    </label>
+                    <div class="toolbar">
+                        <button type="button" disabled="@(!confirmMigration || busy)" @onclick="ConfirmMigrationAsync">
+                            Confirm and migrate
+                        </button>
+                        <button type="button" class="secondary" disabled="@busy" @onclick="CancelMigrationPreview">
+                            Cancel preview
+                        </button>
+                    </div>
+                }
+            </div>
+        }
+
+        <details>
+            <summary>Delete cloud account data</summary>
+            <p>This permanently deletes all decks stored in your cloud account. Your local browser decks remain untouched.</p>
+            <label class="recovery-confirm">
+                <input type="checkbox" disabled="@busy" @bind="confirmAccountDeletion" />
+                I understand this permanently deletes all cloud decks for this account.
+            </label>
+            <button type="button" class="danger" disabled="@(!confirmAccountDeletion || busy)" @onclick="DeleteAccountDataAsync">
+                Delete cloud account data
+            </button>
+        </details>
+    </section>
+}
+
+@code {
+    [Parameter] public AccountSessionBoundary? Session { get; set; }
+    [Parameter] public PrivateDeckSyncService? Sync { get; set; }
+
+    private AccountSessionBoundary? subscribedBoundary;
+    private MigrationPreview? migrationPreview;
+    private readonly Dictionary<int, MigrationAction> selectedActions = [];
+    private bool confirmMigration;
+    private bool confirmAccountDeletion;
+    private bool busy;
+    private string? statusMessage;
+    private string? alertMessage;
+    private string? initializedOwnerId;
+
+    private AccountSessionBoundary? Boundary =>
+        Session ?? Services.GetService(typeof(AccountSessionBoundary)) as AccountSessionBoundary;
+
+    private PrivateDeckSyncService? SyncService =>
+        Sync ?? Services.GetService(typeof(PrivateDeckSyncService)) as PrivateDeckSyncService;
+
+    private AuthSessionState? CurrentSession => Boundary?.GetSession();
+
+    private bool IsVisible =>
+        Boundary is { IsStorageEnabled: true } &&
+        SyncService is not null &&
+        CurrentSession is { Status: AccountSessionStatus.Authenticated, Identity: not null };
+
+    protected override void OnParametersSet()
+    {
+        var current = Boundary;
+        if (subscribedBoundary == current)
+            return;
+
+        if (subscribedBoundary is not null)
+            subscribedBoundary.SessionChanged -= OnSessionChanged;
+        subscribedBoundary = current;
+        if (subscribedBoundary is not null)
+            subscribedBoundary.SessionChanged += OnSessionChanged;
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (IsVisible)
+            await EnsureSyncInitializedAsync();
+    }
+
+    private async Task EnsureSyncInitializedAsync()
+    {
+        if (CurrentSession?.Identity is not { } identity || SyncService is not { } sync)
+            return;
+
+        if (string.Equals(initializedOwnerId, identity.AccountKey, StringComparison.Ordinal) &&
+            string.Equals(sync.ActiveOwner?.OwnerId, identity.AccountKey, StringComparison.Ordinal))
+            return;
+
+        await RunGuardedAsync(async () =>
+        {
+            var owner = VerifiedOwnerContext.Create(identity.AccountKey, identity.DisplayHandle);
+            await sync.SignInAsync(owner);
+            initializedOwnerId = identity.AccountKey;
+            if (!string.IsNullOrEmpty(sync.LastError))
+                alertMessage = sync.LastError;
+        });
+    }
+
+    private async Task RunSignedInActionAsync(Func<PrivateDeckSyncService, Task> action)
+    {
+        await EnsureSyncInitializedAsync();
+        if (SyncService is not { ActiveOwner: not null } sync)
+            return;
+
+        await RunGuardedAsync(() => action(sync));
+    }
+
+    private Task RefreshAsync() => RunSignedInActionAsync(async sync =>
+    {
+        var decks = await sync.RefreshFromCloudAsync();
+        if (!string.IsNullOrEmpty(sync.LastError))
+            alertMessage = sync.LastError;
+        else
+            statusMessage = $"Synced {decks.Count} cloud deck(s).";
+    });
+
+    private Task PreviewMigrationAsync() => RunSignedInActionAsync(async sync =>
+    {
+        migrationPreview = await sync.PreviewMigrationAsync();
+        selectedActions.Clear();
+        foreach (var item in migrationPreview.Items)
+            selectedActions[item.ItemIndex] = item.RecommendedAction;
+        confirmMigration = false;
+        statusMessage = $"Migration preview ready for {migrationPreview.Items.Count} local deck(s).";
+    });
+
+    private Task ConfirmMigrationAsync() => RunSignedInActionAsync(async sync =>
+    {
+        if (migrationPreview is null || !confirmMigration)
+            return;
+
+        var decisions = migrationPreview.Items
+            .Select(item => new MigrationDeckDecision(
+                item.LocalDeck.Id,
+                GetSelectedAction(item.ItemIndex, item.RecommendedAction),
+                ItemIndex: item.ItemIndex))
+            .ToList();
+
+        var result = await sync.ExecuteMigrationAsync(migrationPreview, decisions, userConfirmed: true);
+        migrationPreview = null;
+        selectedActions.Clear();
+        confirmMigration = false;
+
+        if (result.Succeeded)
+        {
+            statusMessage = $"Migration complete (recovery backup downloaded; local decks preserved): {result.UploadedCount} uploaded, {result.UpdatedCount} updated, {result.CopiedCount} copied, {result.SkippedCount} skipped.";
+        }
+        else
+        {
+            alertMessage = string.Join(" ", result.Errors);
+        }
+    });
+
+    private void CancelMigrationPreview()
+    {
+        migrationPreview = null;
+        selectedActions.Clear();
+        confirmMigration = false;
+        statusMessage = "Migration preview cancelled. Local decks were not changed.";
+    }
+
+    private Task ResolveConflictAsync(DeckConflictDetails conflict, ConflictResolutionChoice choice) =>
+        RunSignedInActionAsync(async sync =>
+        {
+            var result = await sync.ResolveConflictAsync(conflict, choice);
+            if (result.Succeeded)
+                statusMessage = $"Resolved conflict for '{conflict.LocalAttempt.Name}'.";
+            else
+                alertMessage = result.ErrorMessage ?? "Could not resolve the conflict. Local decks remain intact.";
+        });
+
+    private Task ExportCloudDataAsync() => RunSignedInActionAsync(async sync =>
+    {
+        var export = await sync.ExportAccountDataAsync();
+        statusMessage = $"Exported {export.Decks.Count} cloud deck(s) to a JSON backup.";
+    });
+
+    private Task DeleteAccountDataAsync() => RunSignedInActionAsync(async sync =>
+    {
+        if (!confirmAccountDeletion)
+            return;
+
+        var result = await sync.DeleteAccountDataAsync(userConfirmed: true);
+        confirmAccountDeletion = false;
+        migrationPreview = null;
+        selectedActions.Clear();
+        confirmMigration = false;
+        if (result.Succeeded)
+            statusMessage = $"Deleted {result.DeletedDeckCount} cloud deck(s). Local browser decks were not deleted.";
+        else
+            alertMessage = result.ErrorMessage ?? "Account cloud data could not be deleted. Local decks remain intact.";
+    });
+
+    private MigrationAction GetSelectedAction(int index, MigrationAction fallback) =>
+        selectedActions.TryGetValue(index, out var action) ? action : fallback;
+
+    private void UpdateDecision(int index, string? value)
+    {
+        if (Enum.TryParse<MigrationAction>(value, out var parsed))
+            selectedActions[index] = parsed;
+    }
+
+    private async Task RunGuardedAsync(Func<Task> action)
+    {
+        if (busy)
+            return;
+
+        busy = true;
+        alertMessage = null;
+        statusMessage = null;
+        try
+        {
+            await action();
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or InvalidDataException or HttpRequestException or JSException or InvalidOperationException)
+        {
+            alertMessage = $"{ex.Message} Local decks remain intact.";
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    private static string FormatState(StorageSyncState state) => state switch
+    {
+        StorageSyncState.SignedInSynced => "Synced",
+        StorageSyncState.SignedInOfflineFallback => "Offline fallback (local decks safe)",
+        StorageSyncState.ConflictPending => "Conflict pending",
+        StorageSyncState.ErrorPreservingLocal => "Error (local decks preserved)",
+        _ => "Guest (local only)"
+    };
+
+    private void OnSessionChanged()
+    {
+        if (!IsVisible)
+        {
+            initializedOwnerId = null;
+            migrationPreview = null;
+            selectedActions.Clear();
+            confirmMigration = false;
+            confirmAccountDeletion = false;
+            SyncService?.SignOut();
+        }
+
+        _ = InvokeAsync(StateHasChanged);
+    }
+
+    public void Dispose()
+    {
+        if (subscribedBoundary is not null)
+            subscribedBoundary.SessionChanged -= OnSessionChanged;
+    }
+}

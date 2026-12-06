@@ -1,0 +1,120 @@
+@page "/authentication/login-callback"
+@inject NavigationManager Navigation
+@inject IServiceProvider Services
+@using Spellbook.Services
+
+<h1>Completing sign-in</h1>
+@if (!string.IsNullOrEmpty(errorMessage))
+{
+    <p role="alert" class="note error-note">@errorMessage</p>
+    <p>Your local decks in this browser were not modified.</p>
+    <div class="toolbar">
+        <a href="/settings">Back to Settings</a>
+        <a href="/">Return to Decks</a>
+    </div>
+}
+else
+{
+    <p role="status">Verifying your sign-in response…</p>
+}
+
+@code {
+    private string? errorMessage;
+
+    protected override async Task OnInitializedAsync()
+    {
+        var boundary = Services.GetService(typeof(AccountSessionBoundary)) as AccountSessionBoundary;
+        var tokenClient = Services.GetService(typeof(OidcTokenClient)) as OidcTokenClient;
+        if (boundary is null || tokenClient is null)
+        {
+            errorMessage = "Account sign-in is unavailable in this release. Your local decks remain available in guest mode.";
+            return;
+        }
+
+        if (!boundary.IsSignInConfigured &&
+            Services.GetService(typeof(AuthConfigClient)) is AuthConfigClient configClient)
+        {
+            await configClient.EnsureLoadedAsync(boundary);
+        }
+
+        if (!boundary.IsSignInConfigured || boundary.Configuration is null)
+        {
+            errorMessage = "Account sign-in is not configured in this release. Your local decks remain available in guest mode.";
+            return;
+        }
+
+        var parameters = ParseCallbackParameters(Navigation.Uri);
+        var validation = await boundary.ValidateCallbackAsync(parameters);
+        if (!validation.Succeeded)
+        {
+            errorMessage = validation.Message;
+            return;
+        }
+
+        var exchange = await tokenClient.ExchangeCodeAsync(boundary.Configuration, validation);
+        if (!exchange.Succeeded || exchange.Identity is null || exchange.ExpiresAtUtc is null)
+        {
+            errorMessage = exchange.ErrorMessage ?? "Sign-in could not be completed. Your local decks remain available in guest mode.";
+            return;
+        }
+
+        try
+        {
+            boundary.CompleteSignIn(
+                exchange.Identity,
+                exchange.ExpiresAtUtc.Value,
+                validation.SignInAttemptGeneration,
+                exchange.AccessToken);
+        }
+        catch (InvalidOperationException)
+        {
+            errorMessage = "Sign-in could not be finalized because the session changed. Start sign-in again; your local decks remain untouched.";
+            return;
+        }
+
+        var destination = SafeReturnUrl.Normalize(validation.ReturnUrl, "/settings");
+        Navigation.NavigateTo(destination, replace: true);
+    }
+
+    public static AuthCallbackParameters ParseCallbackParameters(string uri)
+    {
+        if (!Uri.TryCreate(uri, UriKind.Absolute, out var parsed) || string.IsNullOrEmpty(parsed.Query))
+            return new AuthCallbackParameters(null, null);
+
+        string? code = null;
+        string? state = null;
+        string? error = null;
+        string? errorDescription = null;
+
+        var query = parsed.Query.AsSpan(1);
+        while (!query.IsEmpty)
+        {
+            var ampIndex = query.IndexOf('&');
+            var pair = ampIndex >= 0 ? query[..ampIndex] : query;
+            query = ampIndex >= 0 ? query[(ampIndex + 1)..] : default;
+
+            if (pair.IsEmpty)
+                continue;
+
+            var eqIndex = pair.IndexOf('=');
+            var rawKey = eqIndex >= 0 ? pair[..eqIndex] : pair;
+            var rawValue = eqIndex >= 0 ? pair[(eqIndex + 1)..] : default;
+
+            var key = DecodeQueryComponent(rawKey);
+            var value = DecodeQueryComponent(rawValue);
+            if (string.Equals(key, "code", StringComparison.Ordinal))
+                code ??= value;
+            else if (string.Equals(key, "state", StringComparison.Ordinal))
+                state ??= value;
+            else if (string.Equals(key, "error", StringComparison.Ordinal))
+                error ??= value;
+            else if (string.Equals(key, "error_description", StringComparison.Ordinal))
+                errorDescription ??= value;
+        }
+
+        return new AuthCallbackParameters(code, state, error, errorDescription);
+    }
+
+    private static string DecodeQueryComponent(ReadOnlySpan<char> value) =>
+        Uri.UnescapeDataString(value.ToString().Replace('+', ' '));
+}
