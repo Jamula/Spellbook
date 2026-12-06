@@ -8,6 +8,7 @@ const MAX_CARDS_PER_DECK = 1000;
 const MAX_PAYLOAD_BYTES = 256 * 1024;
 const MAX_PAGE_LIMIT = 100;
 const DEFAULT_PAGE_LIMIT = 50;
+const EXPORT_PAGE_SIZE = 50;
 // Each write prunes a bounded batch of expired receipts across owners.
 const IDEMPOTENCY_RETENTION_MS = 24 * 60 * 60 * 1000;
 const IDEMPOTENCY_PRUNE_BATCH = 100;
@@ -125,6 +126,19 @@ function storedDeckSizeError(deck) {
     : null;
 }
 
+async function computeRequestHash(operation, deckId, expectedRevision, sanitizedDeck) {
+  const payload = JSON.stringify({
+    operation,
+    deckId: operation === "update" ? deckId : null,
+    expectedRevision: operation === "update" ? expectedRevision : null,
+    name: sanitizedDeck.name,
+    format: sanitizedDeck.format,
+    cards: sanitizedDeck.cards
+  });
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+}
+
 function sanitizeDeckForStorage(deck, deckId, updatedUtc) {
   return {
     id: deckId,
@@ -219,7 +233,7 @@ export function createMemoryDeckStore({ now = () => new Date().toISOString(), ne
     },
 
     async getByOwnerAndId(ownerId, deckId) {
-      const found = decks.get(composite(ownerId, deckId));
+      const found = decks.get(composite(ownerId, deckId.toLowerCase()));
       return found ? clone(found) : null;
     },
 
@@ -227,11 +241,18 @@ export function createMemoryDeckStore({ now = () => new Date().toISOString(), ne
       const error = validateDeckPayload(deck);
       if (error) return { status: "invalid", error };
       const timestamp = now();
+      const deckId = newId().toLowerCase();
+      const sanitized = sanitizeDeckForStorage(deck, deckId, timestamp);
+      const sizeError = storedDeckSizeError(sanitized);
+      if (sizeError) return { status: "invalid", error: sizeError };
+      const requestHash = idempotencyKey ? await computeRequestHash("create", null, null, sanitized) : null;
       prune(timestamp, ownerId, idempotencyKey);
       if (idempotencyKey) {
         const prior = idempotency.get(composite(ownerId, idempotencyKey));
         if (prior) {
-          if (prior.operation !== "create") return { status: "invalid", error: "Idempotency key already used for a different operation." };
+          if (prior.operation !== "create" || prior.requestHash !== requestHash) {
+            return { status: "invalid", error: "Idempotency key already used for a different request." };
+          }
           if (!prior.envelope) return { status: "gone" };
           return { status: "ok", envelope: clone(prior.envelope), idempotentReplay: true };
         }
@@ -245,10 +266,6 @@ export function createMemoryDeckStore({ now = () => new Date().toISOString(), ne
         return { status: "limit", error: `Account deck limit of ${MAX_DECKS_PER_OWNER} reached.` };
       }
 
-      const deckId = newId();
-      const sanitized = sanitizeDeckForStorage(deck, deckId, timestamp);
-      const sizeError = storedDeckSizeError(sanitized);
-      if (sizeError) return { status: "invalid", error: sizeError };
       const envelope = {
         schemaVersion: CURRENT_SCHEMA_VERSION,
         deckId,
@@ -261,7 +278,9 @@ export function createMemoryDeckStore({ now = () => new Date().toISOString(), ne
       };
       decks.set(composite(ownerId, deckId), envelope);
       if (idempotencyKey) {
-        idempotency.set(composite(ownerId, idempotencyKey), { operation: "create", deckId, envelope: clone(envelope), createdUtc: timestamp });
+        idempotency.set(composite(ownerId, idempotencyKey), {
+          operation: "create", deckId, requestHash, envelope: clone(envelope), createdUtc: timestamp
+        });
       }
       return { status: "ok", envelope: clone(envelope), idempotentReplay: false };
     },
@@ -269,31 +288,33 @@ export function createMemoryDeckStore({ now = () => new Date().toISOString(), ne
     async updateForOwner(ownerId, deckId, expectedRevision, deck, idempotencyKey) {
       const error = validateDeckPayload(deck);
       if (error) return { status: "invalid", error };
+      const normalizedId = deckId.toLowerCase();
       const timestamp = now();
+      const sanitized = sanitizeDeckForStorage(deck, normalizedId, timestamp);
+      const sizeError = storedDeckSizeError(sanitized);
+      if (sizeError) return { status: "invalid", error: sizeError };
+      const requestHash = idempotencyKey ? await computeRequestHash("update", normalizedId, expectedRevision, sanitized) : null;
       prune(timestamp, ownerId, idempotencyKey);
       if (idempotencyKey) {
         const prior = idempotency.get(composite(ownerId, idempotencyKey));
         if (prior) {
-          if (prior.operation !== "update" || prior.deckId !== deckId) {
-            return { status: "invalid", error: "Idempotency key already used for a different operation." };
+          if (prior.operation !== "update" || prior.deckId !== normalizedId || prior.requestHash !== requestHash) {
+            return { status: "invalid", error: "Idempotency key already used for a different request." };
           }
           if (!prior.envelope) return { status: "gone" };
           return { status: "ok", envelope: clone(prior.envelope), idempotentReplay: true };
         }
       }
 
-      const existing = decks.get(composite(ownerId, deckId));
+      const existing = decks.get(composite(ownerId, normalizedId));
       if (!existing) return { status: "not_found" };
       if (existing.revision !== expectedRevision) {
         return { status: "conflict", currentRevision: existing.revision, serverVersion: clone(existing) };
       }
 
-      const sanitized = sanitizeDeckForStorage(deck, deckId, timestamp);
-      const sizeError = storedDeckSizeError(sanitized);
-      if (sizeError) return { status: "invalid", error: sizeError };
       const updated = {
         schemaVersion: CURRENT_SCHEMA_VERSION,
-        deckId,
+        deckId: normalizedId,
         ownerId,
         revision: existing.revision + 1,
         createdUtc: existing.createdUtc,
@@ -301,34 +322,44 @@ export function createMemoryDeckStore({ now = () => new Date().toISOString(), ne
         deck: sanitized,
         clientRequestId: idempotencyKey ?? null
       };
-      decks.set(composite(ownerId, deckId), updated);
+      decks.set(composite(ownerId, normalizedId), updated);
       if (idempotencyKey) {
-        idempotency.set(composite(ownerId, idempotencyKey), { operation: "update", deckId, envelope: clone(updated), createdUtc: timestamp });
+        idempotency.set(composite(ownerId, idempotencyKey), {
+          operation: "update", deckId: normalizedId, requestHash, envelope: clone(updated), createdUtc: timestamp
+        });
       }
       return { status: "ok", envelope: clone(updated), idempotentReplay: false };
     },
 
     async deleteForOwner(ownerId, deckId, expectedRevision) {
       prune(now());
-      const existing = decks.get(composite(ownerId, deckId));
+      const normalizedId = deckId.toLowerCase();
+      const existing = decks.get(composite(ownerId, normalizedId));
       if (!existing) return { status: "not_found" };
       if (existing.revision !== expectedRevision) {
         return { status: "conflict", currentRevision: existing.revision, serverVersion: clone(existing) };
       }
-      decks.delete(composite(ownerId, deckId));
+      decks.delete(composite(ownerId, normalizedId));
       for (const [key, receipt] of idempotency) {
-        if (key.startsWith(`${ownerId}\u001f`) && receipt.deckId === deckId) receipt.envelope = null;
+        if (key.startsWith(`${ownerId}\u001f`) && receipt.deckId === normalizedId) receipt.envelope = null;
       }
       return { status: "ok" };
     },
 
     async exportByOwner(ownerId) {
-      const { items } = await this.listByOwner(ownerId, null, MAX_DECKS_PER_OWNER);
+      const decksOut = [];
+      let cursor = null;
+      while (true) {
+        const page = await this.listByOwner(ownerId, cursor, EXPORT_PAGE_SIZE);
+        decksOut.push(...page.items);
+        if (!page.hasMore || !page.nextCursor) break;
+        cursor = page.nextCursor;
+      }
       return {
         schemaVersion: CURRENT_SCHEMA_VERSION,
         exportedUtc: now(),
         ownerId,
-        decks: items
+        decks: decksOut
       };
     },
 
@@ -341,8 +372,9 @@ export function createMemoryDeckStore({ now = () => new Date().toISOString(), ne
           deletedCount++;
         }
       }
-      for (const key of idempotency.keys()) {
-        if (key.startsWith(`${ownerId}\u001f`)) idempotency.delete(key);
+      // Retain non-payload tombstones until 24h expiry so delayed create retries cannot recreate deleted data.
+      for (const [key, receipt] of idempotency) {
+        if (key.startsWith(`${ownerId}\u001f`)) receipt.envelope = null;
       }
       return { deletedCount };
     }
@@ -376,21 +408,21 @@ export function createD1DeckStore(db, { now = () => new Date().toISOString(), ne
   const pruneKeyStatement = (ownerId, key, timestamp) => db.prepare(
     "DELETE FROM private_deck_idempotency WHERE owner_id = ? AND idempotency_key = ? AND created_utc <= ?"
   ).bind(ownerId, key, cutoff(timestamp));
-  const receiptStatement = (ownerId, key, operation, deckId, timestamp) => db.prepare(
-    "INSERT INTO private_deck_idempotency (owner_id, idempotency_key, operation, deck_id, revision, response_json, created_utc) " +
-    "SELECT owner_id, ?, ?, deck_id, revision, json_object('schemaVersion', schema_version, 'deckId', deck_id, " +
+  const receiptStatement = (ownerId, key, operation, deckId, requestHash, timestamp) => db.prepare(
+    "INSERT INTO private_deck_idempotency (owner_id, idempotency_key, operation, deck_id, revision, request_hash, response_json, created_utc) " +
+    "SELECT owner_id, ?, ?, deck_id, revision, ?, json_object('schemaVersion', schema_version, 'deckId', deck_id, " +
     "'ownerId', owner_id, 'revision', revision, 'createdUtc', created_utc, 'updatedUtc', updated_utc, " +
     "'deck', json(deck_json), 'clientRequestId', last_request_id), ? FROM private_decks " +
     "WHERE owner_id = ? AND deck_id = ? AND changes() = 1"
-  ).bind(key, operation, timestamp, ownerId, deckId);
-  const replay = async (ownerId, key, operation, deckId) => {
+  ).bind(key, operation, requestHash, timestamp, ownerId, deckId);
+  const replay = async (ownerId, key, operation, deckId, requestHash) => {
     if (!key) return null;
     const prior = await db.prepare(
-      "SELECT operation, deck_id, response_json FROM private_deck_idempotency WHERE owner_id = ? AND idempotency_key = ?"
+      "SELECT operation, deck_id, request_hash, response_json FROM private_deck_idempotency WHERE owner_id = ? AND idempotency_key = ?"
     ).bind(ownerId, key).first();
     if (!prior) return null;
-    if (prior.operation !== operation || (operation === "update" && prior.deck_id !== deckId)) {
-      return { status: "invalid", error: "Idempotency key already used for a different operation." };
+    if (prior.operation !== operation || (operation === "update" && prior.deck_id !== deckId) || prior.request_hash !== requestHash) {
+      return { status: "invalid", error: "Idempotency key already used for a different request." };
     }
     if (!prior.response_json) return { status: "gone" };
     const envelope = JSON.parse(prior.response_json);
@@ -426,7 +458,7 @@ export function createD1DeckStore(db, { now = () => new Date().toISOString(), ne
           "SELECT owner_id, deck_id, schema_version, revision, deck_json, created_utc, updated_utc, last_request_id " +
           "FROM private_decks WHERE owner_id = ? AND deck_id = ?"
         )
-        .bind(ownerId, deckId)
+        .bind(ownerId, deckId.toLowerCase())
         .first();
       return row ? rowToEnvelope(row) : null;
     },
@@ -434,11 +466,12 @@ export function createD1DeckStore(db, { now = () => new Date().toISOString(), ne
     async createForOwner(ownerId, deck, idempotencyKey) {
       const error = validateDeckPayload(deck);
       if (error) return { status: "invalid", error };
-      const deckId = newId();
+      const deckId = newId().toLowerCase();
       const timestamp = now();
       const sanitized = sanitizeDeckForStorage(deck, deckId, timestamp);
       const sizeError = storedDeckSizeError(sanitized);
       if (sizeError) return { status: "invalid", error: sizeError };
+      const requestHash = idempotencyKey ? await computeRequestHash("create", null, null, sanitized) : null;
       const statements = [pruneStatement(timestamp)];
       if (idempotencyKey) statements.push(pruneKeyStatement(ownerId, idempotencyKey, timestamp));
       statements.push(db.prepare(
@@ -447,21 +480,23 @@ export function createD1DeckStore(db, { now = () => new Date().toISOString(), ne
         "AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM private_deck_idempotency WHERE owner_id = ? AND idempotency_key = ?)) RETURNING *"
       ).bind(ownerId, deckId, CURRENT_SCHEMA_VERSION, 1, JSON.stringify(sanitized), timestamp, timestamp, idempotencyKey ?? null,
         ownerId, MAX_DECKS_PER_OWNER, idempotencyKey ?? null, ownerId, idempotencyKey ?? null));
-      if (idempotencyKey) statements.push(receiptStatement(ownerId, idempotencyKey, "create", deckId, timestamp));
+      if (idempotencyKey) statements.push(receiptStatement(ownerId, idempotencyKey, "create", deckId, requestHash, timestamp));
       const results = await db.batch(statements);
       const row = results[idempotencyKey ? 2 : 1]?.results?.[0];
       if (row) return { status: "ok", envelope: rowToEnvelope(row), idempotentReplay: false };
-      return await replay(ownerId, idempotencyKey, "create", deckId) ??
+      return await replay(ownerId, idempotencyKey, "create", deckId, requestHash) ??
         { status: "limit", error: `Account deck limit of ${MAX_DECKS_PER_OWNER} reached.` };
     },
 
     async updateForOwner(ownerId, deckId, expectedRevision, deck, idempotencyKey) {
       const error = validateDeckPayload(deck);
       if (error) return { status: "invalid", error };
+      const normalizedId = deckId.toLowerCase();
       const timestamp = now();
-      const sanitized = sanitizeDeckForStorage(deck, deckId, timestamp);
+      const sanitized = sanitizeDeckForStorage(deck, normalizedId, timestamp);
       const sizeError = storedDeckSizeError(sanitized);
       if (sizeError) return { status: "invalid", error: sizeError };
+      const requestHash = idempotencyKey ? await computeRequestHash("update", normalizedId, expectedRevision, sanitized) : null;
       const nextRevision = expectedRevision + 1;
       const statements = [pruneStatement(timestamp)];
       if (idempotencyKey) statements.push(pruneKeyStatement(ownerId, idempotencyKey, timestamp));
@@ -470,29 +505,30 @@ export function createD1DeckStore(db, { now = () => new Date().toISOString(), ne
         "WHERE owner_id = ? AND deck_id = ? AND revision = ? AND typeof(schema_version) = 'integer' AND schema_version BETWEEN 1 AND ? " +
         "AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM private_deck_idempotency WHERE owner_id = ? AND idempotency_key = ?)) RETURNING *"
       ).bind(CURRENT_SCHEMA_VERSION, nextRevision, JSON.stringify(sanitized), timestamp, idempotencyKey ?? null,
-        ownerId, deckId, expectedRevision, CURRENT_SCHEMA_VERSION, idempotencyKey ?? null, ownerId, idempotencyKey ?? null));
-      if (idempotencyKey) statements.push(receiptStatement(ownerId, idempotencyKey, "update", deckId, timestamp));
+        ownerId, normalizedId, expectedRevision, CURRENT_SCHEMA_VERSION, idempotencyKey ?? null, ownerId, idempotencyKey ?? null));
+      if (idempotencyKey) statements.push(receiptStatement(ownerId, idempotencyKey, "update", normalizedId, requestHash, timestamp));
       const results = await db.batch(statements);
       const row = results[idempotencyKey ? 2 : 1]?.results?.[0];
       if (row) return { status: "ok", envelope: rowToEnvelope(row), idempotentReplay: false };
-      const prior = await replay(ownerId, idempotencyKey, "update", deckId);
+      const prior = await replay(ownerId, idempotencyKey, "update", normalizedId, requestHash);
       if (prior) return prior;
-      const existing = await this.getByOwnerAndId(ownerId, deckId);
+      const existing = await this.getByOwnerAndId(ownerId, normalizedId);
       if (!existing) return { status: "not_found" };
       return { status: "conflict", currentRevision: existing.revision, serverVersion: existing };
     },
 
     async deleteForOwner(ownerId, deckId, expectedRevision) {
+      const normalizedId = deckId.toLowerCase();
       const [result] = await db.batch([
         db.prepare("DELETE FROM private_decks WHERE owner_id = ? AND deck_id = ? AND revision = ?")
-          .bind(ownerId, deckId, expectedRevision),
+          .bind(ownerId, normalizedId, expectedRevision),
         db.prepare("UPDATE private_deck_idempotency SET response_json = '' WHERE owner_id = ? AND deck_id = ? AND changes() = 1")
-          .bind(ownerId, deckId),
+          .bind(ownerId, normalizedId),
         pruneStatement(now())
       ]);
 
       if (!result?.meta?.changes) {
-        const existing = await this.getByOwnerAndId(ownerId, deckId);
+        const existing = await this.getByOwnerAndId(ownerId, normalizedId);
         if (!existing) return { status: "not_found" };
         return { status: "conflict", currentRevision: existing.revision, serverVersion: existing };
       }
@@ -500,19 +536,27 @@ export function createD1DeckStore(db, { now = () => new Date().toISOString(), ne
     },
 
     async exportByOwner(ownerId) {
-      const { items } = await this.listByOwner(ownerId, null, MAX_DECKS_PER_OWNER);
+      const decksOut = [];
+      let cursor = null;
+      while (true) {
+        const page = await this.listByOwner(ownerId, cursor, EXPORT_PAGE_SIZE);
+        decksOut.push(...page.items);
+        if (!page.hasMore || !page.nextCursor) break;
+        cursor = page.nextCursor;
+      }
       return {
         schemaVersion: CURRENT_SCHEMA_VERSION,
         exportedUtc: now(),
         ownerId,
-        decks: items
+        decks: decksOut
       };
     },
 
     async deleteAllByOwner(ownerId) {
+      // Retain non-payload tombstones until 24h expiry so delayed create retries cannot recreate deleted data.
       const [decksResult] = await db.batch([
         db.prepare("DELETE FROM private_decks WHERE owner_id = ?").bind(ownerId),
-        db.prepare("DELETE FROM private_deck_idempotency WHERE owner_id = ?").bind(ownerId),
+        db.prepare("UPDATE private_deck_idempotency SET response_json = '' WHERE owner_id = ?").bind(ownerId),
         pruneStatement(now())
       ]);
       return { deletedCount: Number(decksResult?.meta?.changes ?? 0) };
@@ -557,7 +601,53 @@ export function createDeckStorageHandler({ verifyRequest, store, allowedOrigin }
       const path = url.pathname;
 
       if (path === "/api/account/export" && method === "GET") {
-        return jsonResponse(await store.exportByOwner(ownerId), 200);
+        if (typeof store.listByOwner !== "function") {
+          return jsonResponse(await store.exportByOwner(ownerId), 200);
+        }
+        const firstPage = await store.listByOwner(ownerId, null, EXPORT_PAGE_SIZE);
+        const exportedUtc = new Date().toISOString();
+        const encoder = new TextEncoder();
+        let nextPage = firstPage;
+        let wroteHeader = false;
+        let wroteItem = false;
+        const stream = new ReadableStream({
+          async pull(controller) {
+            try {
+              if (!wroteHeader) {
+                wroteHeader = true;
+                controller.enqueue(encoder.encode(
+                  `{"schemaVersion":${CURRENT_SCHEMA_VERSION},"exportedUtc":${JSON.stringify(exportedUtc)},"ownerId":${JSON.stringify(ownerId)},"decks":[`
+                ));
+              }
+              if (nextPage) {
+                const page = nextPage;
+                nextPage = null;
+                let chunk = "";
+                for (const item of page.items) {
+                  chunk += (wroteItem ? "," : "") + JSON.stringify(item);
+                  wroteItem = true;
+                }
+                if (chunk) controller.enqueue(encoder.encode(chunk));
+                if (page.hasMore && page.nextCursor) {
+                  nextPage = await store.listByOwner(ownerId, page.nextCursor, EXPORT_PAGE_SIZE);
+                } else {
+                  controller.enqueue(encoder.encode("]}"));
+                  controller.close();
+                }
+              }
+            } catch (err) {
+              controller.error(err);
+            }
+          }
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff"
+          }
+        });
       }
       if (path === "/api/account/data" && method === "DELETE") {
         const body = await readBoundedJson(request, 1024);
@@ -610,10 +700,10 @@ export function createDeckStorageHandler({ verifyRequest, store, allowedOrigin }
       if (!itemMatch) {
         return jsonResponse({ error: "Not found." }, 404);
       }
-      const deckId = itemMatch[1];
-      if (!UUID_RE.test(deckId)) {
+      if (!UUID_RE.test(itemMatch[1])) {
         return jsonResponse({ error: "Not found." }, 404);
       }
+      const deckId = itemMatch[1].toLowerCase();
 
       if (method === "GET") {
         const found = await store.getByOwnerAndId(ownerId, deckId);

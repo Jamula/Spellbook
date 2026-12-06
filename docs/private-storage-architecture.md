@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS private_deck_idempotency (
     operation       TEXT NOT NULL,
     deck_id         TEXT NOT NULL,
     revision        INTEGER NOT NULL,
+    request_hash    TEXT NOT NULL,
     response_json   TEXT NOT NULL,
     created_utc     TEXT NOT NULL,
     PRIMARY KEY (owner_id, idempotency_key)
@@ -121,8 +122,8 @@ Implemented in `functions/_lib/deck-storage-boundary.js` (unmounted library unti
 | `POST /api/decks` | Same-origin `Origin` CSRF check (`403`), JSON `Content-Type` (`415`), 256 KiB payload cap (`413`), full deck validation (`400`), per-owner 500-deck cap (`409`). **Server assigns `deckId`** (ignores any client-supplied ID or `ownerId`). Optional `Idempotency-Key` replays the same `201` envelope for the same owner without creating duplicates. |
 | `PUT /api/decks/{id}` | Same-origin CSRF check + required `If-Match: "rev-<n>"` (`428` if missing, `400` if malformed). Atomic compare-and-swap (`WHERE owner_id = ? AND deck_id = ? AND revision = ?`). Returns `404` if missing or owned by another user, `409 Conflict` with `{ currentRevision, serverVersion }` if revision is stale (**never silently overwrites**), or `200` with incremented `revision` and `ETag`. Supports owner-scoped `Idempotency-Key` replay. |
 | `DELETE /api/decks/{id}` | Same-origin CSRF check + required `If-Match: "rev-<n>"`. Atomic owner + revision check (`404` for missing/other-user, `409` for stale revision, `200` on delete). |
-| `GET /api/account/export` | Returns a versioned `UserAccountExport` JSON bundle of all cloud decks belonging exclusively to the verified owner (`Cache-Control: no-store`). |
-| `DELETE /api/account/data` | Same-origin CSRF check + explicit `{ "confirm": true }` body (`400` otherwise). Deletes all `private_decks` and `private_deck_idempotency` rows for the verified owner only. |
+| `GET /api/account/export` | Streams a versioned `UserAccountExport` JSON bundle using bounded paged database reads (50 decks/page) for the verified owner (`Cache-Control: no-store`). |
+| `DELETE /api/account/data` | Same-origin CSRF check + explicit `{ "confirm": true }` body (`400` otherwise). Deletes all `private_decks` rows for the verified owner and scrubs `private_deck_idempotency` rows to non-payload tombstones (`response_json = ''`) until 24-hour expiry so delayed create retries cannot recreate deleted decks. |
 
 Cursor traversal avoids duplicates and omissions caused by updates or deletion before the cursor, but is not a snapshot: decks inserted before the cursor appear on a subsequent refresh.
 

@@ -145,14 +145,15 @@ public enum MigrationAction
     KeepCloud
 }
 
-public sealed record MigrationDeckDecision(Guid LocalDeckId, MigrationAction Action, string? CopyName = null);
+public sealed record MigrationDeckDecision(Guid LocalDeckId, MigrationAction Action, string? CopyName = null, int? ItemIndex = null);
 
 public sealed record MigrationPlanItem(
     Deck LocalDeck,
     StoredDeckEnvelope? MatchingCloudById,
     StoredDeckEnvelope? MatchingCloudByName,
     MigrationAction RecommendedAction,
-    string Reason);
+    string Reason,
+    int ItemIndex = 0);
 
 public sealed record MigrationPreview(
     string OwnerId,

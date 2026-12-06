@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text.Json;
 using Spellbook.Models;
 
 namespace Spellbook.Services;
@@ -9,12 +11,13 @@ namespace Spellbook.Services;
 /// </summary>
 public sealed class InMemoryPrivateDeckRepository(TimeProvider? timeProvider = null) : IPrivateDeckRepository
 {
+    private static readonly JsonSerializerOptions HashOptions = new(JsonSerializerDefaults.Web);
     private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
     private readonly Lock _sync = new();
     private readonly Dictionary<(string OwnerId, Guid DeckId), StoredDeckEnvelope> _decks = new();
     private readonly Dictionary<(string OwnerId, string IdempotencyKey), IdempotencyEntry> _idempotency = new();
 
-    private sealed record IdempotencyEntry(string Operation, Guid DeckId, StoredDeckEnvelope? Envelope, DateTimeOffset ExpiresUtc);
+    private sealed record IdempotencyEntry(string Operation, Guid DeckId, string RequestHash, StoredDeckEnvelope? Envelope, DateTimeOffset ExpiresUtc);
 
     public Task<DeckPageResult> ListAsync(
         VerifiedOwnerContext? owner,
@@ -88,14 +91,17 @@ public sealed class InMemoryPrivateDeckRepository(TimeProvider? timeProvider = n
         if (keyError is not null)
             return Task.FromResult(DeckWriteResult.Invalid(keyError));
 
+        var requestHash = idempotencyKey is not null ? ComputeRequestHash("create", null, null, deck) : null;
+
         lock (_sync)
         {
             PruneExpiredReceipts();
             if (idempotencyKey is not null &&
                 _idempotency.TryGetValue((owner.OwnerId, idempotencyKey), out var prior))
             {
-                if (!string.Equals(prior.Operation, "create", StringComparison.Ordinal))
-                    return Task.FromResult(DeckWriteResult.Invalid("Idempotency key was already used for a different operation."));
+                if (!string.Equals(prior.Operation, "create", StringComparison.Ordinal) ||
+                    !string.Equals(prior.RequestHash, requestHash, StringComparison.Ordinal))
+                    return Task.FromResult(DeckWriteResult.Invalid("Idempotency key was already used for a different request."));
 
                 if (prior.Envelope is null)
                     return Task.FromResult(DeckWriteResult.NotFound("The previously saved deck was deleted."));
@@ -113,6 +119,11 @@ public sealed class InMemoryPrivateDeckRepository(TimeProvider? timeProvider = n
             storedDeck.Id = assignedId;
             storedDeck.UpdatedUtc = now;
 
+            // Validate the final stored clone after server-assigned ID and timestamp.
+            var storedError = DeckValidation.ValidateDeck(storedDeck);
+            if (storedError is not null)
+                return Task.FromResult(DeckWriteResult.Invalid(storedError));
+
             var envelope = new StoredDeckEnvelope
             {
                 SchemaVersion = PrivateStorageLimits.CurrentSchemaVersion,
@@ -127,7 +138,7 @@ public sealed class InMemoryPrivateDeckRepository(TimeProvider? timeProvider = n
 
             _decks[(owner.OwnerId, assignedId)] = envelope;
             if (idempotencyKey is not null)
-                _idempotency[(owner.OwnerId, idempotencyKey)] = new IdempotencyEntry("create", assignedId, DeckValidation.CloneEnvelope(envelope), now.AddHours(24));
+                _idempotency[(owner.OwnerId, idempotencyKey)] = new IdempotencyEntry("create", assignedId, requestHash!, DeckValidation.CloneEnvelope(envelope), now.AddHours(24));
 
             return Task.FromResult(DeckWriteResult.Ok(DeckValidation.CloneEnvelope(envelope)));
         }
@@ -157,14 +168,18 @@ public sealed class InMemoryPrivateDeckRepository(TimeProvider? timeProvider = n
         if (keyError is not null)
             return Task.FromResult(DeckWriteResult.Invalid(keyError));
 
+        var requestHash = idempotencyKey is not null ? ComputeRequestHash("update", deckId, expectedRevision, deck) : null;
+
         lock (_sync)
         {
             PruneExpiredReceipts();
             if (idempotencyKey is not null &&
                 _idempotency.TryGetValue((owner.OwnerId, idempotencyKey), out var prior))
             {
-                if (!string.Equals(prior.Operation, "update", StringComparison.Ordinal) || prior.DeckId != deckId)
-                    return Task.FromResult(DeckWriteResult.Invalid("Idempotency key was already used for a different operation."));
+                if (!string.Equals(prior.Operation, "update", StringComparison.Ordinal) ||
+                    prior.DeckId != deckId ||
+                    !string.Equals(prior.RequestHash, requestHash, StringComparison.Ordinal))
+                    return Task.FromResult(DeckWriteResult.Invalid("Idempotency key was already used for a different request."));
 
                 if (prior.Envelope is null)
                     return Task.FromResult(DeckWriteResult.NotFound("The previously saved deck was deleted."));
@@ -190,6 +205,11 @@ public sealed class InMemoryPrivateDeckRepository(TimeProvider? timeProvider = n
             updatedDeck.Id = deckId;
             updatedDeck.UpdatedUtc = now;
 
+            // Validate the final stored clone after server timestamp assignment.
+            var storedError = DeckValidation.ValidateDeck(updatedDeck);
+            if (storedError is not null)
+                return Task.FromResult(DeckWriteResult.Invalid(storedError));
+
             var updated = new StoredDeckEnvelope
             {
                 SchemaVersion = PrivateStorageLimits.CurrentSchemaVersion,
@@ -204,7 +224,7 @@ public sealed class InMemoryPrivateDeckRepository(TimeProvider? timeProvider = n
 
             _decks[(owner.OwnerId, deckId)] = updated;
             if (idempotencyKey is not null)
-                _idempotency[(owner.OwnerId, idempotencyKey)] = new IdempotencyEntry("update", deckId, DeckValidation.CloneEnvelope(updated), now.AddHours(24));
+                _idempotency[(owner.OwnerId, idempotencyKey)] = new IdempotencyEntry("update", deckId, requestHash!, DeckValidation.CloneEnvelope(updated), now.AddHours(24));
 
             return Task.FromResult(DeckWriteResult.Ok(DeckValidation.CloneEnvelope(updated)));
         }
@@ -286,9 +306,9 @@ public sealed class InMemoryPrivateDeckRepository(TimeProvider? timeProvider = n
             foreach (var key in deckKeys)
                 _decks.Remove(key);
 
-            var idemKeys = _idempotency.Keys.Where(k => string.Equals(k.OwnerId, owner.OwnerId, StringComparison.Ordinal)).ToList();
-            foreach (var key in idemKeys)
-                _idempotency.Remove(key);
+            // Retain non-payload tombstones until expiry so delayed create retries cannot recreate deleted data.
+            foreach (var key in _idempotency.Keys.Where(k => string.Equals(k.OwnerId, owner.OwnerId, StringComparison.Ordinal)).ToList())
+                _idempotency[key] = _idempotency[key] with { Envelope = null };
 
             return Task.FromResult(new AccountDeletionResult(true, deckKeys.Count, LocalGuestDataPreserved: true));
         }
@@ -296,6 +316,17 @@ public sealed class InMemoryPrivateDeckRepository(TimeProvider? timeProvider = n
 
     private static VerifiedOwnerContext RequireOwner(VerifiedOwnerContext? owner) =>
         owner ?? throw new UnauthorizedAccessException("An authenticated user session is required.");
+
+    private static string ComputeRequestHash(string operation, Guid? deckId, long? expectedRevision, Deck deck) =>
+        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            operation,
+            deckId,
+            expectedRevision,
+            deck.Name,
+            deck.Format,
+            deck.Cards
+        }, HashOptions)));
 
     private void PruneExpiredReceipts()
     {

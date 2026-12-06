@@ -622,6 +622,12 @@ public sealed class PrivateStorageTests
         var flakyPreview = await flakyService.PreviewMigrationAsync();
         flakyRepo.FailuresRemaining = 50;
         flakyRepo.ExceptionFactory = () => new HttpRequestException("Mid-migration outage");
+        var offlinePrecheck = await flakyService.ExecuteMigrationAsync(flakyPreview, [], userConfirmed: true);
+        TestChecks.IsFalse(offlinePrecheck.Succeeded);
+        TestChecks.IsTrue(offlinePrecheck.LocalDataPreserved);
+        TestChecks.AreEqual(StorageSyncState.SignedInOfflineFallback, flakyService.State);
+
+        flakyRepo.FailWritesOnly = true;
         var failedBatch = await flakyService.ExecuteMigrationAsync(
             flakyPreview,
             [
@@ -765,11 +771,13 @@ public sealed class PrivateStorageTests
     private sealed class FaultInjectingRepository(IPrivateDeckRepository inner) : IPrivateDeckRepository
     {
         public int FailuresRemaining { get; set; }
+        public bool FailWritesOnly { get; set; }
         public Func<Exception>? ExceptionFactory { get; set; }
         public DeckWriteResult? OverrideWriteResult { get; set; }
 
-        private void MaybeThrow()
+        private void MaybeThrow(bool isWrite = false)
         {
+            if (FailWritesOnly && !isWrite) return;
             if (FailuresRemaining > 0 && ExceptionFactory is not null)
             {
                 FailuresRemaining--;
@@ -779,7 +787,7 @@ public sealed class PrivateStorageTests
 
         public Task<DeckPageResult> ListAsync(VerifiedOwnerContext? owner, DeckPageRequest? page = null, CancellationToken cancellationToken = default)
         {
-            MaybeThrow();
+            MaybeThrow(isWrite: false);
             return inner.ListAsync(owner, page, cancellationToken);
         }
 
@@ -788,21 +796,21 @@ public sealed class PrivateStorageTests
 
         public Task<DeckWriteResult> CreateAsync(VerifiedOwnerContext? owner, Deck deck, string? idempotencyKey = null, CancellationToken cancellationToken = default)
         {
-            MaybeThrow();
+            MaybeThrow(isWrite: true);
             if (OverrideWriteResult is not null && FailuresRemaining-- > 0) return Task.FromResult(OverrideWriteResult);
             return inner.CreateAsync(owner, deck, idempotencyKey, cancellationToken);
         }
 
         public Task<DeckWriteResult> UpdateAsync(VerifiedOwnerContext? owner, Guid deckId, long expectedRevision, Deck deck, string? idempotencyKey = null, CancellationToken cancellationToken = default)
         {
-            MaybeThrow();
+            MaybeThrow(isWrite: true);
             if (OverrideWriteResult is not null && FailuresRemaining-- > 0) return Task.FromResult(OverrideWriteResult);
             return inner.UpdateAsync(owner, deckId, expectedRevision, deck, idempotencyKey, cancellationToken);
         }
 
         public Task<DeckDeleteResult> DeleteAsync(VerifiedOwnerContext? owner, Guid deckId, long expectedRevision, CancellationToken cancellationToken = default)
         {
-            MaybeThrow();
+            MaybeThrow(isWrite: true);
             return inner.DeleteAsync(owner, deckId, expectedRevision, cancellationToken);
         }
 

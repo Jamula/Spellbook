@@ -222,17 +222,29 @@ public sealed class PrivateDeckSyncReviewTests
         var service = new PrivateDeckSyncService(repo, local);
         await service.SignInAsync(Alice);
         var preview = await service.PreviewMigrationAsync();
+        Assert.AreEqual(0, preview.Items[0].ItemIndex);
+        Assert.AreEqual(1, preview.Items[1].ItemIndex);
         Assert.IsTrue((await service.ExecuteMigrationAsync(preview, [], true)).Succeeded);
         var keys = repo.Keys.Select(x => x.Key).ToArray();
         Assert.AreNotEqual(keys[0], keys[1]);
         Assert.IsTrue((await service.ExecuteMigrationAsync(preview, [], true)).Succeeded);
         Assert.AreEqual(keys[0], repo.Keys[2].Key);
         Assert.AreEqual(keys[1], repo.Keys[3].Key);
+
+        // Mutating the reviewed preview object after review is rejected rather than uploading unreviewed data
         preview.Items[0].LocalDeck.Name = "Changed";
-        Assert.IsTrue((await service.ExecuteMigrationAsync(preview, [], true)).Succeeded);
+        var mutatedResult = await service.ExecuteMigrationAsync(preview, [], true);
+        Assert.IsFalse(mutatedResult.Succeeded);
+        Assert.AreEqual(4, repo.Keys.Count);
+
+        // Creating a fresh preview after changing the local deck produces a new payload-specific key
+        local.Decks[0].Name = "Changed";
+        var freshPreview = await service.PreviewMigrationAsync();
+        Assert.IsTrue((await service.ExecuteMigrationAsync(freshPreview, [], true)).Succeeded);
         Assert.AreNotEqual(keys[0], repo.Keys[4].Key);
+
         await service.SignInAsync(Bob);
-        Assert.IsFalse((await service.ExecuteMigrationAsync(preview, [], true)).Succeeded);
+        Assert.IsFalse((await service.ExecuteMigrationAsync(freshPreview, [], true)).Succeeded);
     }
 
     [TestMethod]
@@ -299,7 +311,7 @@ public sealed class PrivateDeckSyncReviewTests
     }
 
     [TestMethod]
-    public async Task AccountExportRejectsOversizedUtf8BackupWithoutDownloadingOrDeletingData()
+    public async Task LargeAccountExportDownloadsBoundedRestorableChunks()
     {
         var repo = new TestRepository();
         for (var i = 0; i < 80; i++)
@@ -315,10 +327,19 @@ public sealed class PrivateDeckSyncReviewTests
         var service = new PrivateDeckSyncService(repo, local);
         await service.SignInAsync(Alice);
 
-        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () => await service.ExportAccountDataAsync());
-        Assert.IsNull(local.Export);
+        var export = await service.ExportAccountDataAsync();
+        Assert.AreEqual(80, export.Decks.Count);
+        Assert.IsTrue(local.Exports.Count >= 2);
+        var restoredNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (handle, payload) in local.Exports)
+        {
+            Assert.IsTrue(handle!.Contains("-part-", StringComparison.Ordinal));
+            Assert.IsTrue(Encoding.UTF8.GetByteCount(payload) <= 2_000_000);
+            foreach (var deck in new DeckStore(null!).ParseImport(payload))
+                restoredNames.Add(deck.Name);
+        }
+        Assert.AreEqual(80, restoredNames.Count);
         Assert.AreEqual(80, (await repo.Inner.ListAsync(Alice, new DeckPageRequest(Limit: 100))).TotalCount);
-        Assert.AreEqual(80, service.CachedCloudDecks.Count);
     }
 
     [TestMethod]
@@ -450,11 +471,335 @@ public sealed class PrivateDeckSyncReviewTests
         Assert.AreEqual(0, repo.Keys.Count);
     }
 
+    [TestMethod]
+    public async Task RepositoryValidatesFinalStoredCloneFingerprintsReceiptsAndRetainsAccountDeletionTombstones()
+    {
+        var clock = new TestClock { Now = DateTimeOffset.Parse("2026-12-05T00:00:00Z") };
+        var repo = new InMemoryPrivateDeckRepository(clock);
+
+        // Build a deck that sits right at the 256 KiB limit with a short timestamp
+        var deck = new Deck
+        {
+            Name = "Limit",
+            Format = "Modern",
+            UpdatedUtc = clock.Now,
+            Cards = Enumerable.Range(0, 1000).Select(i => new DeckCard
+            {
+                Name = $"{i:D4}-{new string('a', 100)}",
+                Section = new string('s', 75),
+                Quantity = 1
+            }).ToList()
+        };
+        var jsonOpts = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web);
+        var remaining = PrivateStorageLimits.MaxDeckPayloadBytes - Encoding.UTF8.GetByteCount(System.Text.Json.JsonSerializer.Serialize(deck, jsonOpts));
+        Assert.IsTrue(remaining > 0);
+        foreach (var card in deck.Cards)
+        {
+            var add = Math.Min(remaining, 200 - card.Name.Length);
+            card.Name += new string('x', add);
+            remaining -= add;
+        }
+        Assert.AreEqual(0, remaining);
+
+        var created = await repo.CreateAsync(Alice, deck, "near-limit-create");
+        Assert.IsTrue(created.Succeeded);
+
+        // Advance to a fractional-second timestamp (+8 bytes) -> UpdateAsync and CreateAsync must reject before committing
+        clock.Now = DateTimeOffset.Parse("2026-12-05T00:00:00.1234567+00:00");
+        var oversizedUpdate = await repo.UpdateAsync(Alice, created.Envelope!.DeckId, 1, deck);
+        Assert.AreEqual(DeckWriteStatus.InvalidInput, oversizedUpdate.Status);
+        Assert.AreEqual(1L, (await repo.GetAsync(Alice, created.Envelope.DeckId))!.Revision);
+        Assert.AreEqual(DeckWriteStatus.InvalidInput, (await repo.CreateAsync(Bob, deck)).Status);
+
+        // Idempotency receipt checks request payload and expectedRevision fingerprint
+        var baseDeck = new Deck { Name = "Fingerprinted", Format = "Modern" };
+        var fpCreated = await repo.CreateAsync(Alice, baseDeck, "fp-create");
+        Assert.IsTrue(fpCreated.Succeeded);
+        Assert.AreEqual(DeckWriteStatus.InvalidInput, (await repo.CreateAsync(Alice, new Deck { Name = "Other", Format = "Modern" }, "fp-create")).Status);
+
+        var fpUpdated = await repo.UpdateAsync(Alice, fpCreated.Envelope!.DeckId, 1, new Deck { Name = "Rev2", Format = "Modern" }, "fp-update");
+        Assert.IsTrue(fpUpdated.Succeeded);
+        Assert.AreEqual(DeckWriteStatus.InvalidInput, (await repo.UpdateAsync(Alice, fpCreated.Envelope.DeckId, 1, new Deck { Name = "Different", Format = "Modern" }, "fp-update")).Status);
+        Assert.AreEqual(DeckWriteStatus.InvalidInput, (await repo.UpdateAsync(Alice, fpCreated.Envelope.DeckId, 2, new Deck { Name = "Rev2", Format = "Modern" }, "fp-update")).Status);
+
+        // Account deletion retains non-payload tombstones so delayed create retries cannot recreate deleted data
+        var deleted = await repo.DeleteAllForOwnerAsync(Alice, confirmed: true);
+        Assert.IsTrue(deleted.Succeeded);
+        var delayedCreate = await repo.CreateAsync(Alice, baseDeck, "fp-create");
+        Assert.AreEqual(DeckWriteStatus.NotFound, delayedCreate.Status);
+        Assert.AreEqual(0, (await repo.ListAsync(Alice)).TotalCount);
+    }
+
+    [TestMethod]
+    public async Task FailedRecoveryLoadResetsReadinessAndInvalidSaveArgsDoNotPersistDraft()
+    {
+        var js = new StorageJs();
+        var repo = new TestRepository();
+        var backing = new DeckStoreLocalBackingStore(new DeckStore(js), js);
+        var service = new PrivateDeckSyncService(repo, backing);
+
+        // Sign in as Alice cleanly (_recoveryReady becomes true)
+        await service.SignInAsync(Alice);
+        Assert.IsTrue((await service.CreateCloudDeckAsync(new Deck { Name = "Alice Deck" })).Succeeded);
+
+        // Invalid deckId or expectedRevision fails BEFORE persisting any recovery draft
+        Assert.AreEqual(DeckWriteStatus.NotFound, (await service.SaveCloudDeckAsync(Guid.Empty, 1, new Deck { Name = "Bad Id" })).Status);
+        Assert.AreEqual(DeckWriteStatus.InvalidInput, (await service.SaveCloudDeckAsync(Guid.NewGuid(), 0, new Deck { Name = "Bad Rev" })).Status);
+        Assert.AreEqual(0, service.RecoveryDrafts.Count);
+        Assert.IsFalse(js.Keys.Any(k => k.StartsWith("spellbook.private-draft.", StringComparison.Ordinal)));
+
+        // Corrupt Bob's recovery draft storage and sign in as Bob: _recoveryReady MUST reset to false
+        var badDraft = new PrivateDeckSyncService.RecoveryDraft("bob-key", null, null, new Deck { Name = "Bob" }, DateTimeOffset.UtcNow);
+        await backing.SaveRecoveryDraftAsync(Bob.OwnerId, badDraft);
+        var bobKey = js.Keys.Single(k => k.StartsWith("spellbook.private-draft.", StringComparison.Ordinal));
+        js.Replace(bobKey, "{corrupt");
+
+        await Assert.ThrowsExactlyAsync<System.Text.Json.JsonException>(async () => await service.SignInAsync(Bob));
+        var blockedSave = await service.CreateCloudDeckAsync(new Deck { Name = "Must Fail Closed" });
+        Assert.AreEqual(DeckWriteStatus.InvalidInput, blockedSave.Status);
+        Assert.AreEqual(1, repo.Keys.Count); // only Alice's earlier save hit repo
+    }
+
+    [TestMethod]
+    public async Task DuplicateLocalIdsDecideIndependentlyDriftRequiresNewPreviewAndSameNameMatchesIdentical()
+    {
+        var repo = new TestRepository();
+        // Cloud has two same-name decks: first differs, second matches local content
+        await repo.Inner.CreateAsync(Alice, new Deck { Name = "Burn", Format = "Modern", Cards = [new DeckCard { Name = "Shock", Quantity = 4, Section = "Main" }] });
+        var identicalCloud = (await repo.Inner.CreateAsync(Alice, new Deck { Name = "Burn", Format = "Modern", Cards = [new DeckCard { Name = "Lightning Bolt", Quantity = 4, Section = "Main" }] })).Envelope!;
+
+        var sharedId = Guid.NewGuid();
+        var local = new LocalStore
+        {
+            Decks =
+            [
+                new Deck { Id = sharedId, Name = "Dup One", Format = "Modern" },
+                new Deck { Id = sharedId, Name = "Dup Two", Format = "Modern" },
+                new Deck { Name = "Burn", Format = "Modern", Cards = [new DeckCard { Name = "Lightning Bolt", Quantity = 4, Section = "Main" }] }
+            ]
+        };
+        var service = new PrivateDeckSyncService(repo, local);
+        await service.SignInAsync(Alice);
+
+        var preview = await service.PreviewMigrationAsync();
+        // Third item ("Burn") must skip as identical rather than classifying as name collision
+        Assert.AreEqual(MigrationAction.SkipIdentical, preview.Items[2].RecommendedAction);
+        Assert.AreEqual(identicalCloud.DeckId, preview.Items[2].MatchingCloudByName!.DeckId);
+
+        // Ambiguous decision without ItemIndex for duplicate LocalDeckId is rejected cleanly
+        var ambiguous = await service.ExecuteMigrationAsync(preview, [new(sharedId, MigrationAction.UploadNew)], true);
+        Assert.IsFalse(ambiguous.Succeeded);
+        // Invalid decision variants (unknown action, out-of-range index, duplicate index) rejected cleanly
+        Assert.IsFalse((await service.ExecuteMigrationAsync(preview, [new(sharedId, (MigrationAction)999, ItemIndex: 0)], true)).Succeeded);
+        Assert.IsFalse((await service.ExecuteMigrationAsync(preview, [new(sharedId, MigrationAction.UploadNew, ItemIndex: 99)], true)).Succeeded);
+        Assert.IsFalse((await service.ExecuteMigrationAsync(preview, [new(sharedId, MigrationAction.UploadNew, ItemIndex: 0), new(sharedId, MigrationAction.KeepCloud, ItemIndex: 0)], true)).Succeeded);
+
+        // Local drift before execution rejects preview
+        local.Decks.Add(new Deck { Name = "Added Later" });
+        var localDrifted = await service.ExecuteMigrationAsync(preview, [], true);
+        Assert.IsFalse(localDrifted.Succeeded);
+        local.Decks.RemoveAt(local.Decks.Count - 1);
+
+        // Cloud drift before execution rejects preview
+        var extraCloud = (await repo.Inner.CreateAsync(Alice, new Deck { Name = "Cloud Drift" })).Envelope!;
+        var cloudDrifted = await service.ExecuteMigrationAsync(preview, [], true);
+        Assert.IsFalse(cloudDrifted.Succeeded);
+        await repo.Inner.DeleteAsync(Alice, extraCloud.DeckId, extraCloud.Revision);
+
+        // Independent decisions using ItemIndex for duplicate LocalDeckId succeed
+        var result = await service.ExecuteMigrationAsync(
+            preview,
+            [
+                new(sharedId, MigrationAction.UploadNew, ItemIndex: 0),
+                new(sharedId, MigrationAction.KeepBothAsCopy, "Dup Two Custom", ItemIndex: 1)
+            ],
+            true);
+        Assert.IsTrue(result.Succeeded);
+        Assert.AreEqual(1, result.UploadedCount);
+        Assert.AreEqual(1, result.CopiedCount);
+        Assert.AreEqual(1, result.SkippedCount);
+    }
+
+    [TestMethod]
+    public async Task AccountDeletionDrainsInFlightMutationsRetiresDraftsInvalidatesPreviewsAndKeepsSessionUsable()
+    {
+        var repo = new TestRepository();
+        var local = new LocalStore { Decks = [new Deck { Name = "Guest Deck" }] };
+        var service = new PrivateDeckSyncService(repo, local, maxTransientRetries: 0);
+        await service.SignInAsync(Alice);
+        var preDeletePreview = await service.PreviewMigrationAsync();
+
+        // Seed a persisted recovery draft from an earlier failed write
+        repo.CreateHook = (o, d, k, ct) => throw new HttpRequestException("offline");
+        Assert.AreEqual(DeckWriteStatus.Offline, (await service.CreateCloudDeckAsync(new Deck { Name = "Offline Draft" })).Status);
+        Assert.AreEqual(1, service.RecoveryDrafts.Count);
+
+        // Start an in-flight write that waits until cancelled or released
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observedCancellation = false;
+        repo.CreateHook = async (o, d, k, ct) =>
+        {
+            started.SetResult();
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                observedCancellation = true;
+                throw;
+            }
+            return await repo.Inner.CreateAsync(o, d, k, ct);
+        };
+        var inFlight = service.CreateCloudDeckAsync(new Deck { Name = "In Flight" });
+        await started.Task;
+
+        // Account deletion cancels & drains in-flight write, deletes server data, retires durable drafts, and leaves session usable
+        var deleted = await service.DeleteAccountDataAsync(userConfirmed: true);
+        Assert.IsTrue(deleted.Succeeded);
+        Assert.IsTrue(observedCancellation);
+        await Assert.ThrowsAsync<OperationCanceledException>(async () => await inFlight);
+        Assert.AreEqual(0, service.RecoveryDrafts.Count);
+        Assert.AreEqual(StorageSyncState.SignedInSynced, service.State);
+        Assert.AreEqual("Guest Deck", local.Decks.Single().Name);
+
+        // Pre-deletion migration preview is invalidated
+        Assert.IsFalse((await service.ExecuteMigrationAsync(preDeletePreview, [], true)).Succeeded);
+
+        // Signed-in session remains usable for new saves after deletion
+        repo.CreateHook = null;
+        var postDeleteSave = await service.CreateCloudDeckAsync(new Deck { Name = "Fresh After Delete" });
+        Assert.IsTrue(postDeleteSave.Succeeded);
+        Assert.AreEqual(1, (await repo.Inner.ListAsync(Alice)).TotalCount);
+
+        // If durable draft removal fails during deletion, session transitions to ErrorPreservingLocal and disables saves
+        repo.CreateHook = (o, d, k, ct) => throw new HttpRequestException("offline");
+        await service.CreateCloudDeckAsync(new Deck { Name = "Stuck Draft" });
+        local.FailDraftDelete = true;
+        var delWithDraftFailure = await service.DeleteAccountDataAsync(userConfirmed: true);
+        Assert.IsTrue(delWithDraftFailure.Succeeded);
+        Assert.AreEqual(StorageSyncState.ErrorPreservingLocal, service.State);
+        repo.CreateHook = null;
+        Assert.AreEqual(DeckWriteStatus.InvalidInput, (await service.CreateCloudDeckAsync(new Deck { Name = "Blocked" })).Status);
+    }
+
+    [TestMethod]
+    public async Task StaleRefreshAndDelayedReplayDoNotDowngradeCacheOrClearNewerConflicts()
+    {
+        var repo = new TestRepository();
+        var local = new LocalStore();
+        var service = new PrivateDeckSyncService(repo, local, maxTransientRetries: 0);
+        await service.SignInAsync(Alice);
+        var created = (await service.CreateCloudDeckAsync(new Deck { Name = "Rev 1" })).Envelope!;
+
+        // Gate a refresh that captures rev 1 while a mutation commits rev 2
+        var refreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refreshGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var listCalls = 0;
+        repo.ListHook = async (owner, request, ct) =>
+        {
+            listCalls++;
+            var snapshot = await repo.Inner.ListAsync(owner, request, ct);
+            if (listCalls == 1)
+            {
+                refreshStarted.SetResult();
+                await refreshGate.Task;
+            }
+            return snapshot;
+        };
+
+        var refreshTask = service.RefreshFromCloudAsync();
+        await refreshStarted.Task;
+        var rev2 = await service.SaveCloudDeckAsync(created.DeckId, 1, new Deck { Name = "Rev 2" });
+        Assert.IsTrue(rev2.Succeeded);
+        refreshGate.SetResult();
+        var refreshed = await refreshTask;
+        Assert.AreEqual(2L, refreshed.Single().Revision);
+        Assert.AreEqual("Rev 2", service.CachedCloudDecks.Single().Deck.Name);
+
+        // Trigger a conflict at rev 3 (device 2 saves rev 3 directly in repo)
+        repo.ListHook = null;
+        await repo.Inner.UpdateAsync(Alice, created.DeckId, 2, new Deck { Name = "Rev 3 Server" });
+        var conflict = await service.SaveCloudDeckAsync(created.DeckId, 2, new Deck { Name = "Local Conflict Edit" });
+        Assert.AreEqual(DeckWriteStatus.Conflict, conflict.Status);
+        Assert.AreEqual(1, service.PendingConflicts.Count);
+
+        // Simulate a stale historical idempotent replay returning rev 2 -> must NOT downgrade cache or clear rev 3 conflict
+        repo.UpdateHook = (o, id, exp, d, k, ct) => Task.FromResult(DeckWriteResult.Ok(rev2.Envelope!, idempotentReplay: true));
+        await service.SaveCloudDeckAsync(created.DeckId, 1, new Deck { Name = "Rev 2" }, "stale-replay");
+        Assert.AreEqual(1, service.PendingConflicts.Count);
+        Assert.AreEqual(StorageSyncState.ConflictPending, service.State);
+    }
+
+    [TestMethod]
+    public async Task ConflictResolutionLoadsLiveServerStateAndDiscardDraftExportsAndRetires()
+    {
+        var repo = new TestRepository();
+        var local = new LocalStore();
+        var service = new PrivateDeckSyncService(repo, local, maxTransientRetries: 0);
+        await service.SignInAsync(Alice);
+        var created = (await service.CreateCloudDeckAsync(new Deck { Name = "V1" })).Envelope!;
+
+        // Device 2 advances server to rev 2; Device 1 hits conflict
+        await repo.Inner.UpdateAsync(Alice, created.DeckId, 1, new Deck { Name = "V2" });
+        var conflict = (await service.SaveCloudDeckAsync(created.DeckId, 1, new Deck { Name = "Local V2" })).ConflictDetails!;
+        Assert.AreEqual(1, service.RecoveryDrafts.Count);
+
+        // Before KeepServer runs, Device 2 advances server to rev 3 -> KeepServer must load rev 3, not downgrade to rev 2
+        await repo.Inner.UpdateAsync(Alice, created.DeckId, 2, new Deck { Name = "V3 Latest" });
+        var kept = await service.ResolveConflictAsync(conflict, ConflictResolutionChoice.KeepServer);
+        Assert.IsTrue(kept.Succeeded);
+        Assert.AreEqual(3L, kept.Envelope!.Revision);
+        Assert.AreEqual("V3 Latest", service.CachedCloudDecks.Single().Deck.Name);
+        Assert.AreEqual(0, service.RecoveryDrafts.Count);
+
+        // Trigger another conflict, then delete on server before KeepServer -> cache removes deleted deck, returns NotFound
+        await repo.Inner.UpdateAsync(Alice, created.DeckId, 3, new Deck { Name = "V4" });
+        var conflict2 = (await service.SaveCloudDeckAsync(created.DeckId, 3, new Deck { Name = "Local V4" })).ConflictDetails!;
+        await repo.Inner.DeleteAsync(Alice, created.DeckId, 4);
+        var keptDeleted = await service.ResolveConflictAsync(conflict2, ConflictResolutionChoice.KeepServer);
+        Assert.AreEqual(DeckWriteStatus.NotFound, keptDeleted.Status);
+        Assert.AreEqual(0, service.CachedCloudDecks.Count);
+
+        // Same for SaveLocalAsCopy when original deck was deleted on server: copy is created, deleted original is NOT resurrected
+        var created2 = (await service.CreateCloudDeckAsync(new Deck { Name = "Original" })).Envelope!;
+        await repo.Inner.UpdateAsync(Alice, created2.DeckId, 1, new Deck { Name = "Server Edit" });
+        var conflict3 = (await service.SaveCloudDeckAsync(created2.DeckId, 1, new Deck { Name = "Copy Me" })).ConflictDetails!;
+        await repo.Inner.DeleteAsync(Alice, created2.DeckId, 2);
+        var copied = await service.ResolveConflictAsync(conflict3, ConflictResolutionChoice.SaveLocalAsCopy);
+        Assert.IsTrue(copied.Succeeded);
+        Assert.AreEqual(1, service.CachedCloudDecks.Count);
+        Assert.AreEqual("Copy Me (Local copy)", service.CachedCloudDecks.Single().Deck.Name);
+        Assert.AreEqual(0, service.RecoveryDrafts.Count);
+
+        // User-confirmed DiscardRecoveryDraftAsync exports backup before removing and refuses unconfirmed discard
+        repo.CreateHook = (o, d, k, ct) => throw new HttpRequestException("offline");
+        await service.CreateCloudDeckAsync(new Deck { Name = "Failed Draft" });
+        var draftKey = service.RecoveryDrafts.Single().Key;
+        Assert.AreEqual(DeckWriteStatus.InvalidInput, (await service.DiscardRecoveryDraftAsync(draftKey, userConfirmed: false)).Status);
+        Assert.AreEqual(DeckWriteStatus.NotFound, (await service.DiscardRecoveryDraftAsync("missing", userConfirmed: true)).Status);
+
+        local.ExportHook = () => throw new IOException("Export blocked");
+        Assert.AreEqual(DeckWriteStatus.InvalidInput, (await service.DiscardRecoveryDraftAsync(draftKey, userConfirmed: true, exportBeforeDiscard: true)).Status);
+        Assert.AreEqual(1, service.RecoveryDrafts.Count);
+
+        local.ExportHook = null;
+        var discarded = await service.DiscardRecoveryDraftAsync(draftKey, userConfirmed: true, exportBeforeDiscard: true);
+        Assert.IsTrue(discarded.Succeeded);
+        Assert.AreEqual(0, service.RecoveryDrafts.Count);
+        Assert.AreEqual("Failed Draft", new DeckStore(null!).ParseImport(local.Export!).Single().Name);
+
+        service.SignOut();
+        Assert.AreEqual(DeckWriteStatus.Unauthorized, (await service.DiscardRecoveryDraftAsync(draftKey, userConfirmed: true)).Status);
+    }
+
     private sealed class LocalStore : ILocalDeckBackingStore, IRecoveryDraftBackingStore
     {
         public List<Deck> Decks { get; set; } = [];
         public string? Export { get; private set; }
+        public List<(string? Handle, string Payload)> Exports { get; } = [];
         public Func<Task>? ExportHook { get; set; }
+        public bool FailDraftDelete { get; set; }
         private readonly Dictionary<(string Owner, string Key), PrivateDeckSyncService.RecoveryDraft> _drafts = [];
         public Task<IReadOnlyList<PrivateDeckSyncService.RecoveryDraft>> LoadRecoveryDraftsAsync(string ownerId, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<PrivateDeckSyncService.RecoveryDraft>>(_drafts.Where(x => x.Key.Owner == ownerId).Select(x => x.Value).ToList());
@@ -465,6 +810,7 @@ public sealed class PrivateDeckSyncReviewTests
         }
         public Task DeleteRecoveryDraftAsync(string ownerId, PrivateDeckSyncService.RecoveryDraft draft, CancellationToken cancellationToken = default)
         {
+            if (FailDraftDelete) throw new IOException("Delete failed");
             _drafts.Remove((ownerId, draft.Key));
             return Task.CompletedTask;
         }
@@ -474,8 +820,8 @@ public sealed class PrivateDeckSyncReviewTests
         {
             if (ExportHook is not null) await ExportHook();
             Export = jsonPayload;
+            Exports.Add((ownerHandle, jsonPayload));
         }
-
     }
 
     private sealed class TestClock : TimeProvider
@@ -517,6 +863,7 @@ public sealed class PrivateDeckSyncReviewTests
         public List<(string? Owner, string? Key)> Keys { get; } = [];
         public Func<VerifiedOwnerContext?, DeckPageRequest?, CancellationToken, Task<DeckPageResult>>? ListHook { get; set; }
         public Func<VerifiedOwnerContext?, Deck, string?, CancellationToken, Task<DeckWriteResult>>? CreateHook { get; set; }
+        public Func<VerifiedOwnerContext?, Guid, long, Deck, string?, CancellationToken, Task<DeckWriteResult>>? UpdateHook { get; set; }
         public Task<DeckPageResult> ListAsync(VerifiedOwnerContext? owner, DeckPageRequest? page = null, CancellationToken cancellationToken = default) =>
             ListHook?.Invoke(owner, page, cancellationToken) ?? Inner.ListAsync(owner, page, cancellationToken);
         public Task<StoredDeckEnvelope?> GetAsync(VerifiedOwnerContext? owner, Guid deckId, CancellationToken cancellationToken = default) => Inner.GetAsync(owner, deckId, cancellationToken);
@@ -525,7 +872,8 @@ public sealed class PrivateDeckSyncReviewTests
             Keys.Add((owner?.OwnerId, idempotencyKey));
             return CreateHook?.Invoke(owner, deck, idempotencyKey, cancellationToken) ?? Inner.CreateAsync(owner, deck, idempotencyKey, cancellationToken);
         }
-        public Task<DeckWriteResult> UpdateAsync(VerifiedOwnerContext? owner, Guid deckId, long expectedRevision, Deck deck, string? idempotencyKey = null, CancellationToken cancellationToken = default) => Inner.UpdateAsync(owner, deckId, expectedRevision, deck, idempotencyKey, cancellationToken);
+        public Task<DeckWriteResult> UpdateAsync(VerifiedOwnerContext? owner, Guid deckId, long expectedRevision, Deck deck, string? idempotencyKey = null, CancellationToken cancellationToken = default) =>
+            UpdateHook?.Invoke(owner, deckId, expectedRevision, deck, idempotencyKey, cancellationToken) ?? Inner.UpdateAsync(owner, deckId, expectedRevision, deck, idempotencyKey, cancellationToken);
         public Task<DeckDeleteResult> DeleteAsync(VerifiedOwnerContext? owner, Guid deckId, long expectedRevision, CancellationToken cancellationToken = default) => Inner.DeleteAsync(owner, deckId, expectedRevision, cancellationToken);
         public Task<UserAccountExport> ExportAllAsync(VerifiedOwnerContext? owner, CancellationToken cancellationToken = default) => Inner.ExportAllAsync(owner, cancellationToken);
         public Task<AccountDeletionResult> DeleteAllForOwnerAsync(VerifiedOwnerContext? owner, bool confirmed, CancellationToken cancellationToken = default) => Inner.DeleteAllForOwnerAsync(owner, confirmed, cancellationToken);

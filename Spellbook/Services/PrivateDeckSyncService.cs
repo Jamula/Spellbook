@@ -93,19 +93,36 @@ public sealed class PrivateDeckSyncService(
     private readonly Dictionary<Guid, StoredDeckEnvelope> _cachedCloudDecks = new();
     private readonly Dictionary<Guid, DeckConflictDetails> _pendingConflicts = new();
     private readonly Dictionary<string, Dictionary<string, RecoveryDraft>> _drafts = new(StringComparer.Ordinal);
+    private readonly HashSet<Task> _inFlightMutations = [];
+    private readonly Lock _mutationLock = new();
     private static readonly ConditionalWeakTable<MigrationPreview, PreviewIdentity> PreviewIdentities = new();
     private readonly object _instanceIdentity = new();
+    private CancellationTokenSource _sessionCts = new();
     private long _generation;
+    private long _mutationVersion;
     private bool _recoveryReady;
+    private bool _deletionInProgress;
     private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
 
     public sealed record RecoveryDraft(string Key, Guid? DeckId, long? ExpectedRevision, Deck Deck, DateTimeOffset CreatedUtc);
-    private sealed class PreviewIdentity(object service, long generation, DateTimeOffset createdUtc)
+    private sealed class PreviewIdentity(
+        object service,
+        long generation,
+        DateTimeOffset createdUtc,
+        IReadOnlyList<Deck> reviewedLocalSnapshot,
+        string localSnapshotHash,
+        string cloudSnapshotHash,
+        IReadOnlyList<MigrationPlanItem> immutableItems)
     {
         public string Id { get; } = Guid.NewGuid().ToString("N");
         public object Service { get; } = service;
         public long Generation { get; } = generation;
         public DateTimeOffset CreatedUtc { get; } = createdUtc;
+        public IReadOnlyList<Deck> ReviewedLocalSnapshot { get; } = reviewedLocalSnapshot;
+        public string LocalSnapshotHash { get; } = localSnapshotHash;
+        public string CloudSnapshotHash { get; } = cloudSnapshotHash;
+        public IReadOnlyList<MigrationPlanItem> ImmutableItems { get; } = immutableItems;
+        public bool ExecutionStarted { get; set; }
     }
 
     public StorageSyncState State { get; private set; } = StorageSyncState.GuestLocalOnly;
@@ -133,7 +150,7 @@ public sealed class PrivateDeckSyncService(
         cancellationToken.ThrowIfCancellationRequested();
 
         // Always wipe the previous user's private cache before switching accounts.
-        _generation++;
+        RotateSession();
         ClearPrivateState();
         ActiveOwner = owner;
 
@@ -174,7 +191,7 @@ public sealed class PrivateDeckSyncService(
 
     public void SignOut()
     {
-        _generation++;
+        RotateSession();
         ClearPrivateState();
         ActiveOwner = null;
         State = StorageSyncState.GuestLocalOnly;
@@ -187,14 +204,27 @@ public sealed class PrivateDeckSyncService(
 
         try
         {
-            var all = await LoadAllCloudDecksAsync(owner, generation, cancellationToken);
-            EnsureCurrent(owner, generation);
-            _cachedCloudDecks.Clear();
-            foreach (var envelope in all)
-                _cachedCloudDecks[envelope.DeckId] = DeckValidation.CloneEnvelope(envelope);
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                var startMutationVersion = Volatile.Read(ref _mutationVersion);
+                var all = await LoadAllCloudDecksAsync(owner, generation, cancellationToken);
+                EnsureCurrent(owner, generation);
+                if (Volatile.Read(ref _mutationVersion) != startMutationVersion)
+                {
+                    if (!HasInFlightMutations() && attempt < 2)
+                        continue;
+                    return CachedCloudDecks;
+                }
 
-            LastError = null;
-            State = _pendingConflicts.Count > 0 ? StorageSyncState.ConflictPending : StorageSyncState.SignedInSynced;
+                _cachedCloudDecks.Clear();
+                foreach (var envelope in all)
+                    _cachedCloudDecks[envelope.DeckId] = DeckValidation.CloneEnvelope(envelope);
+
+                LastError = null;
+                State = _pendingConflicts.Count > 0 ? StorageSyncState.ConflictPending : StorageSyncState.SignedInSynced;
+                return CachedCloudDecks;
+            }
+
             return CachedCloudDecks;
         }
         catch (Exception ex) when (IsTransient(ex, cancellationToken))
@@ -236,6 +266,18 @@ public sealed class PrivateDeckSyncService(
         var owner = ActiveOwner;
         if (owner is null)
             return DeckWriteResult.Unauthorized("Sign in to update cloud decks.");
+        if (deckId == Guid.Empty)
+        {
+            var notFound = DeckWriteResult.NotFound();
+            ApplyWriteOutcome(notFound);
+            return notFound;
+        }
+        if (expectedRevision < 1)
+        {
+            var invalidRevision = DeckWriteResult.Invalid("Expected revision must be at least 1.");
+            ApplyWriteOutcome(invalidRevision);
+            return invalidRevision;
+        }
         var error = DeckValidation.ValidateDeck(deck);
         if (error is not null)
         {
@@ -260,8 +302,66 @@ public sealed class PrivateDeckSyncService(
         return WriteDraftAsync(owner, _generation, CloneDraft(draft), cancellationToken);
     }
 
-    private async Task<DeckWriteResult> WriteDraftAsync(VerifiedOwnerContext owner, long generation, RecoveryDraft draft, CancellationToken cancellationToken)
+    public async Task<DeckDeleteResult> DiscardRecoveryDraftAsync(
+        string key,
+        bool userConfirmed,
+        bool exportBeforeDiscard = true,
+        CancellationToken cancellationToken = default)
     {
+        var owner = ActiveOwner;
+        if (owner is null)
+            return new DeckDeleteResult(DeckWriteStatus.Unauthorized, ErrorMessage: "Sign in to manage recovery drafts.");
+        if (!userConfirmed)
+            return new DeckDeleteResult(DeckWriteStatus.InvalidInput, ErrorMessage: "Explicit confirmation is required before discarding a recovery draft.");
+        if (!_drafts.TryGetValue(owner.OwnerId, out var drafts) || !drafts.TryGetValue(key, out var draft))
+            return new DeckDeleteResult(DeckWriteStatus.NotFound, ErrorMessage: "Recovery draft not found.");
+
+        var generation = _generation;
+        if (exportBeforeDiscard)
+        {
+            try
+            {
+                var json = JsonSerializer.Serialize(new List<Deck> { DeckValidation.CloneDeck(draft.Deck) }, ExportOptions);
+                EnsureRestorableBackup(json, 1);
+                await localStore.ExportRecoveryBackupAsync(owner.DisplayHandle ?? "draft", json, cancellationToken);
+                EnsureCurrent(owner, generation);
+            }
+            catch (Exception ex) when (IsLocalStorageFailure(ex))
+            {
+                EnsureCurrent(owner, generation);
+                LastError = "Recovery draft was kept because exporting a backup failed.";
+                State = StorageSyncState.ErrorPreservingLocal;
+                return new DeckDeleteResult(DeckWriteStatus.InvalidInput, ErrorMessage: LastError);
+            }
+        }
+
+        if (localStore is IRecoveryDraftBackingStore recoveryStore)
+        {
+            try
+            {
+                await recoveryStore.DeleteRecoveryDraftAsync(owner.OwnerId, draft, cancellationToken);
+                EnsureCurrent(owner, generation);
+            }
+            catch (Exception ex) when (IsLocalStorageFailure(ex))
+            {
+                EnsureCurrent(owner, generation);
+                LastError = "Recovery draft could not be removed from local storage.";
+                State = StorageSyncState.ErrorPreservingLocal;
+                return new DeckDeleteResult(DeckWriteStatus.InvalidInput, ErrorMessage: LastError);
+            }
+        }
+
+        drafts.Remove(key);
+        return new DeckDeleteResult(DeckWriteStatus.Succeeded, Deleted: true);
+    }
+
+    private Task<DeckWriteResult> WriteDraftAsync(VerifiedOwnerContext owner, long generation, RecoveryDraft draft, CancellationToken cancellationToken) =>
+        TrackMutationAsync(() => WriteDraftCoreAsync(owner, generation, draft, cancellationToken));
+
+    private async Task<DeckWriteResult> WriteDraftCoreAsync(VerifiedOwnerContext owner, long generation, RecoveryDraft draft, CancellationToken cancellationToken)
+    {
+        if (_deletionInProgress)
+            return DeckWriteResult.Invalid("Account deletion is in progress; cloud saves are paused.");
         if (!_recoveryReady || localStore is not IRecoveryDraftBackingStore recoveryStore)
         {
             var unavailable = DeckWriteResult.Invalid("Durable recovery storage is unavailable; cloud save was not attempted.");
@@ -273,12 +373,11 @@ public sealed class PrivateDeckSyncService(
             return DeckWriteResult.Invalid(keyError);
         if (!_drafts.TryGetValue(owner.OwnerId, out var drafts))
             _drafts[owner.OwnerId] = drafts = new(StringComparer.Ordinal);
-        if (drafts.TryGetValue(draft.Key, out var previous) &&
-            (previous.DeckId != draft.DeckId || previous.ExpectedRevision != draft.ExpectedRevision ||
-             PayloadHash(previous.Deck) != PayloadHash(draft.Deck)))
-            return DeckWriteResult.Invalid("Recovery key is already associated with a different save.");
-        if (previous is not null)
+        if (drafts.TryGetValue(draft.Key, out var previous))
         {
+            if (previous.DeckId != draft.DeckId || previous.ExpectedRevision != draft.ExpectedRevision ||
+                PayloadHash(previous.Deck) != PayloadHash(draft.Deck))
+                return DeckWriteResult.Invalid("Recovery key is already associated with a different save.");
             if (IsRetryExpired(previous.CreatedUtc))
                 return DeckWriteResult.Invalid("The retry safety window has expired. Keep this draft and reconcile it with cloud data before saving again.");
             draft = CloneDraft(previous);
@@ -296,6 +395,8 @@ public sealed class PrivateDeckSyncService(
             ApplyWriteOutcome(failure);
             return failure;
         }
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _sessionCts.Token);
         var result = await ExecuteWriteWithRetryAsync(
             ct =>
             {
@@ -305,7 +406,7 @@ public sealed class PrivateDeckSyncService(
                 return draft.DeckId is Guid id
                     ? repository.UpdateAsync(owner, id, draft.ExpectedRevision!.Value, draft.Deck, draft.Key, ct)
                     : repository.CreateAsync(owner, draft.Deck, draft.Key, ct);
-            }, cancellationToken);
+            }, linked.Token);
         EnsureCurrent(owner, generation);
         result = NormalizeWriteResult(result, owner);
         if (result.Succeeded && drafts.TryGetValue(draft.Key, out var stored) &&
@@ -329,22 +430,32 @@ public sealed class PrivateDeckSyncService(
         return result;
     }
 
-    public async Task<DeckDeleteResult> DeleteCloudDeckAsync(
+    public Task<DeckDeleteResult> DeleteCloudDeckAsync(
         Guid deckId,
         long expectedRevision,
         bool userConfirmed,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        TrackMutationAsync(() => DeleteCloudDeckCoreAsync(deckId, expectedRevision, userConfirmed, cancellationToken));
+
+    private async Task<DeckDeleteResult> DeleteCloudDeckCoreAsync(
+        Guid deckId,
+        long expectedRevision,
+        bool userConfirmed,
+        CancellationToken cancellationToken)
     {
         var owner = ActiveOwner;
         if (owner is null)
             return new DeckDeleteResult(DeckWriteStatus.Unauthorized, ErrorMessage: "Sign in to delete cloud decks.");
+        if (_deletionInProgress)
+            return new DeckDeleteResult(DeckWriteStatus.InvalidInput, ErrorMessage: "Account deletion is in progress.");
         if (!userConfirmed)
             return new DeckDeleteResult(DeckWriteStatus.InvalidInput, ErrorMessage: "Explicit confirmation is required before deleting a deck.");
 
         var generation = _generation;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _sessionCts.Token);
         try
         {
-            var result = await repository.DeleteAsync(owner, deckId, expectedRevision, cancellationToken);
+            var result = await repository.DeleteAsync(owner, deckId, expectedRevision, linked.Token);
             EnsureCurrent(owner, generation);
             if (result.Succeeded)
             {
@@ -360,7 +471,7 @@ public sealed class PrivateDeckSyncService(
 
             return result;
         }
-        catch (Exception ex) when (IsTransient(ex, cancellationToken))
+        catch (Exception ex) when (IsTransient(ex, linked.Token))
         {
             EnsureCurrent(owner, generation);
             LastError = "Cloud deletion failed due to a network issue. Local decks remain intact.";
@@ -395,22 +506,30 @@ public sealed class PrivateDeckSyncService(
 
         if (choice == ConflictResolutionChoice.KeepServer)
         {
-            var serverCopy = DeckValidation.CloneEnvelope(conflict.ServerVersion);
-            _cachedCloudDecks[serverCopy.DeckId] = serverCopy;
+            var currentServer = await SyncCurrentServerDeckAsync(owner, generation, conflict.DeckId, cancellationToken);
             _pendingConflicts.Remove(conflict.DeckId);
+            await RetireConflictDraftsAsync(owner, generation, conflict, cancellationToken);
             LastError = null;
             State = _pendingConflicts.Count > 0 ? StorageSyncState.ConflictPending : StorageSyncState.SignedInSynced;
-            return DeckWriteResult.Ok(DeckValidation.CloneEnvelope(serverCopy));
+            return currentServer is null
+                ? DeckWriteResult.NotFound("The deck was deleted on another device.")
+                : DeckWriteResult.Ok(DeckValidation.CloneEnvelope(currentServer));
         }
 
         if (choice == ConflictResolutionChoice.OverwriteServerWithLocal)
         {
-            return await SaveCloudDeckAsync(
+            var overwriteResult = await SaveCloudDeckAsync(
                 conflict.DeckId,
                 conflict.CurrentRevision,
                 conflict.LocalAttempt,
                 $"resolve-overwrite-{conflict.DeckId:N}-{conflict.CurrentRevision}-{PayloadHash(conflict.LocalAttempt)}",
                 cancellationToken);
+            if (overwriteResult.Succeeded)
+            {
+                EnsureCurrent(owner, generation);
+                await RetireConflictDraftsAsync(owner, generation, conflict, cancellationToken);
+            }
+            return overwriteResult;
         }
 
         var copyDeck = DeckValidation.CloneDeck(conflict.LocalAttempt);
@@ -423,8 +542,9 @@ public sealed class PrivateDeckSyncService(
         EnsureCurrent(owner, generation);
         if (copyResult.Succeeded)
         {
-            _cachedCloudDecks[conflict.DeckId] = DeckValidation.CloneEnvelope(conflict.ServerVersion);
+            await SyncCurrentServerDeckAsync(owner, generation, conflict.DeckId, cancellationToken);
             _pendingConflicts.Remove(conflict.DeckId);
+            await RetireConflictDraftsAsync(owner, generation, conflict, cancellationToken);
             State = _pendingConflicts.Count > 0 ? StorageSyncState.ConflictPending : StorageSyncState.SignedInSynced;
         }
 
@@ -442,51 +562,69 @@ public sealed class PrivateDeckSyncService(
 
         var cloudById = cloudDecks.ToDictionary(d => d.DeckId);
         var items = new List<MigrationPlanItem>(localDecks.Count);
+        var immutableItems = new List<MigrationPlanItem>(localDecks.Count);
+        var reviewedLocalSnapshot = localDecks.Select(DeckValidation.CloneDeck).ToList();
         int newCount = 0, identicalCount = 0, idConflictCount = 0, nameCollisionCount = 0;
 
-        foreach (var local in localDecks)
+        for (var index = 0; index < localDecks.Count; index++)
         {
+            var local = localDecks[index];
             var clonedLocal = DeckValidation.CloneDeck(local);
             cloudById.TryGetValue(local.Id, out var byId);
-            var byName = cloudDecks.FirstOrDefault(c =>
-                c.DeckId != local.Id &&
-                string.Equals(c.Deck.Name.Trim(), local.Name.Trim(), StringComparison.OrdinalIgnoreCase));
+            var sameNameCloud = cloudDecks
+                .Where(c => c.DeckId != local.Id &&
+                    string.Equals(c.Deck.Name.Trim(), local.Name.Trim(), StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            // Prefer an identical-content match among all same-name decks before classifying a collision.
+            var byName = sameNameCloud.FirstOrDefault(c => DeckValidation.AreDecksContentEqual(local, c.Deck))
+                ?? sameNameCloud.FirstOrDefault();
 
+            MigrationPlanItem item;
             if (byId is not null && DeckValidation.AreDecksContentEqual(local, byId.Deck))
             {
                 identicalCount++;
-                items.Add(new MigrationPlanItem(clonedLocal, DeckValidation.CloneEnvelope(byId), null, MigrationAction.SkipIdentical,
-                    "Identical deck already exists in cloud storage."));
+                item = new MigrationPlanItem(clonedLocal, DeckValidation.CloneEnvelope(byId), null, MigrationAction.SkipIdentical,
+                    "Identical deck already exists in cloud storage.", index);
             }
             else if (byId is not null)
             {
                 idConflictCount++;
-                items.Add(new MigrationPlanItem(clonedLocal, DeckValidation.CloneEnvelope(byId), null, MigrationAction.KeepBothAsCopy,
-                    "Cloud already has a different version with the same deck ID."));
+                item = new MigrationPlanItem(clonedLocal, DeckValidation.CloneEnvelope(byId), null, MigrationAction.KeepBothAsCopy,
+                    "Cloud already has a different version with the same deck ID.", index);
             }
             else if (byName is not null && DeckValidation.AreDecksContentEqual(local, byName.Deck))
             {
                 identicalCount++;
-                items.Add(new MigrationPlanItem(clonedLocal, null, DeckValidation.CloneEnvelope(byName), MigrationAction.SkipIdentical,
-                    "An identical deck with the same name already exists in cloud storage."));
+                item = new MigrationPlanItem(clonedLocal, null, DeckValidation.CloneEnvelope(byName), MigrationAction.SkipIdentical,
+                    "An identical deck with the same name already exists in cloud storage.", index);
             }
             else if (byName is not null)
             {
                 // Never merge by display name alone; surface explicit name collision.
                 nameCollisionCount++;
-                items.Add(new MigrationPlanItem(clonedLocal, null, DeckValidation.CloneEnvelope(byName), MigrationAction.KeepBothAsCopy,
-                    "Another cloud deck shares this display name. Choose explicitly rather than merging by name."));
+                item = new MigrationPlanItem(clonedLocal, null, DeckValidation.CloneEnvelope(byName), MigrationAction.KeepBothAsCopy,
+                    "Another cloud deck shares this display name. Choose explicitly rather than merging by name.", index);
             }
             else
             {
                 newCount++;
-                items.Add(new MigrationPlanItem(clonedLocal, null, null, MigrationAction.UploadNew,
-                    "New local deck ready to upload."));
+                item = new MigrationPlanItem(clonedLocal, null, null, MigrationAction.UploadNew,
+                    "New local deck ready to upload.", index);
             }
+
+            items.Add(item);
+            immutableItems.Add(ClonePlanItem(item));
         }
 
         var preview = new MigrationPreview(owner.OwnerId, items, newCount, identicalCount, idConflictCount, nameCollisionCount);
-        PreviewIdentities.Add(preview, new PreviewIdentity(_instanceIdentity, generation, _time.GetUtcNow()));
+        PreviewIdentities.Add(preview, new PreviewIdentity(
+            _instanceIdentity,
+            generation,
+            _time.GetUtcNow(),
+            reviewedLocalSnapshot,
+            LocalSnapshotHash(reviewedLocalSnapshot),
+            CloudSnapshotHash(cloudDecks),
+            immutableItems));
         return preview;
     }
 
@@ -503,22 +641,41 @@ public sealed class PrivateDeckSyncService(
             return new MigrationResult(false, false, true, 0, 0, 0, 0, ["Explicit user confirmation is required before migrating local decks."]);
 
         var owner = ActiveOwner;
-        if (owner is null || !string.Equals(owner.OwnerId, preview.OwnerId, StringComparison.Ordinal) ||
+        if (owner is null || _deletionInProgress || !string.Equals(owner.OwnerId, preview.OwnerId, StringComparison.Ordinal) ||
             !PreviewIdentities.TryGetValue(preview, out var previewIdentity) ||
             !ReferenceEquals(previewIdentity.Service, _instanceIdentity) || previewIdentity.Generation != _generation ||
             IsRetryExpired(previewIdentity.CreatedUtc))
             return new MigrationResult(false, false, true, 0, 0, 0, 0, ["Active account changed or signed out. Preview migration again before uploading."]);
 
+        if (!MatchesReviewedPreview(preview, previewIdentity))
+            return new MigrationResult(false, false, true, 0, 0, 0, 0, ["Migration preview was modified after review. Preview migration again before uploading."]);
+
+        var (decisionMap, decisionError) = BuildDecisionMap(previewIdentity.ImmutableItems, decisions);
+        if (decisionError is not null)
+            return new MigrationResult(false, false, true, 0, 0, 0, 0, [decisionError]);
+
         var generation = _generation;
-        // Always produce a local JSON recovery backup BEFORE writing anything to cloud storage.
+        // Verify local decks have not drifted since review, and export the immutable reviewed snapshot BEFORE any cloud writes.
         try
         {
-            var localSnapshot = await localStore.LoadDecksAsync(cancellationToken);
+            var currentLocal = await localStore.LoadDecksAsync(cancellationToken);
             EnsureCurrent(owner, generation);
-            var recoveryJson = JsonSerializer.Serialize(localSnapshot, ExportOptions);
-            EnsureRestorableBackup(recoveryJson, localSnapshot.Count);
+            if (!string.Equals(LocalSnapshotHash(currentLocal), previewIdentity.LocalSnapshotHash, StringComparison.Ordinal))
+                return new MigrationResult(false, false, true, 0, 0, 0, 0, ["Local decks changed after preview. Preview migration again before uploading."]);
+
+            if (!previewIdentity.ExecutionStarted)
+            {
+                var currentCloud = await LoadAllCloudDecksAsync(owner, generation, cancellationToken);
+                EnsureCurrent(owner, generation);
+                if (!string.Equals(CloudSnapshotHash(currentCloud), previewIdentity.CloudSnapshotHash, StringComparison.Ordinal))
+                    return new MigrationResult(false, false, true, 0, 0, 0, 0, ["Cloud decks changed after preview. Preview migration again before uploading."]);
+            }
+
+            var recoveryJson = JsonSerializer.Serialize(previewIdentity.ReviewedLocalSnapshot, ExportOptions);
+            EnsureRestorableBackup(recoveryJson, previewIdentity.ReviewedLocalSnapshot.Count);
             await localStore.ExportRecoveryBackupAsync(owner.DisplayHandle, recoveryJson, cancellationToken);
             EnsureCurrent(owner, generation);
+            previewIdentity.ExecutionStarted = true;
         }
         catch (Exception ex) when (IsLocalStorageFailure(ex))
         {
@@ -527,19 +684,25 @@ public sealed class PrivateDeckSyncService(
             State = StorageSyncState.ErrorPreservingLocal;
             return new MigrationResult(false, false, true, 0, 0, 0, 0, [$"{LastError} ({ex.Message})"]);
         }
+        catch (Exception ex) when (IsTransient(ex, cancellationToken))
+        {
+            EnsureCurrent(owner, generation);
+            LastError = "Cloud storage is temporarily unreachable. Local decks remain intact.";
+            State = StorageSyncState.SignedInOfflineFallback;
+            return new MigrationResult(false, false, true, 0, 0, 0, 0, [LastError]);
+        }
 
-        var decisionMap = decisions.ToDictionary(d => d.LocalDeckId);
         var errors = new List<string>();
         int uploaded = 0, updated = 0, copied = 0, skipped = 0;
 
-        for (var index = 0; index < preview.Items.Count; index++)
+        for (var index = 0; index < previewIdentity.ImmutableItems.Count; index++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             EnsureCurrent(owner, generation);
-            var item = preview.Items[index];
-            var decision = decisionMap.TryGetValue(item.LocalDeck.Id, out var chosen)
+            var item = previewIdentity.ImmutableItems[index];
+            var decision = decisionMap.TryGetValue(index, out var chosen)
                 ? chosen
-                : new MigrationDeckDecision(item.LocalDeck.Id, item.RecommendedAction);
+                : new MigrationDeckDecision(item.LocalDeck.Id, item.RecommendedAction, ItemIndex: index);
 
             var idempotencyKey = $"migrate-{previewIdentity.Id}-{index}-{decision.Action}-{PayloadHash(item.LocalDeck, decision.CopyName, item.MatchingCloudById?.Revision)}";
 
@@ -614,10 +777,17 @@ public sealed class PrivateDeckSyncService(
             export.SchemaVersion != PrivateStorageLimits.CurrentSchemaVersion)
             throw new InvalidDataException("Invalid account export owner or schema.");
         export = export with { Decks = export.Decks.Select(d => NormalizeOwnedEnvelope(d, owner)).ToList() };
-        var json = JsonSerializer.Serialize(export.Decks.Select(d => d.Deck).ToList(), ExportOptions);
-        EnsureRestorableBackup(json, export.Decks.Count);
-        await localStore.ExportRecoveryBackupAsync(owner.DisplayHandle ?? "account", json, cancellationToken);
-        EnsureCurrent(owner, generation);
+
+        // Partition into bounded restorable JSON chunks (<= 2 MB each) so all valid account sizes export cleanly.
+        var chunks = BuildRestorableBackupChunks(export.Decks.Select(d => d.Deck).ToList());
+        var baseHandle = owner.DisplayHandle ?? "account";
+        for (var i = 0; i < chunks.Count; i++)
+        {
+            var handle = chunks.Count == 1 ? baseHandle : $"{baseHandle}-part-{i + 1}-of-{chunks.Count}";
+            await localStore.ExportRecoveryBackupAsync(handle, chunks[i], cancellationToken);
+            EnsureCurrent(owner, generation);
+        }
+
         return export;
     }
 
@@ -629,19 +799,42 @@ public sealed class PrivateDeckSyncService(
         if (!userConfirmed)
             return new AccountDeletionResult(false, 0, LocalGuestDataPreserved: true, "Explicit confirmation is required before deleting account data.");
 
-        var generation = _generation;
-        var result = await repository.DeleteAllForOwnerAsync(owner, confirmed: true, cancellationToken);
-        EnsureCurrent(owner, generation);
-        if (result.Succeeded)
+        _deletionInProgress = true;
+        Interlocked.Increment(ref _mutationVersion);
+        // Cancel in-flight session mutations and invalidate pre-deletion refreshes/previews before deleting.
+        RotateSession();
+        var deletionGeneration = _generation;
+        try
         {
-            _cachedCloudDecks.Clear();
-            _pendingConflicts.Clear();
-            _recoveryReady = false;
-            LastError = null;
-            State = StorageSyncState.SignedInSynced;
-        }
+            await DrainInFlightMutationsAsync();
+            EnsureCurrent(owner, deletionGeneration);
 
-        return result;
+            var result = await repository.DeleteAllForOwnerAsync(owner, confirmed: true, cancellationToken);
+            EnsureCurrent(owner, deletionGeneration);
+            if (result.Succeeded)
+            {
+                _cachedCloudDecks.Clear();
+                _pendingConflicts.Clear();
+                var retired = await RetireAllOwnerDraftsAsync(owner, deletionGeneration, cancellationToken);
+                _recoveryReady = retired && localStore is IRecoveryDraftBackingStore;
+                if (retired)
+                {
+                    LastError = null;
+                    State = StorageSyncState.SignedInSynced;
+                }
+                else
+                {
+                    LastError = "Cloud account data was deleted, but local recovery drafts could not be cleared.";
+                    State = StorageSyncState.ErrorPreservingLocal;
+                }
+            }
+
+            return result;
+        }
+        finally
+        {
+            _deletionInProgress = false;
+        }
     }
 
     private async Task<List<StoredDeckEnvelope>> LoadAllCloudDecksAsync(VerifiedOwnerContext owner, long generation, CancellationToken cancellationToken)
@@ -699,8 +892,12 @@ public sealed class PrivateDeckSyncService(
     {
         if (result.Succeeded && result.Envelope is not null)
         {
-            _cachedCloudDecks[result.Envelope.DeckId] = DeckValidation.CloneEnvelope(result.Envelope);
-            _pendingConflicts.Remove(result.Envelope.DeckId);
+            UpsertCachedEnvelopeMonotonic(result.Envelope);
+            if (_pendingConflicts.TryGetValue(result.Envelope.DeckId, out var pendingConflict) &&
+                result.Envelope.Revision > pendingConflict.CurrentRevision)
+            {
+                _pendingConflicts.Remove(result.Envelope.DeckId);
+            }
             LastError = null;
             State = _pendingConflicts.Count > 0 ? StorageSyncState.ConflictPending : StorageSyncState.SignedInSynced;
             return;
@@ -708,7 +905,11 @@ public sealed class PrivateDeckSyncService(
 
         if (result.Status == DeckWriteStatus.Conflict && result.ConflictDetails is not null)
         {
-            _pendingConflicts[result.ConflictDetails.DeckId] = CloneConflict(result.ConflictDetails);
+            if (!_pendingConflicts.TryGetValue(result.ConflictDetails.DeckId, out var existingConflict) ||
+                result.ConflictDetails.CurrentRevision >= existingConflict.CurrentRevision)
+            {
+                _pendingConflicts[result.ConflictDetails.DeckId] = CloneConflict(result.ConflictDetails);
+            }
             LastError = result.ErrorMessage;
             State = StorageSyncState.ConflictPending;
             return;
@@ -725,10 +926,145 @@ public sealed class PrivateDeckSyncService(
         State = StorageSyncState.ErrorPreservingLocal;
     }
 
+    private void UpsertCachedEnvelopeMonotonic(StoredDeckEnvelope envelope)
+    {
+        if (!_cachedCloudDecks.TryGetValue(envelope.DeckId, out var existing) || envelope.Revision >= existing.Revision)
+            _cachedCloudDecks[envelope.DeckId] = DeckValidation.CloneEnvelope(envelope);
+    }
+
+    private async Task<StoredDeckEnvelope?> SyncCurrentServerDeckAsync(
+        VerifiedOwnerContext owner,
+        long generation,
+        Guid deckId,
+        CancellationToken cancellationToken)
+    {
+        var latest = await repository.GetAsync(owner, deckId, cancellationToken);
+        EnsureCurrent(owner, generation);
+        if (latest is null)
+        {
+            _cachedCloudDecks.Remove(deckId);
+            return null;
+        }
+
+        var normalized = NormalizeOwnedEnvelope(latest, owner);
+        UpsertCachedEnvelopeMonotonic(normalized);
+        return normalized;
+    }
+
+    private async Task RetireConflictDraftsAsync(
+        VerifiedOwnerContext owner,
+        long generation,
+        DeckConflictDetails conflict,
+        CancellationToken cancellationToken)
+    {
+        if (!_drafts.TryGetValue(owner.OwnerId, out var drafts))
+            return;
+
+        var attemptHash = PayloadHash(conflict.LocalAttempt);
+        var matching = drafts.Values
+            .Where(d => d.DeckId == conflict.DeckId &&
+                        d.ExpectedRevision == conflict.ExpectedRevision &&
+                        PayloadHash(d.Deck) == attemptHash)
+            .ToList();
+
+        foreach (var draft in matching)
+        {
+            if (localStore is IRecoveryDraftBackingStore recoveryStore)
+            {
+                try
+                {
+                    await recoveryStore.DeleteRecoveryDraftAsync(owner.OwnerId, draft, cancellationToken);
+                    EnsureCurrent(owner, generation);
+                }
+                catch (Exception ex) when (IsLocalStorageFailure(ex))
+                {
+                    EnsureCurrent(owner, generation);
+                    continue;
+                }
+            }
+            drafts.Remove(draft.Key);
+        }
+    }
+
+    private async Task<bool> RetireAllOwnerDraftsAsync(
+        VerifiedOwnerContext owner,
+        long generation,
+        CancellationToken cancellationToken)
+    {
+        var allCleared = true;
+        if (_drafts.TryGetValue(owner.OwnerId, out var drafts))
+        {
+            foreach (var draft in drafts.Values.ToList())
+            {
+                if (localStore is IRecoveryDraftBackingStore recoveryStore)
+                {
+                    try
+                    {
+                        await recoveryStore.DeleteRecoveryDraftAsync(owner.OwnerId, draft, cancellationToken);
+                        EnsureCurrent(owner, generation);
+                    }
+                    catch (Exception ex) when (IsLocalStorageFailure(ex))
+                    {
+                        EnsureCurrent(owner, generation);
+                        allCleared = false;
+                        continue;
+                    }
+                }
+                drafts.Remove(draft.Key);
+            }
+            if (drafts.Count == 0)
+                _drafts.Remove(owner.OwnerId);
+        }
+        return allCleared;
+    }
+
+    private bool HasInFlightMutations()
+    {
+        lock (_mutationLock)
+            return _inFlightMutations.Count > 0;
+    }
+
+    private async Task<T> TrackMutationAsync<T>(Func<Task<T>> action)
+    {
+        Interlocked.Increment(ref _mutationVersion);
+        var task = action();
+        lock (_mutationLock)
+            _inFlightMutations.Add(task);
+        try
+        {
+            return await task;
+        }
+        finally
+        {
+            lock (_mutationLock)
+                _inFlightMutations.Remove(task);
+            Interlocked.Increment(ref _mutationVersion);
+        }
+    }
+
+    private async Task DrainInFlightMutationsAsync()
+    {
+        Task[] snapshot;
+        lock (_mutationLock)
+            snapshot = _inFlightMutations.ToArray();
+        foreach (var task in snapshot)
+            await task.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+    }
+
+    private void RotateSession()
+    {
+        _generation++;
+        var previousCts = _sessionCts;
+        _sessionCts = new CancellationTokenSource();
+        previousCts.Cancel();
+        previousCts.Dispose();
+    }
+
     private void ClearPrivateState()
     {
         _cachedCloudDecks.Clear();
         _pendingConflicts.Clear();
+        _recoveryReady = false;
         LastError = null;
     }
 
@@ -764,6 +1100,105 @@ public sealed class PrivateDeckSyncService(
             result = result with { ConflictDetails = conflict with { ServerVersion = server, LocalAttempt = DeckValidation.CloneDeck(conflict.LocalAttempt) } };
         }
         return result;
+    }
+
+    private static MigrationPlanItem ClonePlanItem(MigrationPlanItem item) =>
+        new(
+            DeckValidation.CloneDeck(item.LocalDeck),
+            item.MatchingCloudById is null ? null : DeckValidation.CloneEnvelope(item.MatchingCloudById),
+            item.MatchingCloudByName is null ? null : DeckValidation.CloneEnvelope(item.MatchingCloudByName),
+            item.RecommendedAction,
+            item.Reason,
+            item.ItemIndex);
+
+    private static bool MatchesReviewedPreview(MigrationPreview preview, PreviewIdentity identity)
+    {
+        if (preview.Items.Count != identity.ImmutableItems.Count)
+            return false;
+        for (var i = 0; i < preview.Items.Count; i++)
+        {
+            if (preview.Items[i].ItemIndex != identity.ImmutableItems[i].ItemIndex ||
+                preview.Items[i].LocalDeck.Id != identity.ImmutableItems[i].LocalDeck.Id ||
+                PayloadHash(preview.Items[i].LocalDeck) != PayloadHash(identity.ImmutableItems[i].LocalDeck))
+                return false;
+        }
+        return true;
+    }
+
+    private static (Dictionary<int, MigrationDeckDecision> Map, string? Error) BuildDecisionMap(
+        IReadOnlyList<MigrationPlanItem> items,
+        IReadOnlyList<MigrationDeckDecision> decisions)
+    {
+        var map = new Dictionary<int, MigrationDeckDecision>();
+        foreach (var decision in decisions)
+        {
+            if (!Enum.IsDefined(decision.Action))
+                return (map, "Migration decision specifies an unsupported action.");
+
+            int resolvedIndex;
+            if (decision.ItemIndex is int explicitIndex)
+            {
+                if (explicitIndex < 0 || explicitIndex >= items.Count || items[explicitIndex].LocalDeck.Id != decision.LocalDeckId)
+                    return (map, "Migration decision does not match a reviewed preview item.");
+                resolvedIndex = explicitIndex;
+            }
+            else
+            {
+                var matches = items.Where(i => i.LocalDeck.Id == decision.LocalDeckId).ToList();
+                if (matches.Count > 1)
+                    return (map, "Duplicate local deck IDs require an explicit ItemIndex for each migration decision.");
+                if (matches.Count == 0)
+                    continue;
+                resolvedIndex = matches[0].ItemIndex;
+            }
+
+            if (!map.TryAdd(resolvedIndex, decision))
+                return (map, "Duplicate migration decisions were supplied for the same preview item.");
+        }
+        return (map, null);
+    }
+
+    private static string LocalSnapshotHash(IReadOnlyList<Deck> decks) =>
+        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+            decks.Select(d => new { d.Id, d.Name, d.Format, d.Cards }), ExportOptions)));
+
+    private static string CloudSnapshotHash(IReadOnlyList<StoredDeckEnvelope> decks) =>
+        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+            decks.Select(d => new { d.DeckId, d.Revision }), ExportOptions)));
+
+    private static List<string> BuildRestorableBackupChunks(List<Deck> decks)
+    {
+        var fullJson = JsonSerializer.Serialize(decks, ExportOptions);
+        if (decks.Count <= 500 && Encoding.UTF8.GetByteCount(fullJson) <= 2_000_000)
+        {
+            EnsureRestorableBackup(fullJson, decks.Count);
+            return [fullJson];
+        }
+
+        var chunks = new List<string>();
+        var current = new List<Deck>();
+        foreach (var deck in decks)
+        {
+            current.Add(deck);
+            var candidate = JsonSerializer.Serialize(current, ExportOptions);
+            if (Encoding.UTF8.GetByteCount(candidate) > 2_000_000 && current.Count > 1)
+            {
+                current.RemoveAt(current.Count - 1);
+                var chunkJson = JsonSerializer.Serialize(current, ExportOptions);
+                EnsureRestorableBackup(chunkJson, current.Count);
+                chunks.Add(chunkJson);
+                current = [deck];
+            }
+        }
+
+        if (current.Count > 0)
+        {
+            var finalJson = JsonSerializer.Serialize(current, ExportOptions);
+            EnsureRestorableBackup(finalJson, current.Count);
+            chunks.Add(finalJson);
+        }
+
+        return chunks;
     }
 
     private static DeckConflictDetails CloneConflict(DeckConflictDetails conflict) =>

@@ -67,8 +67,8 @@ function createSqliteD1() {
     updated_utc TEXT NOT NULL, last_request_id TEXT, PRIMARY KEY (owner_id, deck_id));
     CREATE TABLE private_deck_idempotency (
     owner_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, operation TEXT NOT NULL,
-    deck_id TEXT NOT NULL, revision INTEGER NOT NULL, response_json TEXT NOT NULL,
-    created_utc TEXT NOT NULL, PRIMARY KEY (owner_id, idempotency_key));
+    deck_id TEXT NOT NULL, revision INTEGER NOT NULL, request_hash TEXT NOT NULL,
+    response_json TEXT NOT NULL, created_utc TEXT NOT NULL, PRIMARY KEY (owner_id, idempotency_key));
     CREATE INDEX idx_private_deck_idempotency_created ON private_deck_idempotency (created_utc);`);
   const queries = [];
   const adapter = {
@@ -359,7 +359,7 @@ test("writes prune a bounded global expiry batch and always expire the requested
   const plan = db.prepare("EXPLAIN QUERY PLAN SELECT rowid FROM private_deck_idempotency WHERE created_utc <= ? ORDER BY created_utc LIMIT ?")
     .all(active, 100);
   assert.ok(plan.some(row => row.detail.includes("idx_private_deck_idempotency_created")));
-  const insert = db.prepare("INSERT INTO private_deck_idempotency VALUES (?, ?, 'create', ?, 1, '{}', ?)");
+  const insert = db.prepare("INSERT INTO private_deck_idempotency VALUES (?, ?, 'create', ?, 1, 'hash', '{}', ?)");
   for (let i = 0; i < 150; i++) insert.run("inactive-owner", `expired-${i}`, "deleted", old);
   insert.run("current-owner", "old-key", "deleted", old);
   insert.run("inactive-owner", "still-active", "deck", active);
@@ -506,13 +506,16 @@ for (const kind of ["memory", "D1"]) {
     assert.deepEqual((await store.listByOwner(owner, first.nextCursor, 1)).items.map(x => x.deckId), [ordered[1]]);
     assert.equal((await store.createForOwner(owner, sampleDeck(), "update-key")).status, "invalid");
     assert.equal((await store.deleteForOwner(owner, id, 3)).status, "ok");
-    assert.equal((await store.createForOwner(owner, sampleDeck(), "create-key")).status, "gone");
-    assert.equal((await store.updateForOwner(owner, id, 1, sampleDeck(), "update-key")).status, "gone");
+    assert.equal((await store.createForOwner(owner, sampleDeck("first"), "create-key")).status, "gone");
+    assert.equal((await store.updateForOwner(owner, id, 1, sampleDeck("update"), "update-key")).status, "gone");
+    assert.equal((await store.createForOwner(owner, sampleDeck("different"), "create-key")).status, "invalid");
+    assert.equal((await store.updateForOwner(owner, id, 1, sampleDeck("different"), "update-key")).status, "invalid");
+    assert.equal((await store.updateForOwner(owner, id, 2, sampleDeck("update"), "update-key")).status, "invalid");
     time = "2026-12-06T00:00:00.000Z";
     assert.equal((await store.createForOwner(owner, sampleDeck("new"), "create-key")).status, "ok");
-    assert.equal((await store.updateForOwner(owner, id, 1, sampleDeck(), "update-key")).status, "gone");
+    assert.equal((await store.updateForOwner(owner, id, 1, sampleDeck("update"), "update-key")).status, "gone");
     time = "2026-12-06T00:00:01.000Z";
-    assert.equal((await store.updateForOwner(owner, id, 1, sampleDeck(), "update-key")).status, "not_found");
+    assert.equal((await store.updateForOwner(owner, id, 1, sampleDeck("update"), "update-key")).status, "not_found");
     if (fixture) {
       assert.equal(fixture.db.prepare("SELECT COUNT(*) AS n FROM private_deck_idempotency WHERE owner_id = ? AND idempotency_key = ?")
         .get(owner, "update-key").n, 0);
@@ -632,3 +635,93 @@ test("storage failures return a generic no-store JSON response", async () => {
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.deepEqual(await response.json(), { error: "Storage service unavailable." });
 });
+
+for (const kind of ["memory", "D1"]) {
+  test(`${kind}: item routes normalize uppercase UUIDs, receipts verify payload/revision fingerprint, export pages boundedly, and account deletion retains tombstones`, async () => {
+    const fixture = kind === "D1" ? createSqliteD1() : null;
+    const store = fixture
+      ? createD1DeckStore(fixture.adapter, { now: () => "2026-12-05T12:00:00.000Z" })
+      : createMemoryDeckStore({ now: () => "2026-12-05T12:00:00.000Z" });
+    const handler = createDeckStorageHandler({
+      verifyRequest: createTestAuthVerifier(),
+      store,
+      allowedOrigin: ORIGIN
+    });
+
+    // Create with idempotency key; reusing key with different payload must return 400
+    const createdRes = await handler(makeRequest("/api/decks", {
+      method: "POST", token: "token-alice", headers: { "Idempotency-Key": "fp-create" }, body: sampleDeck("Original")
+    }));
+    assert.equal(createdRes.status, 201);
+    const created = await createdRes.json();
+    const mismatchCreate = await handler(makeRequest("/api/decks", {
+      method: "POST", token: "token-alice", headers: { "Idempotency-Key": "fp-create" }, body: sampleDeck("Mutated")
+    }));
+    assert.equal(mismatchCreate.status, 400);
+
+    // Uppercase UUID works identically on GET, PUT, and DELETE
+    const upperId = created.deckId.toUpperCase();
+    assert.equal((await handler(makeRequest(`/api/decks/${upperId}`, { token: "token-alice" }))).status, 200);
+    const upperPut = await handler(makeRequest(`/api/decks/${upperId}`, {
+      method: "PUT", token: "token-alice",
+      headers: { "If-Match": formatRevisionEtag(1), "Idempotency-Key": "fp-update" },
+      body: sampleDeck("Updated Upper")
+    }));
+    assert.equal(upperPut.status, 200);
+    // Reusing update key with different payload or different If-Match revision fails with 400
+    const mismatchPayloadPut = await handler(makeRequest(`/api/decks/${upperId}`, {
+      method: "PUT", token: "token-alice",
+      headers: { "If-Match": formatRevisionEtag(1), "Idempotency-Key": "fp-update" },
+      body: sampleDeck("Different Payload")
+    }));
+    assert.equal(mismatchPayloadPut.status, 400);
+    const mismatchRevPut = await handler(makeRequest(`/api/decks/${upperId}`, {
+      method: "PUT", token: "token-alice",
+      headers: { "If-Match": formatRevisionEtag(2), "Idempotency-Key": "fp-update" },
+      body: sampleDeck("Updated Upper")
+    }));
+    assert.equal(mismatchRevPut.status, 400);
+
+    // Seed 65 total decks and verify streamed /api/account/export pages in bounded chunks (<= 50/query)
+    for (let i = 0; i < 64; i++) {
+      assert.equal((await store.createForOwner("owner_alice_sha256", sampleDeck(`Deck ${i}`), null)).status, "ok");
+    }
+    const queryCountBeforeExport = fixture ? fixture.queries.length : 0;
+    const exportRes = await handler(makeRequest("/api/account/export", { token: "token-alice" }));
+    assert.equal(exportRes.status, 200);
+    assert.equal(exportRes.headers.get("cache-control"), "no-store");
+    const exported = await exportRes.json();
+    assert.equal(exported.decks.length, 65);
+    assert.equal(new Set(exported.decks.map(d => d.deckId)).size, 65);
+    if (fixture) {
+      const exportSelects = fixture.queries.slice(queryCountBeforeExport).filter(sql => sql.includes("LIMIT ?"));
+      assert.equal(exportSelects.length, 2); // 50 + 15 in two bounded pages
+    }
+
+    // Account deletion retains non-payload tombstones so delayed create retry returns 410 instead of recreating
+    const delAll = await handler(makeRequest("/api/account/data", {
+      method: "DELETE", token: "token-alice", body: { confirm: true }
+    }));
+    assert.equal(delAll.status, 200);
+    assert.equal((await delAll.json()).deletedDeckCount, 65);
+
+    const delayedRetry = await handler(makeRequest("/api/decks", {
+      method: "POST", token: "token-alice", headers: { "Idempotency-Key": "fp-create" }, body: sampleDeck("Original")
+    }));
+    assert.equal(delayedRetry.status, 410);
+    assert.equal((await store.listByOwner("owner_alice_sha256", null, 10)).totalCount, 0);
+    if (fixture) {
+      const tombstones = fixture.db.prepare("SELECT response_json FROM private_deck_idempotency WHERE owner_id = ?").all("owner_alice_sha256");
+      assert.ok(tombstones.length >= 2);
+      assert.ok(tombstones.every(row => row.response_json === ""));
+    }
+
+    // Uppercase UUID DELETE on a fresh deck succeeds
+    const fresh = await (await handler(makeRequest("/api/decks", {
+      method: "POST", token: "token-alice", body: sampleDeck("To Delete")
+    }))).json();
+    assert.equal((await handler(makeRequest(`/api/decks/${fresh.deckId.toUpperCase()}`, {
+      method: "DELETE", token: "token-alice", headers: { "If-Match": formatRevisionEtag(1) }
+    }))).status, 200);
+  });
+}
