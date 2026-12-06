@@ -182,4 +182,168 @@ public sealed class VideoScanTests
         Assert.AreEqual(2, saved.Single().Cards.Single().Quantity);
         Assert.AreEqual(0, page.FindAll(".video-candidate").Count);
     }
+
+    [TestMethod]
+    public void IosUppercaseMovWithBlankMimeTypeAndEmptyClipAreHandledCleanly()
+    {
+        Assert.IsTrue(VideoCardCandidateBuilder.IsSupportedVideoFile("video/quicktime", "clip.bin"));
+        Assert.IsTrue(VideoCardCandidateBuilder.IsSupportedVideoFile("", "20261107_031908000_iOS.MOV"));
+        Assert.IsTrue(VideoCardCandidateBuilder.IsSupportedVideoFile(null, "clip.webm"));
+        Assert.IsTrue(VideoCardCandidateBuilder.IsSupportedVideoFile("", "clip.m4v"));
+        Assert.IsTrue(VideoCardCandidateBuilder.IsSupportedVideoFile("", "clip.mp4"));
+        Assert.IsFalse(VideoCardCandidateBuilder.IsSupportedVideoFile("application/octet-stream", "notes.txt"));
+        Assert.IsFalse(VideoCardCandidateBuilder.IsSupportedVideoFile(null, null));
+
+        using var context = new BunitContext();
+        context.Services.AddScoped<DeckStore>();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(new[] { new Deck { Name = "iOS MOV deck" } }));
+        context.JSInterop.Setup<string>("spellbookMedia.prepareVideo", _ => true).SetResult("blob:ios-mov");
+        context.JSInterop.SetupVoid("spellbookMedia.releaseVideo", _ => true).SetVoidResult();
+
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => Assert.IsTrue(page.Markup.Contains("Add a card")));
+        var picker = page.FindComponents<InputFile>()[0];
+
+        // 0-byte iCloud placeholder .MOV is rejected with an actionable message.
+        picker.UploadFiles(InputFileContent.CreateFromBinary([], "20261107_031908000_iOS.MOV", contentType: ""));
+        page.WaitForAssertion(() => StringAssert.Contains(page.Markup, "The selected video file is empty"));
+        Assert.AreEqual(0, page.FindAll("#card-video-preview").Count);
+
+        // Real iOS uppercase .MOV with blank MIME type renders muted/playsinline/preload=auto preview.
+        picker.UploadFiles(InputFileContent.CreateFromBinary([0, 0, 0, 20], "20261107_031908000_iOS.MOV", contentType: ""));
+        page.WaitForAssertion(() => Assert.AreEqual(1, page.FindAll("#card-video-preview").Count));
+        var videoEl = page.Find("#card-video-preview");
+        Assert.IsTrue(videoEl.HasAttribute("muted"));
+        Assert.IsTrue(videoEl.HasAttribute("playsinline"));
+        Assert.AreEqual("auto", videoEl.GetAttribute("preload"));
+    }
+
+    [TestMethod]
+    public void UncertainOcrMatchesAreFlaggedForReviewInsteadOfSilentlyDiscarded()
+    {
+        var candidates = VideoCardCandidateBuilder.Build([
+            new(0, "L1ghtning B|lt", null, 0, 48.5),
+            new(0.75, "L1ghtning B|lt", null, 1, 88.0),
+            new(2.0, "Island", null, 2, 55.0),
+            new(2.5, "Island", null, 3, 92.0),
+            new(5.0, "Swamp", null, 4, 62.0),
+            new(7.5, "12345", null, 5, 95.0),
+            new(10.0, "Plains", null, 6, double.NaN)
+        ]);
+
+        Assert.AreEqual(5, candidates.Count);
+        Assert.IsTrue(candidates[0].IsUncertainName, "Noisy OCR glyph '|' remains flagged for review even after higher confidence frame.");
+        StringAssert.Contains(candidates[0].ReviewLabel, "Uncertain OCR match");
+        Assert.IsFalse(candidates[1].IsUncertainName, "Improved clean OCR confidence clears uncertainty on merged sightings.");
+        Assert.AreEqual("", candidates[1].ReviewLabel);
+        Assert.AreEqual(92.0, candidates[1].OcrConfidence);
+        Assert.IsTrue(candidates[2].IsUncertainName, "Low OCR confidence (<70) flags Swamp for user verification.");
+        Assert.IsTrue(candidates[3].IsUncertainName, "Non-letter OCR token is flagged as uncertain rather than trusted.");
+        Assert.IsFalse(candidates[4].IsUncertainName, "Non-finite confidence falls back to title noise check only.");
+    }
+
+    [TestMethod]
+    public void VideoScanOutcomesAndFailureMessagesCoverIosMovEdgeCases()
+    {
+        StringAssert.Contains(
+            VideoCardCandidateBuilder.DescribeScanCompletion(0, false, true, 2, 0),
+            "Scan cancelled before any cards were found");
+        StringAssert.Contains(
+            VideoCardCandidateBuilder.DescribeScanCompletion(2, true, false, 4, 0),
+            "Uncertain OCR matches are flagged for verification");
+        StringAssert.Contains(
+            VideoCardCandidateBuilder.DescribeScanCompletion(2, false, false, 4, 0),
+            "Scan complete. Review 2 candidate(s).");
+        StringAssert.Contains(
+            VideoCardCandidateBuilder.DescribeScanCompletion(0, false, false, 0, 0),
+            "No video frames could be decoded");
+        StringAssert.Contains(
+            VideoCardCandidateBuilder.DescribeScanCompletion(0, false, false, 3, 3),
+            "frames appeared blank or lacked visible card text");
+        StringAssert.Contains(
+            VideoCardCandidateBuilder.DescribeScanCompletion(0, false, false, 3, 1),
+            "no readable card titles were found");
+
+        StringAssert.Contains(
+            VideoCardCandidateBuilder.DescribeScanFailure("[VIDEO_CODEC_UNSUPPORTED] HEVC/HDR .MOV codec"),
+            "HEVC/HDR .MOV");
+        StringAssert.Contains(
+            VideoCardCandidateBuilder.DescribeScanFailure("Unsupported HEVC video"),
+            "HEVC/HDR .MOV");
+        StringAssert.Contains(
+            VideoCardCandidateBuilder.DescribeScanFailure("[VIDEO_NO_VISUAL_TRACK] width is 0"),
+            "No decodable video image track");
+        StringAssert.Contains(
+            VideoCardCandidateBuilder.DescribeScanFailure("[VIDEO_TIMEOUT] Video frame timed out"),
+            "Timed out waiting for video frames");
+        StringAssert.Contains(
+            VideoCardCandidateBuilder.DescribeScanFailure("Video metadata timed out"),
+            "Timed out waiting for video frames");
+        StringAssert.Contains(
+            VideoCardCandidateBuilder.DescribeScanFailure("OCR library could not load"),
+            "Local video scanning failed. You can still capture a frame manually.");
+        Assert.AreEqual(
+            "Local video scanning failed. You can still capture a frame manually.",
+            VideoCardCandidateBuilder.DescribeScanFailure(null));
+
+        StringAssert.Contains(
+            VideoCardCandidateBuilder.DescribeCaptureFailure("[VIDEO_CODEC_UNSUPPORTED]"),
+            "cannot decode the video track");
+        StringAssert.Contains(
+            VideoCardCandidateBuilder.DescribeCaptureFailure("[VIDEO_NO_VISUAL_TRACK]"),
+            "cannot decode the video track");
+        Assert.AreEqual(
+            "Could not capture this frame. Pause the video and wait for the image to load.",
+            VideoCardCandidateBuilder.DescribeCaptureFailure(null));
+    }
+
+    [TestMethod]
+    public void MovScanRendersUncertainCandidateAndActionableCodecOrZeroCardMessages()
+    {
+        using var context = new BunitContext();
+        context.Services.AddScoped<DeckStore>();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(new[] { new Deck { Name = "iOS MOV deck" } }));
+        context.JSInterop.Setup<string>("spellbookMedia.prepareVideo", _ => true).SetResult("blob:ios-mov");
+        context.JSInterop.SetupVoid("spellbookMedia.releaseVideo", _ => true).SetVoidResult();
+
+        using var uncertainScan = JsonDocument.Parse("""
+            {"frames":[
+              {"time":0,"text":"Avacyn, Angel of Hope","ocrConfidence":52.5,"stackCountEstimate":null,"sampleIndex":0}],
+             "cancelled":false,"sampledFrames":1,"uniformFrames":0}
+            """);
+        context.JSInterop.Setup<JsonElement>("spellbookMedia.scanVideo", _ => true).SetResult(uncertainScan.RootElement);
+
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => Assert.IsTrue(page.Markup.Contains("Add a card")));
+        page.FindComponents<InputFile>()[0].UploadFiles(
+            InputFileContent.CreateFromBinary([1, 2], "20261107_031908000_iOS.MOV", contentType: "video/quicktime"));
+        page.WaitForAssertion(() => Assert.AreEqual(1, page.FindAll("#card-video-preview").Count));
+
+        page.FindAll("button").Single(b => b.TextContent == "Scan video for cards").Click();
+        page.WaitForAssertion(() => Assert.AreEqual(1, page.FindAll(".video-candidate-uncertain").Count));
+        StringAssert.Contains(page.Markup, "Uncertain OCR matches are flagged for verification.");
+
+        // HEVC codec failure renders actionable recovery message rather than silent no-op.
+        context.JSInterop.Setup<JsonElement>("spellbookMedia.scanVideo", _ => true)
+            .SetException(new JSException("[VIDEO_CODEC_UNSUPPORTED] HEVC/HDR .MOV codec could not be decoded"));
+        page.FindAll("button").Single(b => b.TextContent == "Scan video for cards").Click();
+        page.WaitForAssertion(() => StringAssert.Contains(page.Markup, "convert the clip to H.264 MP4"));
+
+        // Capture frame codec failure also renders specific message.
+        context.JSInterop.Setup<string>("spellbookMedia.captureFrame", _ => true)
+            .SetException(new JSException("[VIDEO_NO_VISUAL_TRACK] This video has no decodable visual frames"));
+        page.FindAll("button").Single(b => b.TextContent == "Capture selected video frame").Click();
+        page.WaitForAssertion(() => StringAssert.Contains(page.Markup, "cannot decode the video track"));
+
+        // Blank/uniform frames with 0 cards give explicit iPhone Play-once guidance.
+        using var blankScan = JsonDocument.Parse("""
+            {"frames":[{"time":0,"text":"","ocrConfidence":0,"stackCountEstimate":null,"sampleIndex":0}],
+             "cancelled":false,"sampledFrames":1,"uniformFrames":1}
+            """);
+        context.JSInterop.Setup<JsonElement>("spellbookMedia.scanVideo", _ => true).SetResult(blankScan.RootElement);
+        page.FindAll("button").Single(b => b.TextContent == "Scan video for cards").Click();
+        page.WaitForAssertion(() => StringAssert.Contains(page.Markup, "tap Play once on the video preview"));
+    }
 }

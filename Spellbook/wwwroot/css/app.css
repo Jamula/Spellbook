@@ -154,6 +154,8 @@ footer { text-align: center; padding: 28px; }
 .video-frame-review{display:flex;flex-direction:column;align-items:flex-start;gap:10px;min-width:0;margin:16px 0}
 .video-frame-review video{display:block;width:min(100%,600px);max-height:420px;border-radius:12px;background:#162219}
 .video-frame-review .muted{max-width:65ch;margin:0}
+.video-candidate{display:flex;flex-direction:column;gap:6px;padding:10px 0;border-bottom:1px solid var(--border)}
+.video-candidate-uncertain{color:#78302c;font-weight:650}
 
 /* Scanning is its own distinct, keyboard-accessible card-intake section. */
 .card-scan-panel{margin-top:24px;padding:18px;border:2px solid var(--border);border-radius:14px;background:#f1f6ef;min-width:0}

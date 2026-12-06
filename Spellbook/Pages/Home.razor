@@ -113,11 +113,11 @@ else if (selected is not null)
                 <section class="card-scan-panel" aria-label="Scan a card">
                     <h3>Scan a card from a photo or video</h3>
                     <p>Choose a photo, an iPhone HEIC image, or a video. Scan a video locally to find cards across sampled frames, or scrub and capture one frame. Video OCR and stack-edge estimates run on this device; media is not uploaded. For better estimates, keep visible stack edges in focus; no fixed camera angle is required. Estimates are low-confidence and editable.</p>
-                    <InputFile id="card-media-picker" OnChange="MediaSelected" accept="image/*,.heic,.heif,video/*" multiple />
+                    <InputFile id="card-media-picker" OnChange="MediaSelected" accept="image/*,.heic,.heif,video/*,.mov,.mp4,.m4v,.webm,video/quicktime" multiple />
                     @if (!string.IsNullOrEmpty(videoUrl))
                     {
                         <div class="video-frame-review">
-                            <video id="card-video-preview" src="@videoUrl" controls playsinline preload="metadata" aria-label="Selected video: scrub to the frame showing the card"></video>
+                            <video id="card-video-preview" src="@videoUrl" controls muted playsinline preload="auto" aria-label="Selected video: scrub to the frame showing the card"></video>
                             @if (!videoScanActive)
                             {
                                 <button @onclick="ScanVideo" disabled="@mediaBusy">Scan video for cards</button>
@@ -142,6 +142,10 @@ else if (selected is not null)
                                 <div class="video-candidate">
                                     <label>Card name<input maxlength="200" @bind="candidate.Name" /></label>
                                     <label>Quantity<input type="number" min="1" max="250" @bind="candidate.Quantity" /></label>
+                                    @if (!string.IsNullOrEmpty(candidate.ReviewLabel))
+                                    {
+                                        <small class="video-candidate-uncertain">@candidate.ReviewLabel</small>
+                                    }
                                     <small>@candidate.EstimateLabel</small>
                                 </div>
                             }
@@ -586,10 +590,7 @@ else
         var heic = files.FirstOrDefault(f => f.ContentType is "image/heic" or "image/heif" ||
             f.Name.EndsWith(".heic", StringComparison.OrdinalIgnoreCase) ||
             f.Name.EndsWith(".heif", StringComparison.OrdinalIgnoreCase));
-        var video = files.FirstOrDefault(f => f.ContentType.StartsWith("video/", StringComparison.OrdinalIgnoreCase) ||
-            f.Name.EndsWith(".mov", StringComparison.OrdinalIgnoreCase) ||
-            f.Name.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase) ||
-            f.Name.EndsWith(".m4v", StringComparison.OrdinalIgnoreCase));
+        var video = files.FirstOrDefault(f => Spellbook.Services.VideoCardCandidateBuilder.IsSupportedVideoFile(f.ContentType, f.Name));
         if (image is null && heic is null && video is null)
         {
             mediaMessage = "Select a JPEG, PNG, WebP, HEIC/HEIF photo, or supported video.";
@@ -603,6 +604,11 @@ else
         if (image is null && heic is not null && heic.Size > 20_000_000)
         {
             mediaMessage = "HEIC exceeds the 20 MB limit.";
+            return;
+        }
+        if (image is null && heic is null && video is not null && video.Size <= 0)
+        {
+            mediaMessage = "The selected video file is empty. Wait for iCloud download to finish or choose another clip.";
             return;
         }
         if (image is null && heic is null && video is not null && video.Size > 250_000_000)
@@ -669,7 +675,7 @@ else
         catch (Exception ex) when (ex is JSException or InvalidDataException)
         {
             if (generation != scanGeneration) return;
-            mediaMessage = "Could not capture this frame. Pause the video and wait for the image to load.";
+            mediaMessage = Spellbook.Services.VideoCardCandidateBuilder.DescribeCaptureFailure(ex.Message);
         }
         finally { mediaBusy = false; }
     }
@@ -699,13 +705,21 @@ else
                 frame.GetProperty("time").GetDouble(),
                 frame.GetProperty("text").GetString() ?? "",
                 frame.TryGetProperty("stackCountEstimate", out var estimate) && estimate.ValueKind == System.Text.Json.JsonValueKind.Number && estimate.TryGetInt32(out var count) ? count : null,
-                frame.TryGetProperty("sampleIndex", out var sampleIndex) && sampleIndex.TryGetInt32(out var index) ? index : -1));
+                frame.TryGetProperty("sampleIndex", out var sampleIndex) && sampleIndex.TryGetInt32(out var index) ? index : -1,
+                frame.TryGetProperty("ocrConfidence", out var confidence) && confidence.ValueKind == System.Text.Json.JsonValueKind.Number && confidence.TryGetDouble(out var ocrConf) ? ocrConf : null)).ToList();
+            var uniformFrames = result.TryGetProperty("uniformFrames", out var uniform) && uniform.ValueKind == System.Text.Json.JsonValueKind.Number && uniform.TryGetInt32(out var uniformCount) ? uniformCount : 0;
             videoCandidates = Spellbook.Services.VideoCardCandidateBuilder.Build(frames);
-            videoScanMessage = result.GetProperty("cancelled").GetBoolean() ? "Scan cancelled; review the cards found so far." : $"Scan complete. Review {videoCandidates.Count} candidate(s).";
+            videoScanMessage = Spellbook.Services.VideoCardCandidateBuilder.DescribeScanCompletion(
+                videoCandidates.Count,
+                videoCandidates.Any(c => c.IsUncertainName),
+                result.GetProperty("cancelled").GetBoolean(),
+                frames.Count,
+                uniformFrames);
         }
-        catch (JSException)
+        catch (JSException ex)
         {
-            videoScanMessage = "Local video scanning failed. You can still capture a frame manually.";
+            if (generation != scanGeneration) return;
+            videoScanMessage = Spellbook.Services.VideoCardCandidateBuilder.DescribeScanFailure(ex.Message);
         }
         finally
         {

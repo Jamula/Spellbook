@@ -2,10 +2,12 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { webkit, devices } from 'playwright';
+import { buildUnplayableHevcMov } from '../helpers/playable-mov.mjs';
 
 const origin = process.env.SPELLBOOK_TEST_ORIGIN ?? 'http://127.0.0.1:4173';
 const appOrigin = new URL(origin).origin;
 const sampleCardImagePng = readFileSync('Spellbook/wwwroot/icons/spellbook-192.png');
+const sampleIosMovBytes = readFileSync('tests/fixtures/synthetic-ios-sample.mov');
 const browser = await webkit.launch({ headless: true });
 after(async () => browser.close());
 
@@ -1292,6 +1294,175 @@ test('iPhone WebKit enabled feedback modal supports video selection, replace, re
     assert.match(postPayloads[1].contentType, /^multipart\/form-data;/i);
     assert.ok(postPayloads[1].rawBody.includes('filename="attachment.mp4"'));
     assert.ok(!postPayloads[1].rawBody.includes('PrivatePhone_SecretDeck'));
+  } finally {
+    await context.close();
+  }
+});
+
+test('iPhone WebKit scans a local iOS .MOV clip without uploading video bytes and flags uncertain or unplayable outcomes', async () => {
+  const http = await import('node:http');
+  const hevcMovBytes = Buffer.from(buildUnplayableHevcMov(1.5));
+  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin });
+  const page = await context.newPage();
+
+  // Keep OCR deterministic and offline in CI while still executing the real WebKit video
+  // decoding, canvas capture, and Blazor review pipeline end to end.
+  await page.addInitScript(() => {
+    window.__ocrMode = 'candidates';
+    window.__ocrFramesCaptured = [];
+    window.Tesseract = {
+      async createWorker() {
+        return {
+          async recognize(imageDataUrl) {
+            window.__ocrFramesCaptured.push(typeof imageDataUrl === 'string' && imageDataUrl.startsWith('data:image/jpeg;base64,'));
+            if (window.__ocrMode === 'blank') {
+              return { data: { text: '', confidence: 0 } };
+            }
+            const index = window.__ocrFramesCaptured.length;
+            if (index === 1) {
+              return { data: { text: 'Avacyn, Angel of Hope {5}{W}{W}{W}\nLegendary Creature', confidence: 54.0 } };
+            }
+            return { data: { text: 'Lightning Bolt {R}\nInstant', confidence: 91.5 } };
+          }
+        };
+      }
+    };
+  });
+
+  const nonGetOrExternalRequests = [];
+  page.on('request', req => {
+    const url = req.url();
+    if (url.startsWith('blob:') || url.startsWith('data:')) return;
+    if (req.method() !== 'GET' || !url.startsWith(appOrigin)) {
+      nonGetOrExternalRequests.push({ method: req.method(), url });
+    }
+  });
+
+  try {
+    await openAppReady(page);
+    await page.getByRole('textbox', { name: 'New deck name' }).fill('iOS MOV scan deck');
+    await page.getByRole('button', { name: 'Create deck' }).click();
+    await page.getByRole('region', { name: 'Scan a card' }).waitFor();
+
+    // 1. Select the synthetic portrait QuickTime .MOV with an uppercase extension and empty MIME type
+    //    (matching iOS Safari's file picker behavior on certain Photos/Files selections).
+    const picker = page.locator('#card-media-picker');
+    await picker.setInputFiles({
+      name: '20261107_031908000_iOS.MOV',
+      mimeType: '',
+      buffer: sampleIosMovBytes
+    });
+
+    const preview = page.locator('#card-video-preview');
+    await preview.waitFor({ timeout: 10000 });
+    assert.match(await preview.getAttribute('src'), /^blob:/);
+    assert.equal(await preview.getAttribute('preload'), 'auto');
+    assert.equal(await preview.evaluate(el => el.muted && el.playsInline), true);
+
+    await page.waitForFunction(() => {
+      const video = document.querySelector('#card-video-preview');
+      return video && (video.readyState >= 1 || video.error !== null);
+    }, null, { timeout: 10000 });
+
+    const blobDecodeState = await preview.evaluate(el => ({
+      readyState: el.readyState,
+      errorCode: el.error?.code ?? null
+    }));
+
+    // On Linux/macOS WebKit (including CI), blob: QuickTime .MOV decodes natively end to end.
+    // On Windows WinCairo MediaFoundation, blob: <video> URLs reject with MEDIA_ERR_SRC_NOT_SUPPORTED (4):
+    // verify the actionable error path on blob: and verify native QuickTime .MOV decoding over local HTTP.
+    if (process.platform === 'win32' && blobDecodeState.errorCode === 4) {
+      await page.getByRole('button', { name: 'Scan video for cards' }).click();
+      await page.getByText(/could not be decoded/i).waitFor({ timeout: 15000 });
+
+      const movServer = http.createServer((_req, res) => {
+        res.writeHead(200, {
+          'content-type': 'video/quicktime',
+          'content-length': sampleIosMovBytes.byteLength,
+          'accept-ranges': 'bytes',
+          'access-control-allow-origin': '*'
+        });
+        res.end(sampleIosMovBytes);
+      });
+      await new Promise(resolve => movServer.listen(0, '127.0.0.1', resolve));
+      const movUrl = `http://127.0.0.1:${movServer.address().port}/20261107_031908000_iOS.MOV`;
+      try {
+        const decoded = await page.evaluate(async url => {
+          const v = document.createElement('video');
+          v.muted = true;
+          v.playsInline = true;
+          v.preload = 'auto';
+          document.body.appendChild(v);
+          v.src = url;
+          await new Promise(resolve => {
+            const done = () => { clearTimeout(t); resolve(); };
+            const t = setTimeout(done, 5000);
+            v.addEventListener('loadeddata', done, { once: true });
+            v.addEventListener('error', done, { once: true });
+          });
+          const snapshot = {
+            readyState: v.readyState,
+            width: v.videoWidth,
+            height: v.videoHeight,
+            duration: v.duration,
+            error: v.error?.code ?? null
+          };
+          v.pause();
+          v.removeAttribute('src');
+          v.load();
+          v.remove();
+          return snapshot;
+        }, movUrl);
+        assert.equal(decoded.error, null, `Expected synthetic QuickTime .MOV to decode cleanly: ${JSON.stringify(decoded)}`);
+        assert.ok(decoded.readyState >= 2, `Expected decoded QuickTime frame, got ${JSON.stringify(decoded)}`);
+        assert.equal(decoded.width, 64);
+        assert.equal(decoded.height, 64);
+        assert.ok(Number.isFinite(decoded.duration) && decoded.duration > 0);
+      } finally {
+        movServer.closeAllConnections();
+        movServer.close();
+      }
+      for (let i = nonGetOrExternalRequests.length - 1; i >= 0; i--) {
+        if (nonGetOrExternalRequests[i].method === 'GET' && nonGetOrExternalRequests[i].url === movUrl) {
+          nonGetOrExternalRequests.splice(i, 1);
+        }
+      }
+    } else {
+      await page.getByRole('button', { name: 'Scan video for cards' }).click();
+      await page.locator('.video-scan-review').waitFor({ timeout: 20000 });
+
+      const candidateCount = await page.locator('.video-candidate').count();
+      assert.ok(candidateCount >= 1, `Expected at least 1 candidate from MOV scan, got ${candidateCount}`);
+      await page.locator('.video-candidate-uncertain').first().waitFor();
+      await page.getByText(/Uncertain OCR matches are flagged for verification/).waitFor();
+      assert.equal(await page.locator('.card-row').count(), 0, 'Video scan must never auto-add cards before user review');
+
+      const capturedFrames = await page.evaluate(() => window.__ocrFramesCaptured);
+      assert.ok(capturedFrames.length >= 1 && capturedFrames.every(Boolean), 'Expected real JPEG canvas frames decoded from QuickTime .MOV');
+
+      await page.getByRole('button', { name: 'Add reviewed cards' }).click();
+      await page.getByText('Avacyn, Angel of Hope', { exact: true }).first().waitFor();
+      assert.ok(await page.locator('.card-row').count() >= 1);
+
+      // 2. When OCR finds 0 titles on uniform synthetic frames, show explicit actionable guidance (never silent no-op).
+      await page.evaluate(() => { window.__ocrMode = 'blank'; });
+      await page.getByRole('button', { name: 'Scan video for cards' }).click();
+      await page.getByText(/frames appeared blank or lacked visible card text|no readable card titles were found/i).waitFor({ timeout: 20000 });
+    }
+
+    // 3. Selecting an unplayable HEVC .MOV reports a specific actionable codec/decode error instead of hanging silently.
+    await picker.setInputFiles({
+      name: '20261107_031908000_HEVC_iOS.MOV',
+      mimeType: 'video/quicktime',
+      buffer: hevcMovBytes
+    });
+    await preview.waitFor({ timeout: 10000 });
+    await page.getByRole('button', { name: 'Scan video for cards' }).click();
+    await page.getByText(/could not be decoded|No decodable video image track|Timed out waiting for video frames/i).waitFor({ timeout: 25000 });
+
+    // Verify strict local-only processing: zero uploads and zero external requests for video bytes.
+    assert.deepEqual(nonGetOrExternalRequests, [], `Video scan must stay strictly local; saw: ${JSON.stringify(nonGetOrExternalRequests)}`);
   } finally {
     await context.close();
   }
