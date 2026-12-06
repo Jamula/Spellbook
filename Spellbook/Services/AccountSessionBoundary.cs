@@ -235,8 +235,8 @@ public sealed class AccountSessionBoundary
 
         pendingRequest = null;
         StopExpiryTimer();
-        TryClearPrivateState();
         state = new AuthSessionState(AccountSessionStatus.Expired, null, null, ExpiredMessage);
+        TryClearPrivateState();
         NotifySessionChanged();
     }
 

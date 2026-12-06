@@ -213,9 +213,40 @@ public sealed class AccountSessionCleanupTests
         TestChecks.AreEqual("missing_request", replay.ErrorCode);
     }
 
+    [TestMethod]
+    public void ReentrantCleanupCallbackReadingGetSessionDuringExpiryRunsOnceWithoutRecursion()
+    {
+        var clock = new FixedTimeProvider(BaseTime);
+        AccountSessionBoundary? boundary = null;
+        var cleanupCalls = 0;
+        AccountSessionStatus? observedStatus = null;
+
+        boundary = new AccountSessionBoundary(
+            CreateTestConfig(),
+            clock,
+            () =>
+            {
+                cleanupCalls++;
+                observedStatus = boundary!.GetSession().Status;
+            });
+
+        var alice = AccountIdentity.Create("https://auth.example.test/tenant", "sub-alice", "Alice");
+        boundary.CompleteSignIn(alice, BaseTime.AddMinutes(5));
+
+        clock.Advance(TimeSpan.FromMinutes(6));
+        var session = boundary.GetSession();
+
+        TestChecks.AreEqual(AccountSessionStatus.Expired, session.Status);
+        TestChecks.AreEqual(AccountSessionStatus.Expired, observedStatus);
+        TestChecks.AreEqual(1, cleanupCalls);
+        TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner());
+    }
+
     private sealed class FixedTimeProvider(DateTimeOffset currentUtc) : TimeProvider
     {
-        public override DateTimeOffset GetUtcNow() => currentUtc;
+        private DateTimeOffset nowUtc = currentUtc;
+        public override DateTimeOffset GetUtcNow() => nowUtc;
+        public void Advance(TimeSpan delta) => nowUtc += delta;
     }
 
     private sealed class FaultyTransactionStore : IPkceAuthRequestStore
