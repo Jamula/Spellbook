@@ -193,7 +193,8 @@ export async function onRequestPost({ request, env }) {
     : "";
   const issueBody = `## Type\n${kind}\n\n## Feedback\n${details}${attachmentSection}\n\n---\nSubmitted through the Spellbook public feedback form.\n`;
 
-  let created;
+  let created = null;
+  let definitiveRejection = false;
   try {
     const result = await fetch("https://api.github.com/repos/Jamula/Spellbook/issues", {
       method: "POST",
@@ -206,13 +207,20 @@ export async function onRequestPost({ request, env }) {
       },
       body: JSON.stringify({ title: `[User feedback] [${kind}] ${title}`, body: issueBody })
     });
-    created = result.status === 201 ? await result.json() : null;
+    if (result.status === 201) {
+      try { created = await result.json(); } catch { created = null; }
+    } else {
+      definitiveRejection = true;
+    }
   } catch {
     created = null;
   }
 
   if (!created?.html_url || !/^https:\/\/github\.com\/Jamula\/Spellbook\/issues\/\d+$/.test(created.html_url)) {
-    if (objectKey && typeof env.FEEDBACK_VIDEOS?.delete === "function") {
+    // Only delete the uploaded video when GitHub definitively rejected issue creation.
+    // On HTTP 201 with an unreadable body or an ambiguous network drop, retain the object
+    // (subject to bucket lifecycle expiry) so a potentially created issue does not link to a 404.
+    if (definitiveRejection && objectKey && typeof env.FEEDBACK_VIDEOS?.delete === "function") {
       try { await env.FEEDBACK_VIDEOS.delete(objectKey); } catch { /* Best-effort orphan cleanup. */ }
     }
     return json({ error: "Issue creation unavailable" }, 502);

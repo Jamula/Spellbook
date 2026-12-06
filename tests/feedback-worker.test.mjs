@@ -634,7 +634,7 @@ test('R2 failure avoids GitHub creation and GitHub failure cleans up the uploade
   assert.equal(r2FailRes.status, 502);
   assert.equal(githubCalled, false);
 
-  // Case 2: R2 write succeeds, then GitHub fails -> R2 object is cleaned up.
+  // Case 2: R2 write succeeds, then GitHub definitively rejects (HTTP 500) -> R2 object is cleaned up.
   const r2 = createFakeR2();
   const ghFailRes = await runRequest(
     multipartReq({
@@ -652,6 +652,48 @@ test('R2 failure avoids GitHub creation and GitHub failure cleans up the uploade
   assert.equal(r2.puts.length, 1);
   assert.deepEqual(r2.deletes, [r2.puts[0].key]);
   assert.equal(r2.objects.size, 0);
+
+  // Case 3: GitHub returns HTTP 201 (issue created) but response JSON is unreadable ->
+  // return 502 without false success, and RETAIN the R2 video so the created issue link does not 404.
+  const r2CreatedBadBody = createFakeR2();
+  const gh201BadBodyRes = await runRequest(
+    multipartReq({
+      ...payload,
+      publicAttachmentConsent: 'true',
+      videoDurationSeconds: '9',
+      video: { bytes: mp4, type: 'video/mp4' }
+    }),
+    async (url) => String(url).includes('/siteverify')
+      ? Response.json({ success: true, action: 'spellbook_feedback', hostname: 'spellbook-ag4.pages.dev' })
+      : new Response('{truncated-json', { status: 201, headers: { 'content-type': 'application/json' } }),
+    { ...envBase, FEEDBACK_VIDEOS: r2CreatedBadBody }
+  );
+  assert.equal(gh201BadBodyRes.status, 502);
+  assert.equal(r2CreatedBadBody.puts.length, 1);
+  assert.equal(r2CreatedBadBody.deletes.length, 0);
+  assert.equal(r2CreatedBadBody.objects.size, 1);
+
+  // Case 4: Ambiguous network failure calling GitHub -> return 502 and RETAIN the R2 video
+  // for lifecycle expiry rather than risking a broken link on a potentially created issue.
+  const r2NetworkDrop = createFakeR2();
+  const ghDropRes = await runRequest(
+    multipartReq({
+      ...payload,
+      publicAttachmentConsent: 'true',
+      videoDurationSeconds: '9',
+      video: { bytes: mp4, type: 'video/mp4' }
+    }),
+    async (url) => {
+      if (String(url).includes('/siteverify'))
+        return Response.json({ success: true, action: 'spellbook_feedback', hostname: 'spellbook-ag4.pages.dev' });
+      throw new Error('socket hang up');
+    },
+    { ...envBase, FEEDBACK_VIDEOS: r2NetworkDrop }
+  );
+  assert.equal(ghDropRes.status, 502);
+  assert.equal(r2NetworkDrop.puts.length, 1);
+  assert.equal(r2NetworkDrop.deletes.length, 0);
+  assert.equal(r2NetworkDrop.objects.size, 1);
 });
 
 test('aggregate R2 storage budget fails closed pre-write, on list outages, and under concurrent uploads', async () => {
