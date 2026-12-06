@@ -314,6 +314,20 @@ public sealed class AccountAuthTests
         await store.RevokeAsync();
         TestChecks.IsNull(await new BrowserPkceAuthRequestStore(storage).TakeAsync());
         await store.ClearAsync();
+
+        // Malformed inner JSON inside an otherwise valid storage envelope must fail closed as missing_request.
+        storage.SeedRawTransaction("spellbook.pkce.transaction.v1", "spellbook.pkce.generation.v1", "{not-json");
+        TestChecks.IsNull(await store.TakeAsync());
+
+        storage.SeedRawTransaction("spellbook.pkce.transaction.v1", "spellbook.pkce.generation.v1", "{not-json");
+        var boundaryWithCorruptStore = new AccountSessionBoundary(
+            CreateTestConfig(),
+            new FakeTimeProvider(BaseTime),
+            transactionStore: store);
+        var corruptCallback = await boundaryWithCorruptStore.ValidateCallbackAsync(
+            new AuthCallbackParameters("code-corrupt", request.State));
+        TestChecks.IsFalse(corruptCallback.Succeeded);
+        TestChecks.AreEqual("missing_request", corruptCallback.ErrorCode);
     }
 
     [TestMethod]
@@ -325,7 +339,10 @@ public sealed class AccountAuthTests
         var boundary = new AccountSessionBoundary(CreateTestConfig(), clock, () => privateCacheCleared++, transactionStore);
 
         // Guest mode by default: unauthenticated calls fail closed without affecting guest decks.
-        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        var guestSession = boundary.GetSession();
+        TestChecks.AreEqual(AccountSessionStatus.Guest, guestSession.Status);
+        TestChecks.Contains("Identity=none", guestSession.ToString());
+        TestChecks.DoesNotContain("Decks stay", guestSession.ToString());
         TestChecks.IsNull(boundary.BackupUserIdentifier);
         TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner());
 
@@ -347,7 +364,11 @@ public sealed class AccountAuthTests
 
         var userA = AccountIdentity.Create("https://auth.example.test/tenant", "sub-alice", "Alice");
         var userB = AccountIdentity.Create("https://auth.example.test/tenant", "sub-bob");
-        boundary.CompleteSignIn(userA, BaseTime.AddMinutes(30));
+        var sessionA = boundary.CompleteSignIn(userA, BaseTime.AddMinutes(30));
+        TestChecks.Contains("Status=Authenticated", sessionA.ToString());
+        TestChecks.DoesNotContain("Alice", sessionA.ToString());
+        TestChecks.DoesNotContain("sub-alice", sessionA.ToString());
+        TestChecks.DoesNotContain("Signed in as", sessionA.ToString());
 
         var ownerA = boundary.RequireAuthorizedOwner();
         TestChecks.IsTrue(ownerA.Owns(userA.AccountKey));
@@ -627,6 +648,12 @@ public sealed class AccountAuthTests
     {
         private readonly Dictionary<string, (long Generation, string Payload)> transactions = [];
         private readonly Dictionary<string, long> generations = [];
+
+        public void SeedRawTransaction(string key, string generationKey, string rawPayload)
+        {
+            generations.TryGetValue(generationKey, out var generation);
+            transactions[key] = (generation, rawPayload);
+        }
 
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) =>
             InvokeAsync<TValue>(identifier, CancellationToken.None, args);

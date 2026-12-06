@@ -30,7 +30,17 @@ public sealed class BrowserPkceAuthRequestStore(IJSRuntime js) : IPkceAuthReques
             cancellationToken,
             StorageKey,
             GenerationKey);
-        return serialized is null ? null : JsonSerializer.Deserialize<PkceAuthRequest>(serialized);
+        if (serialized is null)
+            return null;
+
+        try
+        {
+            return JsonSerializer.Deserialize<PkceAuthRequest>(serialized);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     public ValueTask ClearAsync(CancellationToken cancellationToken = default) =>

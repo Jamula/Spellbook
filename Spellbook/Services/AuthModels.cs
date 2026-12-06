@@ -279,6 +279,9 @@ public sealed record AuthSessionState(
         Identity is not null &&
         ExpiresAtUtc is { } expires &&
         expires > now;
+
+    public override string ToString() =>
+        $"AuthSessionState(Status={Status}, Identity={(Identity is null ? "none" : Identity.ToString())}, ExpiresAtUtc={ExpiresAtUtc?.ToString("O") ?? "none"})";
 }
 
 public sealed record AuthorizedOwner(string AccountKey, string Issuer, string Subject)
