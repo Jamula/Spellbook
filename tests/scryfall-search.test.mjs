@@ -68,6 +68,46 @@ test('short and overlong queries do not call Scryfall', async () => {
   assert.equal(count, 0);
 });
 
+test('fuzzy lookup corrects OCR spelling and preserves card metadata', async () => {
+  const requests = [];
+  const api = client(async url => {
+    requests.push(url);
+    return {
+      ok: true,
+      json: async () => ({
+        object: 'card',
+        name: 'Adarkar Valkyrie',
+        cmc: 6,
+        mana_cost: '{4}{W}{W}',
+        type_line: 'Snow Creature — Angel',
+        colors: ['W'],
+        image_uris: { small: 'https://cards.scryfall.io/small/front/a/b/valkyrie.jpg' }
+      })
+    };
+  });
+
+  const result = await api.fuzzy('Adarkar Vi');
+
+  assert.equal(result.name, 'Adarkar Valkyrie');
+  assert.equal(result.manaValue, 6);
+  assert.equal(result.imageUrl, 'https://cards.scryfall.io/small/front/a/b/valkyrie.jpg');
+  assert.equal(new URL(requests[0]).pathname, '/cards/named');
+  assert.equal(new URL(requests[0]).searchParams.get('fuzzy'), 'Adarkar Vi');
+});
+
+test('fuzzy lookup fails closed for missing or invalid candidate names', async () => {
+  let calls = 0;
+  const api = client(async () => {
+    calls++;
+    return { ok: false, status: 404 };
+  });
+
+  assert.equal(await api.fuzzy(''), null);
+  assert.equal(await api.fuzzy('x'.repeat(201)), null);
+  assert.equal(await api.fuzzy('Unknown card'), null);
+  assert.equal(calls, 1);
+});
+
 test('keyboard-active suggestion scrolls within its nearest container', () => {
   const container = {
     scrollTop: 0,

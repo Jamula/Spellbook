@@ -29,11 +29,81 @@ window.spellbookMedia = (() => {
     const confidence = typeof result?.data?.confidence === "number" && Number.isFinite(result.data.confidence)
       ? Math.round(result.data.confidence * 10) / 10
       : null;
-    return { text: result?.data?.text || "", confidence };
+    return {
+      text: result?.data?.text || "",
+      confidence,
+      segments: ocrTitleSegments(result?.data?.words)
+    };
   }
   async function recognize(imageDataUrl) {
     const result = await recognizeDetailed(imageDataUrl);
     return result.text;
+  }
+
+  function ocrTitleSegments(words) {
+    if (!Array.isArray(words)) return [];
+    const rows = [];
+    for (const word of words) {
+      const box = word?.bbox;
+      if (!box || ![box.x0, box.y0, box.x1, box.y1].every(Number.isFinite)) continue;
+      const text = String(word.text || "").trim()
+        .replace(/^[^\p{L}\p{N}']+/u, "")
+        .replace(/[^\p{L}\p{N}'’.,:/-]+$/u, "");
+      if (!/[\p{L}]/u.test(text) || text.length > 50) continue;
+      const height = Math.max(1, box.y1 - box.y0);
+      const center = (box.y0 + box.y1) / 2;
+      let row = rows.find(existing =>
+        Math.abs(existing.center - center) <= Math.max(8, Math.min(existing.height, height) * 0.8));
+      if (!row) {
+        row = { center, height, words: [] };
+        rows.push(row);
+      } else {
+        const count = row.words.length;
+        row.center = (row.center * count + center) / (count + 1);
+        row.height = (row.height * count + height) / (count + 1);
+      }
+      row.words.push({
+        text,
+        x0: box.x0,
+        x1: box.x1,
+        confidence: Number.isFinite(word.confidence) ? word.confidence : null
+      });
+    }
+    const segments = [];
+    for (const row of rows) {
+      row.words.sort((a, b) => a.x0 - b.x0);
+      const groups = [];
+      let group = [];
+      for (const word of row.words) {
+        const previous = group[group.length - 1];
+        const gap = previous ? word.x0 - previous.x1 : 0;
+        const split = previous && gap > Math.max(22, row.height * 2.1);
+        if (split) {
+          groups.push(group);
+          group = [];
+        }
+        group.push(word);
+      }
+      if (group.length) groups.push(group);
+      for (const wordsInGroup of groups) {
+        const text = wordsInGroup.map(word => word.text).join(" ").trim();
+        if (text.length < 4 || text.length > 80) continue;
+        const confidenceValues = wordsInGroup.map(word => word.confidence).filter(value => value !== null);
+        const confidence = confidenceValues.length
+          ? Math.round(confidenceValues.reduce((sum, value) => sum + value, 0) / confidenceValues.length * 10) / 10
+          : null;
+        segments.push({
+          text,
+          confidence,
+          x: Math.min(...wordsInGroup.map(word => word.x0)),
+          y: row.center
+        });
+      }
+    }
+    return segments
+      .filter(segment => segment.text.split(/\s+/).length >= 2 || segment.text.length >= 5)
+      .sort((a, b) => a.y - b.y || a.x - b.x)
+      .slice(0, 80);
   }
 
   // Only the user-selected local File is read. A conversion library may be
@@ -475,7 +545,9 @@ window.spellbookMedia = (() => {
           if (peaks.length >= 3 && (!best || peaks.length > best.count)) best = { count: peaks.length };
         }
         // A weak visual heuristic only; face-on cards and unclear edges stay unavailable.
-        resolve(best && best.count >= 4 ? { count: Math.max(2, Math.min(250, best.count)), confidence: "low" } : null);
+        resolve(best && best.count >= 4 && best.count <= 20
+          ? { count: Math.max(2, Math.min(20, best.count)), confidence: "low" }
+          : null);
       };
       image.onerror = () => resolve(null);
       image.src = dataUrl;
@@ -525,6 +597,7 @@ window.spellbookMedia = (() => {
           time: times[i],
           text: ocr.text,
           ocrConfidence: ocr.confidence,
+          segments: ocr.segments,
           stackCountEstimate: stack?.count ?? null,
           stackConfidence: stack?.confidence ?? "unavailable",
           sampleIndex: i

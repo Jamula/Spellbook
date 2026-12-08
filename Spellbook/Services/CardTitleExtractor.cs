@@ -2,25 +2,130 @@ using System.Text.RegularExpressions;
 
 namespace Spellbook.Services;
 
+public sealed record OcrTitleCandidate(string Name, double? Confidence);
+
 /// <summary>
-/// Conservative first-line OCR title cleanup. Never changes the raw OCR text:
+/// OCR title cleanup for photographed card faces. Never changes the raw OCR text:
 /// users can edit and confirm every suggested name.
 /// </summary>
 public static partial class CardTitleExtractor
 {
     public static string FromOcr(string? text)
+        => CandidatesFromOcr(text).Select(candidate => candidate.Name).FirstOrDefault() ?? "";
+
+    public static IReadOnlyList<OcrTitleCandidate> CandidatesFromOcr(string? text)
     {
-        if (string.IsNullOrWhiteSpace(text)) return "";
+        if (string.IsNullOrWhiteSpace(text)) return [];
+        var candidates = new List<OcrTitleCandidate>();
         foreach (var line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
-            var title = line.Trim().Trim('\r');
-            // Strip only a recognizable trailing mana-cost cluster. Ordinary
-            // numbers and names remain unchanged when no mana symbols follow.
-            title = ManaSuffix().Replace(title, "").Trim();
-            if (title.Length is >= 2 and <= 200) return title;
+            foreach (var segment in ColumnNoiseSplit().Split(line))
+            {
+                var candidate = Candidate(segment);
+                if (candidate is not null && !candidates.Any(existing =>
+                    string.Equals(existing.Name, candidate.Name, StringComparison.OrdinalIgnoreCase)))
+                {
+                    candidates.Add(candidate);
+                }
+            }
         }
-        return "";
+        return candidates;
     }
+
+    public static OcrTitleCandidate? Candidate(string? text, double? confidence = null)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var title = text.Trim().Trim('\r');
+        title = LeadingOcrNoise().Replace(title, "");
+        title = TrailingOcrNoise().Replace(title, "");
+        title = ManaSuffix().Replace(title, "").Trim();
+        title = string.Join(' ', title.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        if (title.Length is < 2 or > 200 || !LooksLikeCardTitle(title)) return null;
+        return new(title, NormalizeConfidence(confidence));
+    }
+
+    private static bool LooksLikeCardTitle(string title)
+    {
+        var letterCount = title.Count(char.IsLetter);
+        if (letterCount < 2 || title.Any(char.IsControl)) return false;
+        var words = title.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length is < 1 or > 8) return false;
+        if (NonTitleCharacter().IsMatch(title)) return false;
+        if (LikelyTypeOrRulesLine().IsMatch(title)) return false;
+
+        var significantWords = words.Where(word => word.Any(char.IsLetter)).ToArray();
+        if (significantWords.Length == 1)
+        {
+            var word = significantWords[0].Trim('\'', '’');
+            return word.Length >= 4 &&
+                (char.IsUpper(word[0]) || word.All(char.IsLower)) &&
+                word.Skip(1).All(ch => !char.IsUpper(ch) || char.IsDigit(ch));
+        }
+
+        var lastWord = new string(significantWords[^1].Where(char.IsLetter).ToArray());
+        if (IsConnector(lastWord)) return false;
+
+        var titleWords = significantWords.Count(IsTitleWord);
+        return titleWords >= significantWords.Length - 1 &&
+            significantWords.Any(word => word.Length >= 4);
+    }
+
+    private static bool IsTitleWord(string word)
+    {
+        var letters = word.Where(char.IsLetter).ToArray();
+        if (letters.Length == 0) return false;
+        if (letters.Length <= 2)
+        {
+            var shortWord = new string(letters);
+            return letters.All(char.IsUpper) ||
+                shortWord.Equals("of", StringComparison.OrdinalIgnoreCase) ||
+                shortWord.Equals("in", StringComparison.OrdinalIgnoreCase) ||
+                shortWord.Equals("to", StringComparison.OrdinalIgnoreCase) ||
+                shortWord.Equals("at", StringComparison.OrdinalIgnoreCase) ||
+                shortWord.Equals("by", StringComparison.OrdinalIgnoreCase) ||
+                shortWord.Equals("on", StringComparison.OrdinalIgnoreCase) ||
+                shortWord.Equals("an", StringComparison.OrdinalIgnoreCase) ||
+                shortWord.Equals("a", StringComparison.OrdinalIgnoreCase);
+        }
+        if (IsConnector(new string(letters))) return true;
+        if (letters.All(char.IsUpper)) return false;
+        return char.IsUpper(letters[0]) &&
+            letters.Skip(1).All(ch => char.IsLower(ch) || !char.IsLetter(ch));
+    }
+
+    private static bool IsConnector(string word) =>
+        word.Equals("a", StringComparison.OrdinalIgnoreCase) ||
+        word.Equals("an", StringComparison.OrdinalIgnoreCase) ||
+        word.Equals("and", StringComparison.OrdinalIgnoreCase) ||
+        word.Equals("at", StringComparison.OrdinalIgnoreCase) ||
+        word.Equals("by", StringComparison.OrdinalIgnoreCase) ||
+        word.Equals("for", StringComparison.OrdinalIgnoreCase) ||
+        word.Equals("from", StringComparison.OrdinalIgnoreCase) ||
+        word.Equals("in", StringComparison.OrdinalIgnoreCase) ||
+        word.Equals("of", StringComparison.OrdinalIgnoreCase) ||
+        word.Equals("on", StringComparison.OrdinalIgnoreCase) ||
+        word.Equals("or", StringComparison.OrdinalIgnoreCase) ||
+        word.Equals("the", StringComparison.OrdinalIgnoreCase) ||
+        word.Equals("to", StringComparison.OrdinalIgnoreCase) ||
+        word.Equals("with", StringComparison.OrdinalIgnoreCase);
+
+    private static double? NormalizeConfidence(double? confidence)
+        => confidence is double value && double.IsFinite(value) ? Math.Clamp(value, 0, 100) : null;
+
+    [GeneratedRegex(@"(?:\s+(?:[|<>~^]|[(){}\[\]])\s*|\s{2,})+")]
+    private static partial Regex ColumnNoiseSplit();
+
+    [GeneratedRegex(@"^(?:[\s|<>~^(){}\[\]]+|[ilI1][\s|<>~^(){}\[\]]+)+", RegexOptions.IgnoreCase)]
+    private static partial Regex LeadingOcrNoise();
+
+    [GeneratedRegex(@"[\s|<>~^(){}\[\]]+$")]
+    private static partial Regex TrailingOcrNoise();
+
+    [GeneratedRegex(@"[\\_^~`]")]
+    private static partial Regex NonTitleCharacter();
+
+    [GeneratedRegex(@"^(?:Basic Land|Snow (?:Land|Creature|Artifact|Enchantment)|Creature|Artifact|Enchantment|Instant|Sorcery|Land|Planeswalker|Legendary|Kindred|Battle|Flying|First strike|Lifelink|Vigilance|Reach|Haste|Trample|Protection|Whenever|When |If |At the beginning|You may|Target |This creature|Each |Sacrifice|Exile |Put |Draw |Choose |Until end|Return |Add |Enter(?:s|ed)? the battlefield)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex LikelyTypeOrRulesLine();
 
     [GeneratedRegex(@"(?:\s+(?:\{(?:[0-9]{1,2}|[WUBRGCXS]|[WUBRG]/[WUBRG])\}\s*)+|\s+[0-9]{1,2}\s*[WUBRGC]{1,8}|\s+[WUBRGC]{2,8}|\s+[0-9]{1,2}(?:\s+[WUBRGC]){1,8})\s*$", RegexOptions.IgnoreCase)]
     private static partial Regex ManaSuffix();

@@ -1,11 +1,14 @@
 namespace Spellbook.Services;
 
+public sealed record VideoOcrSegment(string Text, double? Confidence = null);
+
 public sealed record VideoOcrFrame(
     double Time,
     string Text,
     int? StackCountEstimate,
     int SampleIndex = -1,
-    double? OcrConfidence = null);
+    double? OcrConfidence = null,
+    IReadOnlyList<VideoOcrSegment>? Segments = null);
 
 public sealed class VideoCardCandidate
 {
@@ -15,12 +18,17 @@ public sealed class VideoCardCandidate
     public int LastSampleIndex { get; set; } = -1;
     public bool HasStackEstimate { get; set; }
     public double? OcrConfidence { get; set; }
+    public int Sightings { get; set; } = 1;
+    public bool UsedStructuredOcr { get; set; }
     public bool IsUncertainName { get; set; }
+    public bool IsNameVerified { get; set; }
     public string EstimateLabel => HasStackEstimate
         ? $"Estimated from visible edges: {Quantity} · low confidence, correct before adding"
         : "Stack estimate unavailable · enter quantity manually";
     public string ReviewLabel => IsUncertainName
         ? "Uncertain OCR match · verify and edit card name before adding"
+        : IsNameVerified
+            ? "Spelling corrected with Scryfall · review before adding"
         : "";
 }
 
@@ -42,28 +50,132 @@ public static class VideoCardCandidateBuilder
     public static List<VideoCardCandidate> Build(IEnumerable<VideoOcrFrame> frames)
     {
         var results = new List<VideoCardCandidate>();
-        var lastByName = new Dictionary<string, VideoCardCandidate>(StringComparer.OrdinalIgnoreCase);
         foreach (var frame in frames.OrderBy(f => f.Time))
         {
-            var name = CardTitleExtractor.FromOcr(frame.Text).Trim();
-            if (name.Length is < 2 or > 200) continue;
-            var key = string.Join(' ', name.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
-            if (lastByName.TryGetValue(key, out var prior) &&
-                (frame.Time - prior.LastSeen <= 2.25 || frame.SampleIndex >= 0 && prior.LastSampleIndex >= 0 && frame.SampleIndex - prior.LastSampleIndex <= 1))
+            var sightings = ExtractSightings(frame).ToList();
+            var usedStructuredOcr = frame.Segments is { Count: > 0 };
+            var stackEstimate = sightings.Count == 1 ? frame.StackCountEstimate : null;
+            foreach (var sighting in sightings)
             {
-                prior.LastSeen = frame.Time;
-                prior.LastSampleIndex = frame.SampleIndex;
-                ApplyEstimate(prior, frame.StackCountEstimate);
-                ApplyConfidence(prior, frame.OcrConfidence);
-                continue;
+                var prior = FindNearbyMatch(results, sighting, frame);
+                if (prior is not null)
+                {
+                    prior.Name = BetterName(prior, sighting);
+                    prior.LastSeen = frame.Time;
+                    prior.LastSampleIndex = frame.SampleIndex;
+                    prior.Sightings++;
+                    prior.UsedStructuredOcr |= usedStructuredOcr;
+                    ApplyEstimate(prior, stackEstimate);
+                    ApplyConfidence(prior, sighting.Confidence ?? frame.OcrConfidence);
+                    continue;
+                }
+                var candidate = new VideoCardCandidate
+                {
+                    Name = sighting.Name,
+                    LastSeen = frame.Time,
+                    LastSampleIndex = frame.SampleIndex,
+                    UsedStructuredOcr = usedStructuredOcr
+                };
+                ApplyEstimate(candidate, stackEstimate);
+                ApplyConfidence(candidate, sighting.Confidence ?? frame.OcrConfidence);
+                results.Add(candidate);
             }
-            var candidate = new VideoCardCandidate { Name = key, LastSeen = frame.Time, LastSampleIndex = frame.SampleIndex };
-            ApplyEstimate(candidate, frame.StackCountEstimate);
-            ApplyConfidence(candidate, frame.OcrConfidence);
-            results.Add(candidate);
-            lastByName[key] = candidate;
         }
-        return results;
+        return results.Where(ShouldKeepCandidate).ToList();
+    }
+
+    private static IEnumerable<OcrTitleCandidate> ExtractSightings(VideoOcrFrame frame)
+    {
+        var structured = frame.Segments?
+            .Select(segment => CardTitleExtractor.Candidate(segment.Text, segment.Confidence))
+            .Where(candidate => candidate is not null)
+            .Cast<OcrTitleCandidate>()
+            .ToList();
+        var sightings = structured is { Count: > 0 }
+            ? structured
+            : CardTitleExtractor.CandidatesFromOcr(frame.Text);
+        return sightings
+            .Where(candidate => candidate.Name.Length <= 80)
+            .DistinctBy(candidate => candidate.Name, StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static VideoCardCandidate? FindNearbyMatch(
+        IReadOnlyList<VideoCardCandidate> candidates,
+        OcrTitleCandidate sighting,
+        VideoOcrFrame frame)
+    {
+        for (var i = candidates.Count - 1; i >= 0; i--)
+        {
+            var candidate = candidates[i];
+            var nearby = frame.Time - candidate.LastSeen <= 2.25 ||
+                frame.SampleIndex >= 0 && candidate.LastSampleIndex >= 0 &&
+                frame.SampleIndex - candidate.LastSampleIndex <= 1;
+            if (!nearby) continue;
+            if (string.Equals(candidate.Name, sighting.Name, StringComparison.OrdinalIgnoreCase) ||
+                AreNearOcrMatches(candidate.Name, sighting.Name))
+            {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private static string BetterName(VideoCardCandidate existing, OcrTitleCandidate sighting)
+    {
+        var existingNoise = HasUncertainTitleNoise(existing.Name);
+        var sightingNoise = HasUncertainTitleNoise(sighting.Name);
+        if (existingNoise != sightingNoise) return sightingNoise ? existing.Name : sighting.Name;
+        return sighting.Confidence > existing.OcrConfidence ? sighting.Name : existing.Name;
+    }
+
+    private static bool AreNearOcrMatches(string left, string right)
+    {
+        var leftKey = NormalizeForComparison(left);
+        var rightKey = NormalizeForComparison(right);
+        if (leftKey.Length < 6 || rightKey.Length < 6 ||
+            leftKey.Count(char.IsWhiteSpace) != rightKey.Count(char.IsWhiteSpace))
+        {
+            return false;
+        }
+        var distance = EditDistance(leftKey, rightKey, 3);
+        return distance <= (Math.Max(leftKey.Length, rightKey.Length) >= 15 ? 3 : 2);
+    }
+
+    private static string NormalizeForComparison(string value) =>
+        new(value.Where(ch => char.IsLetterOrDigit(ch) || char.IsWhiteSpace(ch))
+            .Select(char.ToLowerInvariant)
+            .ToArray());
+
+    private static int EditDistance(string left, string right, int maximum)
+    {
+        if (Math.Abs(left.Length - right.Length) > maximum) return maximum + 1;
+        var previous = Enumerable.Range(0, right.Length + 1).ToArray();
+        for (var i = 1; i <= left.Length; i++)
+        {
+            var current = new int[right.Length + 1];
+            current[0] = i;
+            var rowMinimum = current[0];
+            for (var j = 1; j <= right.Length; j++)
+            {
+                current[j] = Math.Min(
+                    Math.Min(current[j - 1] + 1, previous[j] + 1),
+                    previous[j - 1] + (left[i - 1] == right[j - 1] ? 0 : 1));
+                rowMinimum = Math.Min(rowMinimum, current[j]);
+            }
+            if (rowMinimum > maximum) return maximum + 1;
+            previous = current;
+        }
+        return previous[^1];
+    }
+
+    private static bool ShouldKeepCandidate(VideoCardCandidate candidate)
+    {
+        if (!candidate.UsedStructuredOcr) return true;
+        if (candidate.IsNameVerified) return true;
+        var wordCount = candidate.Name.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+        if (candidate.Sightings >= 2) return true;
+        if (wordCount == 1) return false;
+        return !candidate.IsUncertainName && candidate.OcrConfidence >= 75;
     }
 
     public static string DescribeScanCompletion(int candidateCount, bool hasUncertainCandidates, bool cancelled, int scannedFrames, int uniformFrames)
@@ -128,7 +240,7 @@ public static class VideoCardCandidateBuilder
 
     private static void ApplyEstimate(VideoCardCandidate candidate, int? estimate)
     {
-        if (estimate is >= 2 and <= 250)
+        if (estimate is >= 2 and <= 20)
         {
             candidate.Quantity = estimate.Value;
             candidate.HasStackEstimate = true;
@@ -150,6 +262,8 @@ public static class VideoCardCandidateBuilder
     private static bool HasUncertainTitleNoise(string name)
     {
         var hasLetter = false;
+        var firstLetter = name.FirstOrDefault(char.IsLetter);
+        if (firstLetter != default && char.IsLower(firstLetter)) return true;
         foreach (var ch in name)
         {
             if (char.IsLetter(ch)) hasLetter = true;

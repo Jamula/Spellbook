@@ -81,6 +81,22 @@ window.spellbookScryfall = (() => {
       scryfallUrl: body.scryfall_uri || null
     };
   }
+  async function fuzzy(name) {
+    const n = String(name || "").trim();
+    if (!n || n.length > 200) return null;
+    const body = await cached("f:" + n.toLowerCase(),
+      "/cards/named?fuzzy=" + encodeURIComponent(n));
+    if (!body || body.object !== "card") return null;
+    return {
+      name: body.name,
+      manaValue: Number(body.cmc) || 0,
+      manaCost: body.mana_cost || body.card_faces?.map(face => face.mana_cost).filter(Boolean).join(" // ") || "",
+      typeLine: body.type_line || body.card_faces?.map(face => face.type_line).filter(Boolean).join(" // ") || "",
+      colors: Array.isArray(body.colors) ? body.colors : [],
+      imageUrl: body.image_uris?.small || body.card_faces?.[0]?.image_uris?.small || null,
+      scryfallUrl: body.scryfall_uri || null
+    };
+  }
   function scrollSuggestionIntoView(index) {
     const option = document.getElementById("card-suggestion-" + Number(index));
     const container = option?.closest(".card-suggestions");
@@ -93,5 +109,5 @@ window.spellbookScryfall = (() => {
       container.scrollTop += optionBounds.bottom - containerBounds.bottom;
     }
   }
-  return { autocomplete, exact, scrollSuggestionIntoView };
+  return { autocomplete, exact, fuzzy, scrollSuggestionIntoView };
 })();

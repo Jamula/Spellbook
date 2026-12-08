@@ -60,7 +60,7 @@ public sealed class VideoScanTests
         Assert.AreEqual("island", candidates[1].Name);
         Assert.IsFalse(candidates[1].HasStackEstimate);
         Assert.AreEqual("Forest", candidates[2].Name);
-        Assert.AreEqual(250, candidates[2].Quantity);
+        Assert.AreEqual(2, candidates[2].Quantity);
         Assert.IsTrue(candidates[2].HasStackEstimate);
     }
 
@@ -133,8 +133,8 @@ public sealed class VideoScanTests
         Assert.IsTrue(candidates[0].HasStackEstimate);
         Assert.AreEqual(1, candidates[1].Quantity);
         Assert.IsFalse(candidates[1].HasStackEstimate);
-        Assert.AreEqual(250, candidates[4].Quantity);
-        Assert.IsTrue(candidates[4].HasStackEstimate);
+        Assert.AreEqual(1, candidates[4].Quantity);
+        Assert.IsFalse(candidates[4].HasStackEstimate);
     }
 
     [TestMethod]
@@ -232,15 +232,165 @@ public sealed class VideoScanTests
             new(10.0, "Plains", null, 6, double.NaN)
         ]);
 
-        Assert.AreEqual(5, candidates.Count);
+        Assert.AreEqual(4, candidates.Count);
         Assert.IsTrue(candidates[0].IsUncertainName, "Noisy OCR glyph '|' remains flagged for review even after higher confidence frame.");
         StringAssert.Contains(candidates[0].ReviewLabel, "Uncertain OCR match");
         Assert.IsFalse(candidates[1].IsUncertainName, "Improved clean OCR confidence clears uncertainty on merged sightings.");
         Assert.AreEqual("", candidates[1].ReviewLabel);
         Assert.AreEqual(92.0, candidates[1].OcrConfidence);
         Assert.IsTrue(candidates[2].IsUncertainName, "Low OCR confidence (<70) flags Swamp for user verification.");
-        Assert.IsTrue(candidates[3].IsUncertainName, "Non-letter OCR token is flagged as uncertain rather than trusted.");
-        Assert.IsFalse(candidates[4].IsUncertainName, "Non-finite confidence falls back to title noise check only.");
+        Assert.IsFalse(candidates[3].IsUncertainName, "Non-finite confidence falls back to title noise check only.");
+    }
+
+    [TestMethod]
+    public void MultiCardFramesUseSpatialTitleSegmentsInsteadOfFirstFullFrameLine()
+    {
+        var candidates = VideoCardCandidateBuilder.Build([
+            new(0, """
+                mat, mm 0 eA .
+                l(( Baneslayer Angel < | ((Adarkar Vi
+                Flying, first strike, lifelink, protection
+                Oblivion Ring
+                """, null, 0, 42, [
+                    new("Baneslayer Angel", 75.4),
+                    new("Adarkar Vi", 47.6),
+                    new("Flying, first strike, lifelink, protection", 82),
+                    new("Oblivion Ring", 91.3)
+                ]),
+            new(.8, "not a card title", null, 1, 35, [
+                new("Baneslayer Angel", 88),
+                new("Adarkar Vi", 51),
+                new("Oblivion Ring", 94)
+            ])
+        ]);
+
+        var expected = new[] { "Baneslayer Angel", "Adarkar Vi", "Oblivion Ring" };
+        var actual = candidates.Select(candidate => candidate.Name).ToArray();
+        Assert.AreEqual(expected.Length, actual.Length, string.Join(" | ", actual));
+        CollectionAssert.AreEqual(expected, actual);
+        Assert.IsTrue(candidates[1].IsUncertainName);
+        Assert.AreEqual(88, candidates[0].OcrConfidence);
+        Assert.AreEqual(94, candidates[2].OcrConfidence);
+    }
+
+    [TestMethod]
+    public void RawMultiCardOcrKeepsLikelyTitlesAndDropsBackgroundAndRulesText()
+    {
+        var candidates = CardTitleExtractor.CandidatesFromOcr("""
+            mat, mm 0 eA .
+            or BS 1 \ (Rar 5
+            l(( Baneslayer Angel < | ((Adarkar Vi
+            Flying, first strike, lifelink, protection
+            Creature - Angel
+            ((Oblivion Ring
+            12345
+            """);
+
+        CollectionAssert.AreEqual(
+            new[] { "Baneslayer Angel", "Adarkar Vi", "Oblivion Ring" },
+            candidates.Select(candidate => candidate.Name).ToArray());
+    }
+
+    [TestMethod]
+    public void VideoCandidateVerificationCorrectsNamesOnlyAfterExplicitAction()
+    {
+        using var context = new BunitContext();
+        context.Services.AddScoped<DeckStore>();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(new[] { new Deck { Name = "Verification deck" } }));
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
+        context.JSInterop.Setup<string>("spellbookMedia.prepareVideo", _ => true).SetResult("blob:video");
+        context.JSInterop.Setup<ScryfallCard?>("spellbookScryfall.fuzzy", _ => true)
+            .SetResult(new ScryfallCard { Name = "Adarkar Valkyrie" });
+        using var scan = JsonDocument.Parse("""
+            {"frames":[
+              {"time":0,"text":"raw OCR not sent","segments":[{"text":"Adarkar Vi","confidence":80}],"sampleIndex":0}
+             ],"cancelled":false}
+            """);
+        context.JSInterop.Setup<JsonElement>("spellbookMedia.scanVideo", _ => true).SetResult(scan.RootElement);
+
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => Assert.IsTrue(page.Markup.Contains("Add a card")));
+        page.FindComponents<InputFile>()[0].UploadFiles(
+            InputFileContent.CreateFromBinary([1], "scan.mov", contentType: "video/quicktime"));
+        page.FindAll("button").Single(button => button.TextContent == "Scan video for cards").Click();
+        page.WaitForAssertion(() => Assert.AreEqual(1, page.FindAll(".video-candidate").Count));
+        Assert.AreEqual(0, context.JSInterop.Invocations["spellbookScryfall.fuzzy"].Count);
+
+        page.FindAll("button").Single(button => button.TextContent == "Verify candidate names with Scryfall").Click();
+        page.WaitForAssertion(() =>
+        {
+            Assert.AreEqual("Adarkar Valkyrie", page.Find(".video-candidate input").GetAttribute("value"));
+            StringAssert.Contains(page.Markup, "Corrected 1 candidate name(s)");
+        });
+        var lookup = TestChecks.Single(context.JSInterop.Invocations["spellbookScryfall.fuzzy"]);
+        Assert.AreEqual("Adarkar Vi", lookup.Arguments[0]);
+        Assert.IsFalse(lookup.Arguments.Any(argument => string.Equals(argument?.ToString(), "raw OCR not sent", StringComparison.Ordinal)));
+
+        page.Find(".video-candidate input").Input("Adarkar Valkyrie");
+        page.WaitForAssertion(() =>
+        {
+            TestChecks.DoesNotContain("Spelling corrected with Scryfall", page.Markup);
+            StringAssert.Contains(page.Markup, "Uncertain OCR match");
+        });
+    }
+
+    [TestMethod]
+    public void StructuredVideoEvidenceDropsNoiseMergesOcrVariantsAndAvoidsFalseStackCounts()
+    {
+        var candidates = VideoCardCandidateBuilder.Build([
+            new(0, "background OCR", 45, 0, 30, [
+                new("Gilded Lotu", 66),
+                new("Baneslayer Angel", 92)
+            ]),
+            new(.75, "background OCR", 45, 1, 28, [
+                new("Gilded Lotus", 94)
+            ]),
+            new(1.5, "background OCR", 45, 2, 27, [
+                new("Cio on", 91),
+                new("SingleNoise", 98)
+            ])
+        ]);
+
+        Assert.AreEqual(2, candidates.Count);
+        CollectionAssert.AreEqual(
+            new[] { "Gilded Lotus", "Baneslayer Angel" },
+            candidates.Select(candidate => candidate.Name).ToArray());
+        Assert.AreEqual(2, candidates[0].Sightings);
+        Assert.IsTrue(candidates.All(candidate => candidate.Quantity == 1));
+        Assert.IsTrue(candidates.All(candidate => !candidate.HasStackEstimate));
+    }
+
+    [TestMethod]
+    public void VideoCandidateVerificationFailurePreservesEditableCandidates()
+    {
+        using var context = new BunitContext();
+        context.Services.AddScoped<DeckStore>();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(new[] { new Deck { Name = "Offline verification" } }));
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
+        context.JSInterop.Setup<string>("spellbookMedia.prepareVideo", _ => true).SetResult("blob:video");
+        context.JSInterop.Setup<ScryfallCard?>("spellbookScryfall.fuzzy", _ => true)
+            .SetException(new JSException("Scryfall unavailable"));
+        using var scan = JsonDocument.Parse("""
+            {"frames":[
+              {"time":0,"text":"raw OCR stays local","segments":[{"text":"Adarkar Vi","confidence":80}],"sampleIndex":0}
+             ],"cancelled":false}
+            """);
+        context.JSInterop.Setup<JsonElement>("spellbookMedia.scanVideo", _ => true).SetResult(scan.RootElement);
+
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => Assert.IsTrue(page.Markup.Contains("Add a card")));
+        page.FindComponents<InputFile>()[0].UploadFiles(
+            InputFileContent.CreateFromBinary([1], "scan.mov", contentType: "video/quicktime"));
+        page.FindAll("button").Single(button => button.TextContent == "Scan video for cards").Click();
+        page.WaitForAssertion(() => Assert.AreEqual("Adarkar Vi", page.Find(".video-candidate input").GetAttribute("value")));
+
+        page.FindAll("button").Single(button => button.TextContent == "Verify candidate names with Scryfall").Click();
+
+        page.WaitForAssertion(() => StringAssert.Contains(page.Markup, "Existing candidates and edits were preserved"));
+        Assert.AreEqual("Adarkar Vi", page.Find(".video-candidate input").GetAttribute("value"));
+        Assert.AreEqual(0, context.JSInterop.Invocations.Count(invocation => invocation.Identifier == "spellbookStorage.set"));
     }
 
     [TestMethod]
