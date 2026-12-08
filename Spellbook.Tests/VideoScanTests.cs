@@ -303,6 +303,8 @@ public sealed class VideoScanTests
             Enchantment
             Basic Land
             Legendary Enchantment
+            Flying
+            First strike
             Flying, first strike, lifelink
             Creature - Angel
             """);
