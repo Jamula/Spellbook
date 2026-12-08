@@ -141,8 +141,8 @@ else if (selected is not null)
                             @foreach (var candidate in videoCandidates)
                             {
                                 <div class="video-candidate">
-                                    <label>Card name<input maxlength="200" @bind="candidate.Name" @bind:event="oninput" @bind:after="() => InvalidateVideoCandidateVerification(candidate)" /></label>
-                                    <label>Quantity<input type="number" min="1" max="250" @bind="candidate.Quantity" /></label>
+                                    <label>Card name<input maxlength="200" @bind="candidate.Name" @bind:event="oninput" @bind:after="() => InvalidateVideoCandidateVerification(candidate)" disabled="@mediaBusy" /></label>
+                                    <label>Quantity<input type="number" min="1" max="250" @bind="candidate.Quantity" disabled="@mediaBusy" /></label>
                                     @if (!string.IsNullOrEmpty(candidate.ReviewLabel))
                                     {
                                         <small class="video-candidate-uncertain">@candidate.ReviewLabel</small>
@@ -760,6 +760,8 @@ else
                 if (string.IsNullOrWhiteSpace(sourceName)) continue;
                 var result = await JS.InvokeAsync<ScryfallCard?>("spellbookScryfall.fuzzy", sourceName);
                 if (generation != scanGeneration) return;
+                if (!string.Equals(candidate.Name.Trim(), sourceName, StringComparison.Ordinal))
+                    continue;
                 if (result is null || string.IsNullOrWhiteSpace(result.Name))
                 {
                     candidate.IsNameVerified = false;
@@ -772,7 +774,6 @@ else
                 candidate.IsNameVerified = true;
                 candidate.IsUncertainName = false;
             }
-            videoCandidates = MergeVerifiedVideoCandidates(videoCandidates);
             videoNameVerificationMessage = corrected > 0
                 ? $"Corrected {corrected} candidate name(s). {unmatched} remained unmatched; review every name before adding."
                 : unmatched > 0
@@ -795,28 +796,6 @@ else
         candidate.IsNameVerified = false;
         candidate.IsUncertainName = true;
         videoNameVerificationMessage = "";
-    }
-
-    private static List<VideoCardCandidate> MergeVerifiedVideoCandidates(IEnumerable<VideoCardCandidate> candidates)
-    {
-        var merged = new List<VideoCardCandidate>();
-        foreach (var candidate in candidates)
-        {
-            var existing = merged.FirstOrDefault(item =>
-                string.Equals(item.Name, candidate.Name, StringComparison.OrdinalIgnoreCase));
-            if (existing is null)
-            {
-                merged.Add(candidate);
-                continue;
-            }
-            existing.Quantity = Math.Max(existing.Quantity, candidate.Quantity);
-            existing.HasStackEstimate |= candidate.HasStackEstimate;
-            existing.IsNameVerified |= candidate.IsNameVerified;
-            existing.IsUncertainName &= candidate.IsUncertainName;
-            if (candidate.OcrConfidence is double confidence)
-                existing.OcrConfidence = existing.OcrConfidence is double prior ? Math.Max(prior, confidence) : confidence;
-        }
-        return merged;
     }
 
     private async Task CancelVideoScan()
@@ -894,6 +873,7 @@ else
     private void ClearScan()
     {
         scanGeneration++;
+        mediaBusy = false;
         videoCandidates.Clear();
         videoScanMessage = "";
         if (videoScanActive) _ = JS.InvokeVoidAsync("spellbookMedia.cancelVideoScan");

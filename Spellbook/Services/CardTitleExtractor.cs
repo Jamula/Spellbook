@@ -16,20 +16,13 @@ public static partial class CardTitleExtractor
     public static IReadOnlyList<OcrTitleCandidate> CandidatesFromOcr(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return [];
-        var candidates = new List<OcrTitleCandidate>();
-        foreach (var line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-        {
-            foreach (var segment in ColumnNoiseSplit().Split(line))
-            {
-                var candidate = Candidate(segment);
-                if (candidate is not null && !candidates.Any(existing =>
-                    string.Equals(existing.Name, candidate.Name, StringComparison.OrdinalIgnoreCase)))
-                {
-                    candidates.Add(candidate);
-                }
-            }
-        }
-        return candidates;
+        return text.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .SelectMany(line => ColumnNoiseSplit().Split(line))
+            .Select(segment => Candidate(segment))
+            .Where(candidate => candidate is not null)
+            .Cast<OcrTitleCandidate>()
+            .DistinctBy(candidate => candidate.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 
     public static OcrTitleCandidate? Candidate(string? text, double? confidence = null)
@@ -52,12 +45,13 @@ public static partial class CardTitleExtractor
         if (words.Length is < 1 or > 8) return false;
         if (NonTitleCharacter().IsMatch(title)) return false;
         if (LikelyTypeOrRulesLine().IsMatch(title)) return false;
+        if (words.Any(word => word.Length is > 0 and <= 3 && word.All(char.IsDigit))) return false;
 
         var significantWords = words.Where(word => word.Any(char.IsLetter)).ToArray();
         if (significantWords.Length == 1)
         {
             var word = significantWords[0].Trim('\'', '’');
-            return word.Length >= 4 &&
+            return word.Length >= 3 &&
                 (char.IsUpper(word[0]) || word.All(char.IsLower)) &&
                 word.Skip(1).All(ch => !char.IsUpper(ch) || char.IsDigit(ch));
         }
@@ -124,7 +118,9 @@ public static partial class CardTitleExtractor
     [GeneratedRegex(@"[\\_^~`]")]
     private static partial Regex NonTitleCharacter();
 
-    [GeneratedRegex(@"^(?:Basic Land|Snow (?:Land|Creature|Artifact|Enchantment)|Creature|Artifact|Enchantment|Instant|Sorcery|Land|Planeswalker|Legendary|Kindred|Battle|Flying|First strike|Lifelink|Vigilance|Reach|Haste|Trample|Protection|Whenever|When |If |At the beginning|You may|Target |This creature|Each |Sacrifice|Exile |Put |Draw |Choose |Until end|Return |Add |Enter(?:s|ed)? the battlefield)\b", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(
+        @"^(?:(?:(?:Legendary|Basic|Snow|Tribal|Kindred|Artifact|Enchant)\s+)*(?:Creature|Artifact|Enchantment|Instant|Sorcery|Land|Planeswalker|Battle)(?:\s+(?:Creature|Artifact|Enchantment|Instant|Sorcery|Land|Planeswalker|Battle))*\s*[—-]\s*.+|(?:Basic|Snow)\s+(?:Land|Creature|Artifact|Enchantment)|(?:Flying|First strike|Lifelink|Vigilance|Reach|Haste|Trample|Protection)\b[,:]\s*.+|Whenever\b.+,\s*.+|When (?:you|a|an|the)\b.+|At the beginning of\b.+|You may\b.+|Target (?:artifact|creature|enchantment|land|opponent|permanent|player)\b.+|This creature\b.+|Exile target\b.+|Return target\b.+|Sacrifice (?:a|an|the)\b.+|Put (?:a|an|the|target)\b.+|Draw (?:a|an|one|two)\b.+|Choose one\b.+|Until end of turn\b.+)$",
+        RegexOptions.IgnoreCase)]
     private static partial Regex LikelyTypeOrRulesLine();
 
     [GeneratedRegex(@"(?:\s+(?:\{(?:[0-9]{1,2}|[WUBRGCXS]|[WUBRG]/[WUBRG])\}\s*)+|\s+[0-9]{1,2}\s*[WUBRGC]{1,8}|\s+[WUBRGC]{2,8}|\s+[0-9]{1,2}(?:\s+[WUBRGC]){1,8})\s*$", RegexOptions.IgnoreCase)]

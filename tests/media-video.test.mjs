@@ -129,7 +129,8 @@ test('video scan preserves spatial OCR title groups from separate cards', async 
     { text: 'Vi', confidence: 34, bbox: { x0: 825, y0: 442, x1: 850, y1: 458 } },
     { text: 'Flying,', confidence: 86, bbox: { x0: 110, y0: 730, x1: 185, y1: 748 } },
     { text: 'first', confidence: 88, bbox: { x0: 200, y0: 730, x1: 240, y1: 748 } },
-    { text: 'strike', confidence: 89, bbox: { x0: 255, y0: 729, x1: 310, y1: 748 } }
+    { text: 'strike', confidence: 89, bbox: { x0: 255, y0: 729, x1: 310, y1: 748 } },
+    { text: 'Opt', confidence: 91, bbox: { x0: 120, y0: 900, x1: 155, y1: 920 } }
   ];
   const media = createMedia(video, async () => ({
     data: { text: 'combined full-frame OCR', confidence: 41, words }
@@ -140,7 +141,7 @@ test('video scan preserves spatial OCR title groups from separate cards', async 
   assert.equal(result.frames.length, 1);
   assert.deepEqual(
     [...result.frames[0].segments].map(segment => segment.text),
-    ['Baneslayer Angel', 'Adarkar Vi', 'Flying, first strike']
+    ['Baneslayer Angel', 'Adarkar Vi', 'Flying, first strike', 'Opt']
   );
   assert.equal(result.frames[0].segments[0].confidence, 95);
   assert.equal(result.frames[0].text, 'combined full-frame OCR');

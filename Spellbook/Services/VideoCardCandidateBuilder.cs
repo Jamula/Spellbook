@@ -111,7 +111,12 @@ public static class VideoCardCandidateBuilder
                 frame.SampleIndex >= 0 && candidate.LastSampleIndex >= 0 &&
                 frame.SampleIndex - candidate.LastSampleIndex <= 1;
             if (!nearby) continue;
-            if (string.Equals(candidate.Name, sighting.Name, StringComparison.OrdinalIgnoreCase) ||
+            var exact = string.Equals(candidate.Name, sighting.Name, StringComparison.OrdinalIgnoreCase);
+            var sameFrame = Math.Abs(frame.Time - candidate.LastSeen) < 0.001 ||
+                frame.SampleIndex >= 0 && frame.SampleIndex == candidate.LastSampleIndex;
+            var sightingUncertain = sighting.Confidence < UncertainOcrThreshold ||
+                HasUncertainTitleNoise(sighting.Name);
+            if (exact || !sameFrame && (candidate.IsUncertainName || sightingUncertain) &&
                 AreNearOcrMatches(candidate.Name, sighting.Name))
             {
                 return candidate;
@@ -174,7 +179,8 @@ public static class VideoCardCandidateBuilder
         if (candidate.IsNameVerified) return true;
         var wordCount = candidate.Name.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
         if (candidate.Sightings >= 2) return true;
-        if (wordCount == 1) return false;
+        if (wordCount == 1)
+            return !candidate.IsUncertainName && candidate.Name.Length >= 3 && candidate.OcrConfidence >= 90;
         return !candidate.IsUncertainName && candidate.OcrConfidence >= 75;
     }
 

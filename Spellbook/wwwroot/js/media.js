@@ -87,7 +87,7 @@ window.spellbookMedia = (() => {
       if (group.length) groups.push(group);
       for (const wordsInGroup of groups) {
         const text = wordsInGroup.map(word => word.text).join(" ").trim();
-        if (text.length < 4 || text.length > 80) continue;
+        if (text.length < 3 || text.length > 80) continue;
         const confidenceValues = wordsInGroup.map(word => word.confidence).filter(value => value !== null);
         const confidence = confidenceValues.length
           ? Math.round(confidenceValues.reduce((sum, value) => sum + value, 0) / confidenceValues.length * 10) / 10
@@ -101,7 +101,7 @@ window.spellbookMedia = (() => {
       }
     }
     return segments
-      .filter(segment => segment.text.split(/\s+/).length >= 2 || segment.text.length >= 5)
+      .filter(segment => segment.text.split(/\s+/).length >= 2 || segment.text.length >= 3)
       .sort((a, b) => a.y - b.y || a.x - b.x)
       .slice(0, 80);
   }

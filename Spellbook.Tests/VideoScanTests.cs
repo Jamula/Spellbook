@@ -274,6 +274,52 @@ public sealed class VideoScanTests
     }
 
     [TestMethod]
+    public void CardTitleExtractionPreservesValidShortAndKeywordTitles()
+    {
+        var candidates = CardTitleExtractor.CandidatesFromOcr("""
+            Land Tax
+            Battle Hymn
+            Return to Dust
+            Artifact Mutation
+            Opt
+            Fog
+            Pox
+            Basic Land
+            Flying, first strike, lifelink
+            Creature - Angel
+            """);
+
+        CollectionAssert.AreEqual(
+            new[] { "Land Tax", "Battle Hymn", "Return to Dust", "Artifact Mutation", "Opt", "Fog", "Pox" },
+            candidates.Select(candidate => candidate.Name).ToArray());
+    }
+
+    [TestMethod]
+    public void StructuredFramesPreserveDistinctShortAndNearbyCardTitles()
+    {
+        var sameFrame = VideoCardCandidateBuilder.Build([
+            new(0, "", null, 0, 20, [
+                new("Fireball", 96),
+                new("Firebolt", 95),
+                new("Opt", 92),
+                new("Fog", 91),
+                new("Pox", 90)
+            ])
+        ]);
+        CollectionAssert.AreEqual(
+            new[] { "Fireball", "Firebolt", "Opt", "Fog", "Pox" },
+            sameFrame.Select(candidate => candidate.Name).ToArray());
+
+        var nearbyFrames = VideoCardCandidateBuilder.Build([
+            new(0, "", null, 0, 20, [new("Nature's Claim", 92)]),
+            new(.75, "", null, 1, 20, [new("Nature's Charm", 93)])
+        ]);
+        CollectionAssert.AreEqual(
+            new[] { "Nature's Claim", "Nature's Charm" },
+            nearbyFrames.Select(candidate => candidate.Name).ToArray());
+    }
+
+    [TestMethod]
     public void RawMultiCardOcrKeepsLikelyTitlesAndDropsBackgroundAndRulesText()
     {
         var candidates = CardTitleExtractor.CandidatesFromOcr("""
@@ -394,6 +440,126 @@ public sealed class VideoScanTests
     }
 
     [TestMethod]
+    public void VideoCandidateVerificationPreservesSeparateReviewedQuantities()
+    {
+        using var context = new BunitContext();
+        context.Services.AddScoped<DeckStore>();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(new[] { new Deck { Name = "Two stacks" } }));
+        context.JSInterop.Setup<string>("spellbookMedia.prepareVideo", _ => true).SetResult("blob:video");
+        context.JSInterop.Setup<ScryfallCard?>("spellbookScryfall.fuzzy", _ => true)
+            .SetResult(new ScryfallCard { Name = "Lightning Bolt" });
+        using var scan = JsonDocument.Parse("""
+            {"frames":[
+              {"time":0,"text":"Lightning Bolt","stackCountEstimate":3,"sampleIndex":0},
+              {"time":4,"text":"Lightning Bolt","stackCountEstimate":2,"sampleIndex":5}
+             ],"cancelled":false}
+            """);
+        context.JSInterop.Setup<JsonElement>("spellbookMedia.scanVideo", _ => true).SetResult(scan.RootElement);
+
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => Assert.IsTrue(page.Markup.Contains("Add a card")));
+        page.FindComponents<InputFile>()[0].UploadFiles(
+            InputFileContent.CreateFromBinary([1], "stacks.mov", contentType: "video/quicktime"));
+        page.FindAll("button").Single(button => button.TextContent == "Scan video for cards").Click();
+        page.WaitForAssertion(() => Assert.AreEqual(2, page.FindAll(".video-candidate").Count));
+
+        page.FindAll("button").Single(button => button.TextContent == "Verify candidate names with Scryfall").Click();
+
+        page.WaitForAssertion(() => Assert.AreEqual(2, page.FindAll(".video-candidate").Count));
+        CollectionAssert.AreEqual(
+            new[] { "3", "2" },
+            page.FindAll(".video-candidate input[type=number]").Select(input => input.GetAttribute("value")).ToArray());
+    }
+
+    [TestMethod]
+    public async Task DelayedVerificationDoesNotOverwriteNewerCandidateEdits()
+    {
+        using var context = new BunitContext();
+        context.Services.AddScoped<DeckStore>();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(new[] { new Deck { Name = "Pending edit" } }));
+        context.JSInterop.Setup<string>("spellbookMedia.prepareVideo", _ => true).SetResult("blob:video");
+        using var scan = JsonDocument.Parse("""
+            {"frames":[
+              {"time":0,"text":"Adarkar Vi","segments":[{"text":"Adarkar Vi","confidence":80}],"sampleIndex":0}
+             ],"cancelled":false}
+            """);
+        context.JSInterop.Setup<JsonElement>("spellbookMedia.scanVideo", _ => true).SetResult(scan.RootElement);
+        var delayedJs = new DelayedFuzzyJsRuntime(context.JSInterop.JSRuntime);
+        context.Services.AddSingleton<IJSRuntime>(delayedJs);
+
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => Assert.IsTrue(page.Markup.Contains("Add a card")));
+        page.FindComponents<InputFile>()[0].UploadFiles(
+            InputFileContent.CreateFromBinary([1], "pending.mov", contentType: "video/quicktime"));
+        page.FindAll("button").Single(button => button.TextContent == "Scan video for cards").Click();
+        page.WaitForAssertion(() => Assert.AreEqual(1, page.FindAll(".video-candidate").Count));
+
+        var verification = page.FindAll("button")
+            .Single(button => button.TextContent == "Verify candidate names with Scryfall")
+            .ClickAsync();
+        await delayedJs.LookupStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        page.Find(".video-candidate input").Input("Adarkar Valkyrie, edited");
+        delayedJs.Complete(new ScryfallCard { Name = "Adarkar Valkyrie" });
+        await verification;
+
+        page.WaitForAssertion(() =>
+        {
+            Assert.AreEqual(
+                "Adarkar Valkyrie, edited",
+                page.Find(".video-candidate input").GetAttribute("value"));
+            TestChecks.DoesNotContain("Spelling corrected with Scryfall", page.Markup);
+        });
+    }
+
+    [TestMethod]
+    public async Task ClearingScanDuringVerificationReleasesNewMediaControls()
+    {
+        using var context = new BunitContext();
+        context.Services.AddScoped<DeckStore>();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(new[] { new Deck { Name = "Pending verification" } }));
+        context.JSInterop.Setup<string>("spellbookMedia.prepareVideo", _ => true).SetResult("blob:video");
+        using var scan = JsonDocument.Parse("""
+            {"frames":[
+              {"time":0,"text":"Adarkar Vi","segments":[{"text":"Adarkar Vi","confidence":80}],"sampleIndex":0}
+             ],"cancelled":false}
+            """);
+        context.JSInterop.Setup<JsonElement>("spellbookMedia.scanVideo", _ => true).SetResult(scan.RootElement);
+        var delayedJs = new DelayedFuzzyJsRuntime(context.JSInterop.JSRuntime);
+        context.Services.AddSingleton<IJSRuntime>(delayedJs);
+
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => Assert.IsTrue(page.Markup.Contains("Add a card")));
+        page.FindComponents<InputFile>()[0].UploadFiles(
+            InputFileContent.CreateFromBinary([1], "first.mov", contentType: "video/quicktime"));
+        page.FindAll("button").Single(button => button.TextContent == "Scan video for cards").Click();
+        page.WaitForAssertion(() => Assert.AreEqual(1, page.FindAll(".video-candidate").Count));
+
+        var verification = page.FindAll("button")
+            .Single(button => button.TextContent == "Verify candidate names with Scryfall")
+            .ClickAsync();
+        await delayedJs.LookupStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.IsTrue(page.Find(".video-candidate input").HasAttribute("disabled"));
+
+        page.FindComponents<InputFile>()[0].UploadFiles(
+            InputFileContent.CreateFromBinary([2], "second.mov", contentType: "video/quicktime"));
+        page.WaitForAssertion(() =>
+        {
+            Assert.AreEqual(0, page.FindAll(".video-candidate").Count);
+            Assert.IsFalse(page.FindAll("button").Single(button => button.TextContent == "Scan video for cards")
+                .HasAttribute("disabled"));
+        });
+
+        delayedJs.Complete(new ScryfallCard { Name = "Adarkar Valkyrie" });
+        await verification;
+        Assert.AreEqual(0, page.FindAll(".video-candidate").Count);
+        Assert.IsFalse(page.FindAll("button").Single(button => button.TextContent == "Scan video for cards")
+            .HasAttribute("disabled"));
+    }
+
+    [TestMethod]
     public void VideoScanOutcomesAndFailureMessagesCoverIosMovEdgeCases()
     {
         StringAssert.Contains(
@@ -495,5 +661,37 @@ public sealed class VideoScanTests
         context.JSInterop.Setup<JsonElement>("spellbookMedia.scanVideo", _ => true).SetResult(blankScan.RootElement);
         page.FindAll("button").Single(b => b.TextContent == "Scan video for cards").Click();
         page.WaitForAssertion(() => StringAssert.Contains(page.Markup, "tap Play once on the video preview"));
+    }
+
+    private sealed class DelayedFuzzyJsRuntime(IJSRuntime inner) : IJSRuntime
+    {
+        private readonly TaskCompletionSource<ScryfallCard?> lookup =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> LookupStarted { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Complete(ScryfallCard card) => lookup.SetResult(card);
+
+        public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) =>
+            InvokeAsync<TValue>(identifier, CancellationToken.None, args);
+
+        public ValueTask<TValue> InvokeAsync<TValue>(
+            string identifier,
+            CancellationToken cancellationToken,
+            object?[]? args)
+        {
+            if (identifier == "spellbookScryfall.fuzzy")
+            {
+                LookupStarted.TrySetResult(true);
+                return new ValueTask<TValue>(WaitForLookup<TValue>());
+            }
+            return inner.InvokeAsync<TValue>(identifier, cancellationToken, args);
+        }
+
+        private async Task<TValue> WaitForLookup<TValue>()
+        {
+            var result = await lookup.Task.ConfigureAwait(false);
+            return (TValue)(object?)result!;
+        }
     }
 }
