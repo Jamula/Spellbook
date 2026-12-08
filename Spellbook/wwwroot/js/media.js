@@ -46,7 +46,9 @@ window.spellbookMedia = (() => {
     for (const word of words) {
       const box = word?.bbox;
       if (!box || ![box.x0, box.y0, box.x1, box.y1].every(Number.isFinite)) continue;
-      const text = String(word.text || "").trim()
+      const rawText = String(word.text || "").trim();
+      const manaToken = /^\{(?:\d{1,2}|[WUBRGCXS]|[WUBRG]\/[WUBRG])\}$/i.test(rawText);
+      const text = manaToken ? rawText : rawText
         .replace(/^[^\p{L}\p{N}']+/u, "")
         .replace(/[^\p{L}\p{N}'’.,:/-]+$/u, "");
       if (!/[\p{L}]/u.test(text) || text.length > 50) continue;

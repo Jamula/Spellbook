@@ -30,8 +30,8 @@ public static partial class CardTitleExtractor
         if (string.IsNullOrWhiteSpace(text)) return null;
         var title = text.Trim().Trim('\r');
         title = LeadingOcrNoise().Replace(title, "");
-        title = TrailingOcrNoise().Replace(title, "");
         title = ManaSuffix().Replace(title, "").Trim();
+        title = TrailingOcrNoise().Replace(title, "");
         title = string.Join(' ', title.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         if (title.Length is < 2 or > 200 || !LooksLikeCardTitle(title)) return null;
         return new(title, NormalizeConfidence(confidence));

@@ -276,6 +276,8 @@ public sealed class VideoScanTests
     [TestMethod]
     public void CardTitleExtractionPreservesValidShortAndKeywordTitles()
     {
+        Assert.AreEqual("Lightning Bolt", CardTitleExtractor.Candidate("Lightning Bolt {R}")?.Name);
+
         var candidates = CardTitleExtractor.CandidatesFromOcr("""
             Land Tax
             Battle Hymn
