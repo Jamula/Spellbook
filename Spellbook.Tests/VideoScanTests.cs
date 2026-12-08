@@ -372,11 +372,13 @@ public sealed class VideoScanTests
             Flying, first strike, lifelink, protection
             Creature - Angel
             ((Oblivion Ring
+            Counterspell {U}{U}
+            Gilded Lotus 5
             12345
             """);
 
         CollectionAssert.AreEqual(
-            new[] { "Baneslayer Angel", "Adarkar Vi", "Oblivion Ring" },
+            new[] { "Baneslayer Angel", "Adarkar Vi", "Oblivion Ring", "Counterspell", "Gilded Lotus" },
             candidates.Select(candidate => candidate.Name).ToArray());
     }
 

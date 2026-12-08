@@ -17,7 +17,7 @@ public static partial class CardTitleExtractor
     {
         if (string.IsNullOrWhiteSpace(text)) return [];
         return text.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-            .SelectMany(line => ColumnNoiseSplit().Split(line))
+            .SelectMany(line => ColumnNoiseSplit().Split(ManaSuffix().Replace(line, "").Trim()))
             .Select(segment => Candidate(segment))
             .Where(candidate => candidate is not null)
             .Cast<OcrTitleCandidate>()
@@ -30,13 +30,7 @@ public static partial class CardTitleExtractor
         if (string.IsNullOrWhiteSpace(text)) return null;
         var title = text.Trim().Trim('\r');
         title = LeadingOcrNoise().Replace(title, "");
-        title = ManaSuffix().Replace(title, "").Trim();
-        var genericCost = GenericManaSuffix().Match(title);
-        if (genericCost.Success &&
-            title[..genericCost.Index].Split(' ', StringSplitOptions.RemoveEmptyEntries).Length >= 2)
-        {
-            title = title[..genericCost.Index].TrimEnd();
-        }
+        title = CleanManaSuffix(title);
         title = TrailingOcrNoise().Replace(title, "");
         title = string.Join(' ', title.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         if (title.Length is < 2 or > 200 || !LooksLikeCardTitle(title)) return null;
@@ -115,6 +109,18 @@ public static partial class CardTitleExtractor
         word.Equals("the", StringComparison.OrdinalIgnoreCase) ||
         word.Equals("to", StringComparison.OrdinalIgnoreCase) ||
         word.Equals("with", StringComparison.OrdinalIgnoreCase);
+
+    private static string CleanManaSuffix(string title)
+    {
+        var cleaned = ManaSuffix().Replace(title, "").Trim();
+        var genericCost = GenericManaSuffix().Match(cleaned);
+        if (genericCost.Success &&
+            cleaned[..genericCost.Index].Split(' ', StringSplitOptions.RemoveEmptyEntries).Length >= 2)
+        {
+            cleaned = cleaned[..genericCost.Index].TrimEnd();
+        }
+        return cleaned;
+    }
 
     private static double? NormalizeConfidence(double? confidence)
         => confidence is double value && double.IsFinite(value) ? Math.Clamp(value, 0, 100) : null;
