@@ -48,7 +48,8 @@ window.spellbookMedia = (() => {
       if (!box || ![box.x0, box.y0, box.x1, box.y1].every(Number.isFinite)) continue;
       const rawText = String(word.text || "").trim();
       const manaToken = /^(?:\{(?:\d{1,2}|[WUBRGCXS]|[WUBRG]\/[WUBRG])\})+$/i.test(rawText) ||
-        /^\d{1,2}$/.test(rawText);
+        /^\d{1,2}$/.test(rawText) ||
+        /^[WUBRGCXS]$/i.test(rawText);
       const typeSeparator = /^[-—–]+$/.test(rawText);
       const text = manaToken || typeSeparator ? (typeSeparator ? "—" : rawText) : rawText
         .replace(/^[^\p{L}\p{N}']+/u, "")
@@ -70,7 +71,9 @@ window.spellbookMedia = (() => {
         text,
         x0: box.x0,
         x1: box.x1,
-        confidence: Number.isFinite(word.confidence) ? word.confidence : null
+        confidence: Number.isFinite(word.confidence) ? word.confidence : null,
+        manaToken,
+        typeSeparator
       });
     }
     const segments = [];
@@ -92,7 +95,10 @@ window.spellbookMedia = (() => {
       for (const wordsInGroup of groups) {
         const text = wordsInGroup.map(word => word.text).join(" ").trim();
         if (text.length < 3 || text.length > 80) continue;
-        const confidenceValues = wordsInGroup.map(word => word.confidence).filter(value => value !== null);
+        const confidenceValues = wordsInGroup
+          .filter(word => !word.manaToken && !word.typeSeparator)
+          .map(word => word.confidence)
+          .filter(value => value !== null);
         const confidence = confidenceValues.length
           ? Math.round(confidenceValues.reduce((sum, value) => sum + value, 0) / confidenceValues.length * 10) / 10
           : null;

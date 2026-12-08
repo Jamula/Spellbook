@@ -152,7 +152,7 @@ test('video scan preserves spatial OCR title groups from separate cards', async 
     [...result.frames[0].segments].map(segment => segment.text),
     ['Baneslayer Angel {R}', 'Adarkar Vi', 'Flying, first strike', 'Opt', 'Incinerate 1 R', 'Incinerate {1}{R}', 'Creature — Angel']
   );
-  assert.equal(result.frames[0].segments[0].confidence, 96);
+  assert.equal(result.frames[0].segments[0].confidence, 95);
   assert.equal(result.frames[0].text, 'combined full-frame OCR');
 });
 

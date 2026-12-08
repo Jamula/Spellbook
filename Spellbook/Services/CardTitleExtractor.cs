@@ -67,6 +67,7 @@ public static partial class CardTitleExtractor
         var letters = component.Where(char.IsLetter).ToArray();
         if (letters.Length == 0) return false;
         return letters.All(char.IsLower) ||
+            letters.All(char.IsUpper) ||
             char.IsUpper(letters[0]) && letters.Skip(1).All(char.IsLower);
     }
 
@@ -88,7 +89,7 @@ public static partial class CardTitleExtractor
                 shortWord.Equals("a", StringComparison.OrdinalIgnoreCase);
         }
         if (IsConnector(new string(letters))) return true;
-        if (letters.All(char.IsUpper)) return false;
+        if (letters.All(char.IsUpper)) return true;
         return char.IsUpper(letters[0]) &&
             letters.Skip(1).All(ch => char.IsLower(ch) || !char.IsLetter(ch));
     }

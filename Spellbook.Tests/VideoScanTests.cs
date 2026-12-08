@@ -295,6 +295,9 @@ public sealed class VideoScanTests
             Assembly-Worker
             Man-o'-War
             Will-o'-the-Wisp
+            SOL RING
+            LIGHTNING BOLT
+            COUNTERSPELL
             Instant
             Sorcery
             Enchantment
@@ -308,7 +311,8 @@ public sealed class VideoScanTests
             new[]
             {
                 "Land Tax", "Battle Hymn", "Return to Dust", "Artifact Mutation", "Opt", "Fog", "Pox",
-                "War Tax", "Orc Spy", "Roc Egg", "Assembly-Worker", "Man-o'-War", "Will-o'-the-Wisp"
+                "War Tax", "Orc Spy", "Roc Egg", "Assembly-Worker", "Man-o'-War", "Will-o'-the-Wisp",
+                "SOL RING", "LIGHTNING BOLT", "COUNTERSPELL"
             },
             candidates.Select(candidate => candidate.Name).ToArray());
     }
