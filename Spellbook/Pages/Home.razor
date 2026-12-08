@@ -772,7 +772,6 @@ else
                     corrected++;
                 candidate.Name = result.Name.Trim();
                 candidate.IsNameVerified = true;
-                candidate.IsUncertainName = false;
             }
             videoNameVerificationMessage = corrected > 0
                 ? $"Corrected {corrected} candidate name(s). {unmatched} remained unmatched; review every name before adding."

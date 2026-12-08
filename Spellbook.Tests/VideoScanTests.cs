@@ -504,6 +504,39 @@ public sealed class VideoScanTests
     }
 
     [TestMethod]
+    public void SpellingVerificationDoesNotHideDetectionUncertainty()
+    {
+        using var context = new BunitContext();
+        context.Services.AddScoped<DeckStore>();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(new[] { new Deck { Name = "Ambiguous OCR" } }));
+        context.JSInterop.Setup<string>("spellbookMedia.prepareVideo", _ => true).SetResult("blob:video");
+        context.JSInterop.Setup<ScryfallCard?>("spellbookScryfall.fuzzy", _ => true)
+            .SetResult(new ScryfallCard { Name = "Lifelink" });
+        using var scan = JsonDocument.Parse("""
+            {"frames":[
+              {"time":0,"text":"Lifelink","segments":[{"text":"Lifelink","confidence":96}],"sampleIndex":0}
+             ],"cancelled":false}
+            """);
+        context.JSInterop.Setup<JsonElement>("spellbookMedia.scanVideo", _ => true).SetResult(scan.RootElement);
+
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => Assert.IsTrue(page.Markup.Contains("Add a card")));
+        page.FindComponents<InputFile>()[0].UploadFiles(
+            InputFileContent.CreateFromBinary([1], "ability.mov", contentType: "video/quicktime"));
+        page.FindAll("button").Single(button => button.TextContent == "Scan video for cards").Click();
+        page.WaitForAssertion(() => Assert.AreEqual(1, page.FindAll(".video-candidate-uncertain").Count));
+
+        page.FindAll("button").Single(button => button.TextContent == "Verify candidate names with Scryfall").Click();
+
+        page.WaitForAssertion(() =>
+        {
+            Assert.AreEqual("Lifelink", page.Find(".video-candidate input").GetAttribute("value"));
+            Assert.AreEqual(1, page.FindAll(".video-candidate-uncertain").Count);
+        });
+    }
+
+    [TestMethod]
     public void VideoCandidateVerificationPreservesSeparateReviewedQuantities()
     {
         using var context = new BunitContext();
