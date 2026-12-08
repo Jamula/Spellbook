@@ -107,16 +107,21 @@ public static class VideoCardCandidateBuilder
         for (var i = candidates.Count - 1; i >= 0; i--)
         {
             var candidate = candidates[i];
-            var nearby = frame.Time - candidate.LastSeen <= 2.25 ||
-                frame.SampleIndex >= 0 && candidate.LastSampleIndex >= 0 &&
-                frame.SampleIndex - candidate.LastSampleIndex <= 1;
-            if (!nearby) continue;
-            var exact = string.Equals(candidate.Name, sighting.Name, StringComparison.OrdinalIgnoreCase);
+            if (IsNearby(candidate, frame) &&
+                string.Equals(candidate.Name, sighting.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                return candidate;
+            }
+        }
+        var sightingUncertain = sighting.Confidence < UncertainOcrThreshold ||
+            HasUncertainTitleNoise(sighting.Name);
+        for (var i = candidates.Count - 1; i >= 0; i--)
+        {
+            var candidate = candidates[i];
             var sameFrame = Math.Abs(frame.Time - candidate.LastSeen) < 0.001 ||
                 frame.SampleIndex >= 0 && frame.SampleIndex == candidate.LastSampleIndex;
-            var sightingUncertain = sighting.Confidence < UncertainOcrThreshold ||
-                HasUncertainTitleNoise(sighting.Name);
-            if (exact || !sameFrame && (candidate.IsUncertainName || sightingUncertain) &&
+            if (!sameFrame && IsNearby(candidate, frame) &&
+                (candidate.IsUncertainName || sightingUncertain) &&
                 AreNearOcrMatches(candidate.Name, sighting.Name))
             {
                 return candidate;
@@ -124,6 +129,11 @@ public static class VideoCardCandidateBuilder
         }
         return null;
     }
+
+    private static bool IsNearby(VideoCardCandidate candidate, VideoOcrFrame frame) =>
+        frame.Time - candidate.LastSeen <= 2.25 ||
+        frame.SampleIndex >= 0 && candidate.LastSampleIndex >= 0 &&
+        frame.SampleIndex - candidate.LastSampleIndex <= 1;
 
     private static string BetterName(VideoCardCandidate existing, OcrTitleCandidate sighting)
     {

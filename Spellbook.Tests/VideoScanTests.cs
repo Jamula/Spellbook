@@ -278,6 +278,7 @@ public sealed class VideoScanTests
     {
         Assert.AreEqual("Lightning Bolt", CardTitleExtractor.Candidate("Lightning Bolt {R}")?.Name);
         Assert.AreEqual("Incinerate", CardTitleExtractor.Candidate("Incinerate 1 R")?.Name);
+        Assert.AreEqual("Incinerate", CardTitleExtractor.Candidate("Incinerate {1}{R}")?.Name);
 
         var candidates = CardTitleExtractor.CandidatesFromOcr("""
             Land Tax
@@ -334,6 +335,21 @@ public sealed class VideoScanTests
         CollectionAssert.AreEqual(
             new[] { "Nature's Claim", "Nature's Charm" },
             nearbyFrames.Select(candidate => candidate.Name).ToArray());
+
+        var uncertainRepeated = VideoCardCandidateBuilder.Build([
+            new(0, "", null, 0, 50, [
+                new("Fireball", 60),
+                new("Firebolt", 61)
+            ]),
+            new(.75, "", null, 1, 50, [
+                new("Fireball", 62),
+                new("Firebolt", 63)
+            ])
+        ]);
+        CollectionAssert.AreEqual(
+            new[] { "Fireball", "Firebolt" },
+            uncertainRepeated.Select(candidate => candidate.Name).ToArray());
+        Assert.IsTrue(uncertainRepeated.All(candidate => candidate.Sightings == 2));
     }
 
     [TestMethod]
