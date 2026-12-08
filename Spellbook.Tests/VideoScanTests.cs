@@ -289,6 +289,8 @@ public sealed class VideoScanTests
         Assert.IsNull(CardTitleExtractor.Candidate("Annihilator 6"));
         Assert.IsNull(CardTitleExtractor.Candidate("Dredge 6"));
         Assert.IsNull(CardTitleExtractor.Candidate("Fabricate 3"));
+        Assert.IsNull(CardTitleExtractor.Candidate("Ward 2"));
+        Assert.IsNull(CardTitleExtractor.Candidate("Equip 2"));
         Assert.IsNull(CardTitleExtractor.Candidate("Creature — Angel"));
 
         var candidates = CardTitleExtractor.CandidatesFromOcr("""
@@ -308,6 +310,8 @@ public sealed class VideoScanTests
             SOL RING
             LIGHTNING BOLT
             COUNTERSPELL
+            Light 'Em Up
+            It Doesn't Add Up
             Instant
             Sorcery
             Enchantment
@@ -328,8 +332,8 @@ public sealed class VideoScanTests
             {
                 "Land Tax", "Battle Hymn", "Return to Dust", "Artifact Mutation", "Opt", "Fog", "Pox",
                 "War Tax", "Orc Spy", "Roc Egg", "Assembly-Worker", "Man-o'-War", "Will-o'-the-Wisp",
-                "SOL RING", "LIGHTNING BOLT", "COUNTERSPELL", "Flying", "First strike", "Lifelink",
-                "Vigilance", "Deathtouch", "Double strike"
+                "SOL RING", "LIGHTNING BOLT", "COUNTERSPELL", "Light 'Em Up", "It Doesn't Add Up",
+                "Flying", "First strike", "Lifelink", "Vigilance", "Deathtouch", "Double strike"
             },
             candidates.Select(candidate => candidate.Name).ToArray());
     }

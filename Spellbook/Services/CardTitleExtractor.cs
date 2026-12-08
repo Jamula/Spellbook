@@ -79,6 +79,7 @@ public static partial class CardTitleExtractor
         {
             var shortWord = new string(letters);
             return letters.All(char.IsUpper) ||
+                char.IsUpper(letters[0]) && letters.Skip(1).All(char.IsLower) ||
                 shortWord.Equals("of", StringComparison.OrdinalIgnoreCase) ||
                 shortWord.Equals("in", StringComparison.OrdinalIgnoreCase) ||
                 shortWord.Equals("to", StringComparison.OrdinalIgnoreCase) ||
@@ -131,6 +132,7 @@ public static partial class CardTitleExtractor
         term.Equals("connive", StringComparison.OrdinalIgnoreCase) ||
         term.Equals("crew", StringComparison.OrdinalIgnoreCase) ||
         term.Equals("dredge", StringComparison.OrdinalIgnoreCase) ||
+        term.Equals("equip", StringComparison.OrdinalIgnoreCase) ||
         term.Equals("explore", StringComparison.OrdinalIgnoreCase) ||
         term.Equals("fabricate", StringComparison.OrdinalIgnoreCase) ||
         term.Equals("fateseal", StringComparison.OrdinalIgnoreCase) ||
@@ -138,7 +140,8 @@ public static partial class CardTitleExtractor
         term.Equals("proliferate", StringComparison.OrdinalIgnoreCase) ||
         term.Equals("scry", StringComparison.OrdinalIgnoreCase) ||
         term.Equals("surveil", StringComparison.OrdinalIgnoreCase) ||
-        term.Equals("toxic", StringComparison.OrdinalIgnoreCase);
+        term.Equals("toxic", StringComparison.OrdinalIgnoreCase) ||
+        term.Equals("ward", StringComparison.OrdinalIgnoreCase);
 
     private static double? NormalizeConfidence(double? confidence)
         => confidence is double value && double.IsFinite(value) ? Math.Clamp(value, 0, 100) : null;
