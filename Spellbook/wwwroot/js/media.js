@@ -49,10 +49,11 @@ window.spellbookMedia = (() => {
       const rawText = String(word.text || "").trim();
       const manaToken = /^(?:\{(?:\d{1,2}|[WUBRGCXS]|[WUBRG]\/[WUBRG])\})+$/i.test(rawText) ||
         /^\d{1,2}$/.test(rawText);
-      const text = manaToken ? rawText : rawText
+      const typeSeparator = /^[-—–]+$/.test(rawText);
+      const text = manaToken || typeSeparator ? (typeSeparator ? "—" : rawText) : rawText
         .replace(/^[^\p{L}\p{N}']+/u, "")
         .replace(/[^\p{L}\p{N}'’.,:/-]+$/u, "");
-      if ((!manaToken && !/[\p{L}]/u.test(text)) || text.length > 50) continue;
+      if ((!manaToken && !typeSeparator && !/[\p{L}]/u.test(text)) || text.length > 50) continue;
       const height = Math.max(1, box.y1 - box.y0);
       const center = (box.y0 + box.y1) / 2;
       let row = rows.find(existing =>

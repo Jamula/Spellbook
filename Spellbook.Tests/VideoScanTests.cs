@@ -279,6 +279,7 @@ public sealed class VideoScanTests
         Assert.AreEqual("Lightning Bolt", CardTitleExtractor.Candidate("Lightning Bolt {R}")?.Name);
         Assert.AreEqual("Incinerate", CardTitleExtractor.Candidate("Incinerate 1 R")?.Name);
         Assert.AreEqual("Incinerate", CardTitleExtractor.Candidate("Incinerate {1}{R}")?.Name);
+        Assert.IsNull(CardTitleExtractor.Candidate("Creature — Angel"));
 
         var candidates = CardTitleExtractor.CandidatesFromOcr("""
             Land Tax
