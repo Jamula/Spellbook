@@ -308,6 +308,10 @@ public sealed class VideoScanTests
             Legendary Enchantment
             Flying
             First strike
+            Lifelink
+            Vigilance
+            Deathtouch
+            Double strike
             Flying, first strike, lifelink
             Creature - Angel
             """);
@@ -317,7 +321,8 @@ public sealed class VideoScanTests
             {
                 "Land Tax", "Battle Hymn", "Return to Dust", "Artifact Mutation", "Opt", "Fog", "Pox",
                 "War Tax", "Orc Spy", "Roc Egg", "Assembly-Worker", "Man-o'-War", "Will-o'-the-Wisp",
-                "SOL RING", "LIGHTNING BOLT", "COUNTERSPELL"
+                "SOL RING", "LIGHTNING BOLT", "COUNTERSPELL", "Flying", "First strike", "Lifelink",
+                "Vigilance", "Deathtouch", "Double strike"
             },
             candidates.Select(candidate => candidate.Name).ToArray());
     }
@@ -360,6 +365,18 @@ public sealed class VideoScanTests
             new[] { "Fireball", "Firebolt" },
             uncertainRepeated.Select(candidate => candidate.Name).ToArray());
         Assert.IsTrue(uncertainRepeated.All(candidate => candidate.Sightings == 2));
+
+        var ambiguousAbilities = VideoCardCandidateBuilder.Build([
+            new(0, "", null, 0, 50, [
+                new("Lifelink", 96),
+                new("Deathtouch", 95),
+                new("Double strike", 97)
+            ])
+        ]);
+        CollectionAssert.AreEqual(
+            new[] { "Lifelink", "Deathtouch", "Double strike" },
+            ambiguousAbilities.Select(candidate => candidate.Name).ToArray());
+        Assert.IsTrue(ambiguousAbilities.All(candidate => candidate.IsUncertainName));
     }
 
     [TestMethod]

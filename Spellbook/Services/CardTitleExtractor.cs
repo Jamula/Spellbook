@@ -138,7 +138,7 @@ public static partial class CardTitleExtractor
     private static partial Regex NonTitleCharacter();
 
     [GeneratedRegex(
-        @"^(?:(?:(?:Legendary|Basic|Snow|Tribal|Kindred|Artifact|Enchant)\s+)*(?:Creature|Artifact|Enchantment|Instant|Sorcery|Land|Planeswalker|Battle)(?:\s+(?:Creature|Artifact|Enchantment|Instant|Sorcery|Land|Planeswalker|Battle))*(?:\s*[—-]\s*.+)?|(?:Flying|First strike|Lifelink|Vigilance|Reach|Haste|Trample|Protection)\b(?:$|[,:]\s*.+)|Whenever\b.+,\s*.+|When (?:you|a|an|the)\b.+|At the beginning of\b.+|You may\b.+|Target (?:artifact|creature|enchantment|land|opponent|permanent|player)\b.+|This creature\b.+|Exile target\b.+|Return target\b.+|Sacrifice (?:a|an|the)\b.+|Put (?:a|an|the|target)\b.+|Draw (?:a|an|one|two)\b.+|Choose one\b.+|Until end of turn\b.+)$",
+        @"^(?:(?:(?:Legendary|Basic|Snow|Tribal|Kindred|Artifact|Enchant)\s+)*(?:Creature|Artifact|Enchantment|Instant|Sorcery|Land|Planeswalker|Battle)(?:\s+(?:Creature|Artifact|Enchantment|Instant|Sorcery|Land|Planeswalker|Battle))*(?:\s*[—-]\s*.+)?|(?:Flying|First strike|Lifelink|Vigilance|Reach|Haste|Trample|Protection)\b[,:]\s*.+|Whenever\b.+,\s*.+|When (?:you|a|an|the)\b.+|At the beginning of\b.+|You may\b.+|Target (?:artifact|creature|enchantment|land|opponent|permanent|player)\b.+|This creature\b.+|Exile target\b.+|Return target\b.+|Sacrifice (?:a|an|the)\b.+|Put (?:a|an|the|target)\b.+|Draw (?:a|an|one|two)\b.+|Choose one\b.+|Until end of turn\b.+)$",
         RegexOptions.IgnoreCase)]
     private static partial Regex LikelyTypeOrRulesLine();
 

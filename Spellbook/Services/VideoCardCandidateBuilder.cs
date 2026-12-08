@@ -190,7 +190,10 @@ public static class VideoCardCandidateBuilder
         var wordCount = candidate.Name.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
         if (candidate.Sightings >= 2) return true;
         if (wordCount == 1)
-            return !candidate.IsUncertainName && candidate.Name.Length >= 3 && candidate.OcrConfidence >= 90;
+            return candidate.Name.Length >= 3 && candidate.OcrConfidence >= 90 &&
+                (!candidate.IsUncertainName || IsAmbiguousAbilityName(candidate.Name));
+        if (IsAmbiguousAbilityName(candidate.Name))
+            return candidate.OcrConfidence >= 90;
         return !candidate.IsUncertainName && candidate.OcrConfidence >= 75;
     }
 
@@ -272,7 +275,8 @@ public static class VideoCardCandidateBuilder
                 : value;
         }
         candidate.IsUncertainName = (candidate.OcrConfidence is double current && current < UncertainOcrThreshold) ||
-            HasUncertainTitleNoise(candidate.Name);
+            HasUncertainTitleNoise(candidate.Name) ||
+            IsAmbiguousAbilityName(candidate.Name);
     }
 
     private static bool HasUncertainTitleNoise(string name)
@@ -287,4 +291,17 @@ public static class VideoCardCandidateBuilder
         }
         return !hasLetter;
     }
+
+    private static bool IsAmbiguousAbilityName(string name) =>
+        name.Trim().ToLowerInvariant() switch
+        {
+            "affinity" or "amplify" or "cascade" or "changeling" or "convoke" or "cycling" or
+            "deathtouch" or "defender" or "delve" or "double strike" or "echo" or "equip" or
+            "first strike" or "flash" or "flying" or "forecast" or "haste" or "hexproof" or
+            "indestructible" or "landwalk" or "level up" or "lifelink" or "menace" or
+            "modular" or "protection" or "reach" or "recover" or "regenerate" or "shadow" or
+            "shroud" or "soulshift" or "suspend" or "totem armor" or "trample" or
+            "vigilance" or "ward" => true,
+            _ => false
+        };
 }
