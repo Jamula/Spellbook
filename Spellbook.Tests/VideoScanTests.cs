@@ -284,6 +284,11 @@ public sealed class VideoScanTests
         Assert.AreEqual("Ornithopter", CardTitleExtractor.Candidate("Ornithopter 0")?.Name);
         Assert.AreEqual("Juggernaut", CardTitleExtractor.Candidate("Juggernaut 4")?.Name);
         Assert.IsNull(CardTitleExtractor.Candidate("Scry 1"));
+        Assert.IsNull(CardTitleExtractor.Candidate("Crew 3"));
+        Assert.IsNull(CardTitleExtractor.Candidate("Toxic 1"));
+        Assert.IsNull(CardTitleExtractor.Candidate("Annihilator 6"));
+        Assert.IsNull(CardTitleExtractor.Candidate("Dredge 6"));
+        Assert.IsNull(CardTitleExtractor.Candidate("Fabricate 3"));
         Assert.IsNull(CardTitleExtractor.Candidate("Creature — Angel"));
 
         var candidates = CardTitleExtractor.CandidatesFromOcr("""

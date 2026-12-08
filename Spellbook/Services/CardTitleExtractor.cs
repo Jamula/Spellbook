@@ -127,13 +127,18 @@ public static partial class CardTitleExtractor
 
     private static bool IsNumericRuleTerm(string term) =>
         term.Equals("amass", StringComparison.OrdinalIgnoreCase) ||
+        term.Equals("annihilator", StringComparison.OrdinalIgnoreCase) ||
         term.Equals("connive", StringComparison.OrdinalIgnoreCase) ||
+        term.Equals("crew", StringComparison.OrdinalIgnoreCase) ||
+        term.Equals("dredge", StringComparison.OrdinalIgnoreCase) ||
         term.Equals("explore", StringComparison.OrdinalIgnoreCase) ||
+        term.Equals("fabricate", StringComparison.OrdinalIgnoreCase) ||
         term.Equals("fateseal", StringComparison.OrdinalIgnoreCase) ||
         term.Equals("mill", StringComparison.OrdinalIgnoreCase) ||
         term.Equals("proliferate", StringComparison.OrdinalIgnoreCase) ||
         term.Equals("scry", StringComparison.OrdinalIgnoreCase) ||
-        term.Equals("surveil", StringComparison.OrdinalIgnoreCase);
+        term.Equals("surveil", StringComparison.OrdinalIgnoreCase) ||
+        term.Equals("toxic", StringComparison.OrdinalIgnoreCase);
 
     private static double? NormalizeConfidence(double? confidence)
         => confidence is double value && double.IsFinite(value) ? Math.Clamp(value, 0, 100) : null;
