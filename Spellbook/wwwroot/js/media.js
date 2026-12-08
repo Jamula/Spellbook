@@ -545,7 +545,7 @@ window.spellbookMedia = (() => {
           if (peaks.length >= 3 && (!best || peaks.length > best.count)) best = { count: peaks.length };
         }
         // A weak visual heuristic only; face-on cards and unclear edges stay unavailable.
-        resolve(best && best.count >= 4 && best.count <= 20
+        resolve(best && best.count >= 4
           ? { count: Math.max(2, Math.min(20, best.count)), confidence: "low" }
           : null);
       };
