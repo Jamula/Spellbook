@@ -7,7 +7,7 @@ const source = await readFile(new URL('../Spellbook/wwwroot/js/scryfall.js', imp
 
 function client(fetchImpl, documentImpl = { getElementById: () => null }) {
   const window = {};
-  vm.runInNewContext(source, { window, fetch: fetchImpl, document: documentImpl });
+  vm.runInNewContext(source, { window, fetch: fetchImpl, document: documentImpl, setTimeout });
   return window.spellbookScryfall;
 }
 
@@ -106,6 +106,28 @@ test('fuzzy lookup fails closed for missing or invalid candidate names', async (
   assert.equal(await api.fuzzy('x'.repeat(201)), null);
   assert.equal(await api.fuzzy('Unknown card'), null);
   assert.equal(calls, 1);
+});
+
+test('exact and fuzzy lookups share card-face metadata mapping', async () => {
+  const card = {
+    object: 'card',
+    name: 'Test // Card',
+    card_faces: [
+      {
+        mana_cost: '{1}{U}',
+        type_line: 'Instant',
+        image_uris: { small: 'https://cards.scryfall.io/small/front/a/b/two-sided.jpg' }
+      },
+      {
+        mana_cost: '{2}{R}',
+        type_line: 'Sorcery'
+      }
+    ],
+    colors: ['U', 'R']
+  };
+  const api = client(async () => ({ ok: true, json: async () => card }));
+
+  assert.deepEqual(await api.exact('Test // Card'), await api.fuzzy('Test Card'));
 });
 
 test('keyboard-active suggestion scrolls within its nearest container', () => {

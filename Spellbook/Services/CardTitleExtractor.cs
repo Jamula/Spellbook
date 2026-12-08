@@ -114,13 +114,26 @@ public static partial class CardTitleExtractor
     {
         var cleaned = ManaSuffix().Replace(title, "").Trim();
         var genericCost = GenericManaSuffix().Match(cleaned);
+        var withoutGenericCost = genericCost.Success ? cleaned[..genericCost.Index].TrimEnd() : "";
+        var titleWords = withoutGenericCost.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (genericCost.Success &&
-            cleaned[..genericCost.Index].Split(' ', StringSplitOptions.RemoveEmptyEntries).Length >= 2)
+            (titleWords.Length >= 2 ||
+                titleWords.Length == 1 && titleWords[0].Length >= 4 && !IsNumericRuleTerm(titleWords[0])))
         {
-            cleaned = cleaned[..genericCost.Index].TrimEnd();
+            cleaned = withoutGenericCost;
         }
         return cleaned;
     }
+
+    private static bool IsNumericRuleTerm(string term) =>
+        term.Equals("amass", StringComparison.OrdinalIgnoreCase) ||
+        term.Equals("connive", StringComparison.OrdinalIgnoreCase) ||
+        term.Equals("explore", StringComparison.OrdinalIgnoreCase) ||
+        term.Equals("fateseal", StringComparison.OrdinalIgnoreCase) ||
+        term.Equals("mill", StringComparison.OrdinalIgnoreCase) ||
+        term.Equals("proliferate", StringComparison.OrdinalIgnoreCase) ||
+        term.Equals("scry", StringComparison.OrdinalIgnoreCase) ||
+        term.Equals("surveil", StringComparison.OrdinalIgnoreCase);
 
     private static double? NormalizeConfidence(double? confidence)
         => confidence is double value && double.IsFinite(value) ? Math.Clamp(value, 0, 100) : null;

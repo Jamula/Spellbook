@@ -31,6 +31,18 @@ window.spellbookScryfall = (() => {
     cache.set(key, { value, expires: Date.now() + 10 * 60_000 });
     return value;
   }
+  function toCard(body) {
+    if (typeof body?.name !== "string") return null;
+    return {
+      name: body.name,
+      manaValue: Number(body.cmc) || 0,
+      manaCost: body.mana_cost || body.card_faces?.map(face => face.mana_cost).filter(Boolean).join(" // ") || "",
+      typeLine: body.type_line || body.card_faces?.map(face => face.type_line).filter(Boolean).join(" // ") || "",
+      colors: Array.isArray(body.colors) ? body.colors : [],
+      imageUrl: body.image_uris?.small || body.card_faces?.[0]?.image_uris?.small || null,
+      scryfallUrl: body.scryfall_uri || null
+    };
+  }
   async function cached(key, url) {
     const existing = cache.get(key);
     if (existing && existing.expires > Date.now()) return existing.value;
@@ -49,18 +61,11 @@ window.spellbookScryfall = (() => {
     if (!Array.isArray(body?.data)) return [];
     const results = [];
     const seen = new Set();
-    for (const card of body.data) {
-      if (typeof card?.name !== "string" || seen.has(card.name)) continue;
+    for (const bodyCard of body.data) {
+      const card = toCard(bodyCard);
+      if (!card || seen.has(card.name)) continue;
       seen.add(card.name);
-      results.push({
-        name: card.name,
-        manaValue: Number(card.cmc) || 0,
-        manaCost: card.mana_cost || card.card_faces?.map(face => face.mana_cost).filter(Boolean).join(" // ") || "",
-        typeLine: card.type_line || card.card_faces?.map(face => face.type_line).filter(Boolean).join(" // ") || "",
-        colors: Array.isArray(card.colors) ? card.colors : [],
-        imageUrl: card.image_uris?.small || card.card_faces?.[0]?.image_uris?.small || null,
-        scryfallUrl: card.scryfall_uri || null
-      });
+      results.push(card);
       if (results.length === 10) break;
     }
     return results;
@@ -71,15 +76,7 @@ window.spellbookScryfall = (() => {
     const body = await cached("e:" + n.toLowerCase(),
       "/cards/named?exact=" + encodeURIComponent(n));
     if (!body || body.object !== "card") return null;
-    return {
-      name: body.name,
-      manaValue: Number(body.cmc) || 0,
-      manaCost: body.mana_cost || body.card_faces?.map(face => face.mana_cost).filter(Boolean).join(" // ") || "",
-      typeLine: body.type_line || "",
-      colors: Array.isArray(body.colors) ? body.colors : [],
-      imageUrl: body.image_uris?.small || body.card_faces?.[0]?.image_uris?.small || null,
-      scryfallUrl: body.scryfall_uri || null
-    };
+    return toCard(body);
   }
   async function fuzzy(name) {
     const n = String(name || "").trim();
@@ -87,15 +84,7 @@ window.spellbookScryfall = (() => {
     const body = await cached("f:" + n.toLowerCase(),
       "/cards/named?fuzzy=" + encodeURIComponent(n));
     if (!body || body.object !== "card") return null;
-    return {
-      name: body.name,
-      manaValue: Number(body.cmc) || 0,
-      manaCost: body.mana_cost || body.card_faces?.map(face => face.mana_cost).filter(Boolean).join(" // ") || "",
-      typeLine: body.type_line || body.card_faces?.map(face => face.type_line).filter(Boolean).join(" // ") || "",
-      colors: Array.isArray(body.colors) ? body.colors : [],
-      imageUrl: body.image_uris?.small || body.card_faces?.[0]?.image_uris?.small || null,
-      scryfallUrl: body.scryfall_uri || null
-    };
+    return toCard(body);
   }
   function scrollSuggestionIntoView(index) {
     const option = document.getElementById("card-suggestion-" + Number(index));
