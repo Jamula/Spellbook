@@ -31,6 +31,12 @@ public static partial class CardTitleExtractor
         var title = text.Trim().Trim('\r');
         title = LeadingOcrNoise().Replace(title, "");
         title = ManaSuffix().Replace(title, "").Trim();
+        var genericCost = GenericManaSuffix().Match(title);
+        if (genericCost.Success &&
+            title[..genericCost.Index].Split(' ', StringSplitOptions.RemoveEmptyEntries).Length >= 2)
+        {
+            title = title[..genericCost.Index].TrimEnd();
+        }
         title = TrailingOcrNoise().Replace(title, "");
         title = string.Join(' ', title.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         if (title.Length is < 2 or > 200 || !LooksLikeCardTitle(title)) return null;
@@ -132,4 +138,7 @@ public static partial class CardTitleExtractor
 
     [GeneratedRegex(@"(?:\s+(?:\{(?:[0-9]{1,2}|[WUBRGCXS]|[WUBRG]/[WUBRG])\}\s*)+|\s+[0-9]{1,2}\s*[WUBRGC]{1,8}|\s+[WUBRGC]{2,8}|\s+[0-9]{1,2}(?:\s+[WUBRGC]){1,8})\s*$", RegexOptions.IgnoreCase)]
     private static partial Regex ManaSuffix();
+
+    [GeneratedRegex(@"\s+[0-9]{1,2}\s*$")]
+    private static partial Regex GenericManaSuffix();
 }
