@@ -287,6 +287,9 @@ public sealed class VideoScanTests
             War Tax
             Orc Spy
             Roc Egg
+            Assembly-Worker
+            Man-o'-War
+            Will-o'-the-Wisp
             Instant
             Sorcery
             Enchantment
@@ -300,7 +303,7 @@ public sealed class VideoScanTests
             new[]
             {
                 "Land Tax", "Battle Hymn", "Return to Dust", "Artifact Mutation", "Opt", "Fog", "Pox",
-                "War Tax", "Orc Spy", "Roc Egg"
+                "War Tax", "Orc Spy", "Roc Egg", "Assembly-Worker", "Man-o'-War", "Will-o'-the-Wisp"
             },
             candidates.Select(candidate => candidate.Name).ToArray());
     }

@@ -52,8 +52,7 @@ public static partial class CardTitleExtractor
         {
             var word = significantWords[0].Trim('\'', '’');
             return word.Length >= 3 &&
-                (char.IsUpper(word[0]) || word.All(char.IsLower)) &&
-                word.Skip(1).All(ch => !char.IsUpper(ch) || char.IsDigit(ch));
+                word.Split('-', StringSplitOptions.RemoveEmptyEntries).All(IsTitleComponent);
         }
 
         var lastWord = new string(significantWords[^1].Where(char.IsLetter).ToArray());
@@ -61,6 +60,14 @@ public static partial class CardTitleExtractor
 
         var titleWords = significantWords.Count(IsTitleWord);
         return titleWords >= significantWords.Length - 1;
+    }
+
+    private static bool IsTitleComponent(string component)
+    {
+        var letters = component.Where(char.IsLetter).ToArray();
+        if (letters.Length == 0) return false;
+        return letters.All(char.IsLower) ||
+            char.IsUpper(letters[0]) && letters.Skip(1).All(char.IsLower);
     }
 
     private static bool IsTitleWord(string word)
