@@ -284,13 +284,24 @@ public sealed class VideoScanTests
             Opt
             Fog
             Pox
+            War Tax
+            Orc Spy
+            Roc Egg
+            Instant
+            Sorcery
+            Enchantment
             Basic Land
+            Legendary Enchantment
             Flying, first strike, lifelink
             Creature - Angel
             """);
 
         CollectionAssert.AreEqual(
-            new[] { "Land Tax", "Battle Hymn", "Return to Dust", "Artifact Mutation", "Opt", "Fog", "Pox" },
+            new[]
+            {
+                "Land Tax", "Battle Hymn", "Return to Dust", "Artifact Mutation", "Opt", "Fog", "Pox",
+                "War Tax", "Orc Spy", "Roc Egg"
+            },
             candidates.Select(candidate => candidate.Name).ToArray());
     }
 

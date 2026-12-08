@@ -542,12 +542,12 @@ window.spellbookMedia = (() => {
           for (let i = 3; i < smooth.length - 3; i++) {
             if (smooth[i] > mean * 2.2 && smooth[i] >= smooth[i - 1] && smooth[i] >= smooth[i + 1] && (!peaks.length || i - peaks[peaks.length - 1] >= 3)) peaks.push(i);
           }
-          if (peaks.length >= 3 && (!best || peaks.length > best.count)) best = { count: peaks.length };
+          if (peaks.length >= 4 && peaks.length <= 20 && (!best || peaks.length > best.count)) {
+            best = { count: peaks.length };
+          }
         }
         // A weak visual heuristic only; face-on cards and unclear edges stay unavailable.
-        resolve(best && best.count >= 4
-          ? { count: Math.max(2, Math.min(20, best.count)), confidence: "low" }
-          : null);
+        resolve(best ? { count: best.count, confidence: "low" } : null);
       };
       image.onerror = () => resolve(null);
       image.src = dataUrl;

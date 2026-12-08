@@ -681,7 +681,7 @@ else
             if (generation != scanGeneration) return;
             mediaMessage = Spellbook.Services.VideoCardCandidateBuilder.DescribeCaptureFailure(ex.Message);
         }
-        finally { mediaBusy = false; }
+        finally { if (generation == scanGeneration) mediaBusy = false; }
     }
 
 
@@ -844,10 +844,7 @@ else
             if (generation != scanGeneration) return;
             mediaMessage = "On-device OCR is unavailable. You can still type the card name manually.";
         }
-        finally
-        {
-            mediaBusy = false;
-        }
+        finally { if (generation == scanGeneration) mediaBusy = false; }
     }
 
     private async Task ConfirmScannedCard()
