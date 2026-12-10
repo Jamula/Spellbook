@@ -156,6 +156,27 @@ test('video scan preserves spatial OCR title groups from separate cards', async 
   assert.equal(result.frames[0].text, 'combined full-frame OCR');
 });
 
+test('video scan drops spatially split mana-only title-row groups', async () => {
+  const video = createVideo();
+  video.duration = 0.05;
+  video.readyState = 2;
+  const words = [
+    { text: 'Counterspell', confidence: 98, bbox: { x0: 100, y0: 100, x1: 215, y1: 118 } },
+    { text: '{U}{U}', confidence: 97, bbox: { x0: 360, y0: 100, x1: 418, y1: 118 } }
+  ];
+  const media = createMedia(video, async () => ({
+    data: { text: 'Counterspell {U}{U}', confidence: 96, words }
+  }));
+
+  const result = await media.scanVideo('video-preview');
+
+  assert.equal(result.frames.length, 1);
+  assert.deepEqual(
+    [...result.frames[0].segments].map(segment => segment.text),
+    ['Counterspell']
+  );
+});
+
 test('detailed OCR retains title-size evidence for artist footer names', async () => {
   const video = createVideo();
   const words = [

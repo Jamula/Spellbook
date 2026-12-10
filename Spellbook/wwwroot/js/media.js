@@ -93,6 +93,7 @@ window.spellbookMedia = (() => {
       }
       if (group.length) groups.push(group);
       for (const wordsInGroup of groups) {
+        if (wordsInGroup.every(word => word.manaToken || word.typeSeparator)) continue;
         const text = wordsInGroup.map(word => word.text).join(" ").trim();
         if (text.length < 3 || text.length > 80) continue;
         const confidenceValues = wordsInGroup
