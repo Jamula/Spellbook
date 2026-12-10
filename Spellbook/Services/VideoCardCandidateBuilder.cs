@@ -1,6 +1,10 @@
 namespace Spellbook.Services;
 
-public sealed record VideoOcrSegment(string Text, double? Confidence = null);
+public sealed record VideoOcrSegment(
+    string Text,
+    double? Confidence = null,
+    bool? IsLikelyTitleRow = null,
+    double? TextHeight = null);
 
 public sealed record VideoOcrFrame(
     double Time,
@@ -18,6 +22,8 @@ public sealed class VideoCardCandidate
     public int LastSampleIndex { get; set; } = -1;
     public bool HasStackEstimate { get; set; }
     public double? OcrConfidence { get; set; }
+    public bool? IsLikelyTitleRow { get; set; }
+    public double? OcrTextHeight { get; set; }
     public int Sightings { get; set; } = 1;
     public bool UsedStructuredOcr { get; set; }
     public bool IsUncertainName { get; set; }
@@ -66,7 +72,7 @@ public static class VideoCardCandidateBuilder
                     prior.Sightings++;
                     prior.UsedStructuredOcr |= usedStructuredOcr;
                     ApplyEstimate(prior, stackEstimate);
-                    ApplyConfidence(prior, sighting.Confidence ?? frame.OcrConfidence);
+                    ApplyConfidence(prior, sighting, frame.OcrConfidence);
                     continue;
                 }
                 var candidate = new VideoCardCandidate
@@ -77,7 +83,7 @@ public static class VideoCardCandidateBuilder
                     UsedStructuredOcr = usedStructuredOcr
                 };
                 ApplyEstimate(candidate, stackEstimate);
-                ApplyConfidence(candidate, sighting.Confidence ?? frame.OcrConfidence);
+                ApplyConfidence(candidate, sighting, frame.OcrConfidence);
                 results.Add(candidate);
             }
         }
@@ -87,7 +93,11 @@ public static class VideoCardCandidateBuilder
     private static IEnumerable<OcrTitleCandidate> ExtractSightings(VideoOcrFrame frame)
     {
         var structured = frame.Segments?
-            .Select(segment => CardTitleExtractor.Candidate(segment.Text, segment.Confidence))
+            .Select(segment => CardTitleExtractor.Candidate(
+                segment.Text,
+                segment.Confidence,
+                segment.IsLikelyTitleRow,
+                segment.TextHeight))
             .Where(candidate => candidate is not null)
             .Cast<OcrTitleCandidate>()
             .ToList();
@@ -187,6 +197,7 @@ public static class VideoCardCandidateBuilder
     {
         if (!candidate.UsedStructuredOcr) return true;
         if (candidate.IsNameVerified) return true;
+        if (candidate.IsLikelyTitleRow == false) return false;
         var wordCount = candidate.Name.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
         if (candidate.Sightings >= 2) return true;
         if (wordCount == 1)
@@ -266,17 +277,28 @@ public static class VideoCardCandidateBuilder
         }
     }
 
-    private static void ApplyConfidence(VideoCardCandidate candidate, double? confidence)
+    private static void ApplyConfidence(
+        VideoCardCandidate candidate,
+        OcrTitleCandidate sighting,
+        double? frameConfidence)
     {
+        var confidence = sighting.Confidence ?? frameConfidence;
         if (confidence is double value && double.IsFinite(value))
         {
             candidate.OcrConfidence = candidate.OcrConfidence is double existing
                 ? Math.Max(existing, value)
                 : value;
         }
+        if (sighting.IsLikelyTitleRow == true || candidate.IsLikelyTitleRow is null)
+            candidate.IsLikelyTitleRow = sighting.IsLikelyTitleRow;
+        if (sighting.TextHeight is double height && double.IsFinite(height) && height > 0)
+            candidate.OcrTextHeight = candidate.OcrTextHeight is double existing
+                ? Math.Max(existing, height)
+                : height;
         candidate.IsUncertainName = (candidate.OcrConfidence is double current && current < UncertainOcrThreshold) ||
             HasUncertainTitleNoise(candidate.Name) ||
-            IsAmbiguousAbilityName(candidate.Name);
+            IsAmbiguousAbilityName(candidate.Name) ||
+            candidate.IsLikelyTitleRow == false;
     }
 
     private static bool HasUncertainTitleNoise(string name)

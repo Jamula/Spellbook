@@ -2,7 +2,11 @@ using System.Text.RegularExpressions;
 
 namespace Spellbook.Services;
 
-public sealed record OcrTitleCandidate(string Name, double? Confidence);
+public sealed record OcrTitleCandidate(
+    string Name,
+    double? Confidence,
+    bool? IsLikelyTitleRow = null,
+    double? TextHeight = null);
 
 /// <summary>
 /// OCR title cleanup for photographed card faces. Never changes the raw OCR text:
@@ -25,7 +29,11 @@ public static partial class CardTitleExtractor
             .ToList();
     }
 
-    public static OcrTitleCandidate? Candidate(string? text, double? confidence = null)
+    public static OcrTitleCandidate? Candidate(
+        string? text,
+        double? confidence = null,
+        bool? isLikelyTitleRow = null,
+        double? textHeight = null)
     {
         if (string.IsNullOrWhiteSpace(text)) return null;
         var title = text.Trim().Trim('\r');
@@ -34,11 +42,16 @@ public static partial class CardTitleExtractor
         title = TrailingOcrNoise().Replace(title, "");
         title = string.Join(' ', title.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         if (title.Length is < 2 or > 200 || !LooksLikeCardTitle(title)) return null;
-        return new(title, NormalizeConfidence(confidence));
+        return new(
+            title,
+            NormalizeConfidence(confidence),
+            isLikelyTitleRow,
+            textHeight is double height && double.IsFinite(height) && height > 0 ? height : null);
     }
 
     private static bool LooksLikeCardTitle(string title)
     {
+        if (LikelyCreditOrLegalLine().IsMatch(title)) return false;
         var letterCount = title.Count(char.IsLetter);
         if (letterCount < 2 || title.Any(char.IsControl)) return false;
         var words = title.Split(' ', StringSplitOptions.RemoveEmptyEntries);
@@ -145,6 +158,11 @@ public static partial class CardTitleExtractor
 
     private static double? NormalizeConfidence(double? confidence)
         => confidence is double value && double.IsFinite(value) ? Math.Clamp(value, 0, 100) : null;
+
+    [GeneratedRegex(
+        @"^(?:(?:Illus|Illustration)\.?(?:\s+|:|[—-])|(?:Artist|Art)\s*(?::|by\b|[—-])|[©™®])|(?:^|\s)(?:Wizards of the Coast|All rights reserved|Not for sale)\b",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex LikelyCreditOrLegalLine();
 
     [GeneratedRegex(@"(?:\s+(?:[|<>~^]|[(){}\[\]])\s*|\s{2,})+")]
     private static partial Regex ColumnNoiseSplit();

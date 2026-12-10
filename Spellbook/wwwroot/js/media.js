@@ -106,9 +106,20 @@ window.spellbookMedia = (() => {
           text,
           confidence,
           x: Math.min(...wordsInGroup.map(word => word.x0)),
-          y: row.center
+          y: row.center,
+          height: row.height,
+          width: Math.max(...wordsInGroup.map(word => word.x1)) - Math.min(...wordsInGroup.map(word => word.x0))
         });
       }
+    }
+    for (const segment of segments) {
+      const peers = segments.filter(other => {
+        const overlap = Math.min(segment.x + segment.width, other.x + other.width) -
+          Math.max(segment.x, other.x);
+        return overlap >= Math.min(segment.width, other.width) * 0.3;
+      });
+      const largestPeerHeight = Math.max(...peers.map(peer => peer.height));
+      segment.isLikelyTitleRow = segment.height >= largestPeerHeight * 0.82;
     }
     return segments
       .filter(segment => segment.text.split(/\s+/).length >= 2 || segment.text.length >= 3)
@@ -639,5 +650,5 @@ window.spellbookMedia = (() => {
   }
   window.addEventListener("pagehide", releaseVideo);
 
-  return { recognize, convertHeic, prepareVideo, captureFrame, scanVideo, cancelVideoScan, estimateStackEdges, releaseVideo };
+  return { recognize, recognizeDetailed, convertHeic, prepareVideo, captureFrame, scanVideo, cancelVideoScan, estimateStackEdges, releaseVideo };
 })();

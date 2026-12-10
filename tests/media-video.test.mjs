@@ -156,6 +156,31 @@ test('video scan preserves spatial OCR title groups from separate cards', async 
   assert.equal(result.frames[0].text, 'combined full-frame OCR');
 });
 
+test('detailed OCR retains title-size evidence for artist footer names', async () => {
+  const video = createVideo();
+  const words = [
+    { text: 'Cloudhoof', confidence: 95, bbox: { x0: 100, y0: 100, x1: 196, y1: 124 } },
+    { text: 'Kirin', confidence: 96, bbox: { x0: 208, y0: 100, x1: 260, y1: 124 } },
+    { text: 'Spirit', confidence: 94, bbox: { x0: 100, y0: 250, x1: 151, y1: 266 } },
+    { text: '—', confidence: 92, bbox: { x0: 165, y0: 250, x1: 180, y1: 266 } },
+    { text: 'Spirit', confidence: 95, bbox: { x0: 195, y0: 250, x1: 246, y1: 266 } },
+    { text: 'Chris', confidence: 99, bbox: { x0: 100, y0: 850, x1: 137, y1: 860 } },
+    { text: 'Rahn', confidence: 99, bbox: { x0: 146, y0: 850, x1: 175, y1: 860 } }
+  ];
+  const media = createMedia(video, async () => ({
+    data: { text: 'Cloudhoof Kirin\nSpirit — Spirit\nChris Rahn', confidence: 97, words }
+  }));
+
+  const result = await media.recognizeDetailed('data:image/jpeg;base64,AA==');
+  const title = result.segments.find(segment => segment.text === 'Cloudhoof Kirin');
+  const footer = result.segments.find(segment => segment.text === 'Chris Rahn');
+
+  assert.equal(title.isLikelyTitleRow, true);
+  assert.equal(title.height, 24);
+  assert.equal(footer.isLikelyTitleRow, false);
+  assert.equal(footer.height, 10);
+});
+
 test('cancelling while metadata is loading stops the scan without capturing a frame', async () => {
   const video = createVideo();
   const media = createMedia(video);

@@ -285,8 +285,12 @@ public sealed class DeckEditorTests
     public void PhotoOcrRequiresReviewAndNeverAddsCardWithoutConfirmation()
     {
         using var context = CreateContext();
-        context.JSInterop.Setup<string>("spellbookMedia.recognize", _ => true)
-            .SetResult("Lightning Bolt\nInstant\nDeal 3 damage");
+        context.JSInterop.Setup<JsonElement>("spellbookMedia.recognizeDetailed", _ => true)
+            .SetResult(JsonSerializer.SerializeToElement(new
+            {
+                text = "Lightning Bolt\nInstant\nDeal 3 damage",
+                segments = Array.Empty<object>()
+            }));
         var page = context.Render<Home>();
         page.WaitForAssertion(() => TestChecks.Contains("Add a card", page.Markup));
         page.FindComponents<InputFile>()[0].UploadFiles(
@@ -304,6 +308,34 @@ public sealed class DeckEditorTests
         page.Find("[aria-label='Name from photo']").Change("Lightning Bolt");
         Button(page, "Add confirmed card").Click();
         TestChecks.AreEqual("Lightning Bolt", TestChecks.Single(SavedDecks(context)[0].Cards).Name);
+    }
+
+    [TestMethod]
+    public void PhotoOcrUsesTitleRowEvidenceAndKeepsArtistFootersOutOfSuggestions()
+    {
+        using var context = CreateContext();
+        context.JSInterop.Setup<JsonElement>("spellbookMedia.recognizeDetailed", _ => true)
+            .SetResult(JsonSerializer.SerializeToElement(new
+            {
+                text = "Cloudhoof Kirin\nIllus. Chris Rahn\nChris Rahn",
+                segments = new object[]
+                {
+                    new { text = "Cloudhoof Kirin", confidence = 95, isLikelyTitleRow = true, height = 24 },
+                    new { text = "Illus. Chris Rahn", confidence = 99, isLikelyTitleRow = false, height = 10 },
+                    new { text = "Chris Rahn", confidence = 99, isLikelyTitleRow = false, height = 10 }
+                }
+            }));
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => TestChecks.Contains("Add a card", page.Markup));
+        page.FindComponents<InputFile>()[0].UploadFiles(
+            InputFileContent.CreateFromBinary([1, 2], "card.png", contentType: "image/png"));
+
+        Button(page, "Recognize text on device").Click();
+
+        page.WaitForAssertion(() =>
+            TestChecks.AreEqual("Cloudhoof Kirin", page.Find("[aria-label='Name from photo']").GetAttribute("value")));
+        TestChecks.Contains("Chris Rahn", page.Markup);
+        TestChecks.Empty(SavedDecks(context)[0].Cards);
     }
 
     [TestMethod]
@@ -439,7 +471,8 @@ public sealed class DeckEditorTests
     public void OcrWithNoUsableTitleAllowsManualCorrection()
     {
         using var context = CreateContext();
-        context.JSInterop.Setup<string>("spellbookMedia.recognize", _ => true).SetResult("\n ");
+        context.JSInterop.Setup<JsonElement>("spellbookMedia.recognizeDetailed", _ => true)
+            .SetResult(JsonSerializer.SerializeToElement(new { text = "\n ", segments = Array.Empty<object>() }));
         var page = context.Render<Home>();
         page.WaitForAssertion(() => TestChecks.Contains("Add a card", page.Markup));
         page.FindComponents<InputFile>()[0].UploadFiles(
@@ -882,7 +915,7 @@ public sealed class DeckEditorTests
     public void OcrFailureCanBeRecoveredByManualCardName()
     {
         using var context = CreateContext();
-        context.JSInterop.Setup<string>("spellbookMedia.recognize", _ => true)
+        context.JSInterop.Setup<JsonElement>("spellbookMedia.recognizeDetailed", _ => true)
             .SetException(new Microsoft.JSInterop.JSException("OCR worker failed"));
         var page = context.Render<Home>();
         page.WaitForAssertion(() => TestChecks.Contains("Add a card", page.Markup));

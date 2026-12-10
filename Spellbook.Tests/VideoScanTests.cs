@@ -339,6 +339,32 @@ public sealed class VideoScanTests
     }
 
     [TestMethod]
+    public void CardCreditsAndNonTitleRowsDoNotBecomeConfidentCandidates()
+    {
+        Assert.IsNull(CardTitleExtractor.Candidate("Illus. Christopher Moeller", 95));
+        Assert.IsNull(CardTitleExtractor.Candidate("Illustration by Mark Tedin", 95));
+        Assert.IsNull(CardTitleExtractor.Candidate("Wizards of the Coast", 95));
+        Assert.IsNull(CardTitleExtractor.Candidate("© 2026 Wizards of the Coast. All rights reserved.", 95));
+        Assert.AreEqual(
+            "Lightning Bolt",
+            CardTitleExtractor.FromOcr("Illus. Christopher Moeller\nWizards of the Coast\nLightning Bolt"));
+
+        var candidates = VideoCardCandidateBuilder.Build([
+            new(0, "", null, 0, 99, [
+                new("Chris Rahn", 95, false, 10),
+                new("Artist's Talent", 96, true, 24),
+                new("Illus. Christopher Moeller", 99, false, 10),
+                new("Wizard's Rock", 95, true, 23)
+            ])
+        ]);
+
+        CollectionAssert.AreEqual(
+            new[] { "Artist's Talent", "Wizard's Rock" },
+            candidates.Select(candidate => candidate.Name).ToArray());
+        Assert.IsTrue(candidates.All(candidate => candidate.IsLikelyTitleRow == true));
+    }
+
+    [TestMethod]
     public void StructuredFramesPreserveDistinctShortAndNearbyCardTitles()
     {
         var sameFrame = VideoCardCandidateBuilder.Build([

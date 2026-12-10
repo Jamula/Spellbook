@@ -721,6 +721,16 @@ else
                                 segmentConfidence.ValueKind == System.Text.Json.JsonValueKind.Number &&
                                 segmentConfidence.TryGetDouble(out var segmentConf)
                                     ? segmentConf
+                                    : null,
+                            segment.TryGetProperty("isLikelyTitleRow", out var likelyTitleRow) &&
+                                (likelyTitleRow.ValueKind == System.Text.Json.JsonValueKind.True ||
+                                    likelyTitleRow.ValueKind == System.Text.Json.JsonValueKind.False)
+                                    ? likelyTitleRow.GetBoolean()
+                                    : null,
+                            segment.TryGetProperty("height", out var textHeight) &&
+                                textHeight.ValueKind == System.Text.Json.JsonValueKind.Number &&
+                                textHeight.TryGetDouble(out var height)
+                                    ? height
                                     : null))
                         .ToList()
                     : null)).ToList();
@@ -827,13 +837,45 @@ else
         mediaMessage = "Reading card text locally. The first run may take a while while OCR assets download.";
         try
         {
-            var text = await JS.InvokeAsync<string>("spellbookMedia.recognize", photo);
+            var result = await JS.InvokeAsync<System.Text.Json.JsonElement>("spellbookMedia.recognizeDetailed", photo);
             if (generation != scanGeneration) return;
             // A new OCR result invalidates any earlier Scryfall verification for this photo.
             ClearVerificationState();
+            var text = result.TryGetProperty("text", out var recognized) &&
+                recognized.ValueKind == System.Text.Json.JsonValueKind.String
+                    ? recognized.GetString() ?? ""
+                    : "";
             recognizedText = text.Trim();
             // OCR can mistake card names for other printed text. Every candidate must be confirmed.
-            candidateName = Spellbook.Services.CardTitleExtractor.FromOcr(recognizedText);
+            var segments = result.TryGetProperty("segments", out var ocrSegments) &&
+                ocrSegments.ValueKind == System.Text.Json.JsonValueKind.Array
+                    ? ocrSegments.EnumerateArray()
+                        .Where(segment => segment.TryGetProperty("text", out var segmentText) &&
+                            segmentText.ValueKind == System.Text.Json.JsonValueKind.String)
+                        .Select(segment => Spellbook.Services.CardTitleExtractor.Candidate(
+                            segment.GetProperty("text").GetString(),
+                            segment.TryGetProperty("confidence", out var segmentConfidence) &&
+                                segmentConfidence.ValueKind == System.Text.Json.JsonValueKind.Number &&
+                                segmentConfidence.TryGetDouble(out var confidence)
+                                    ? confidence
+                                    : null,
+                            segment.TryGetProperty("isLikelyTitleRow", out var likelyTitleRow) &&
+                                (likelyTitleRow.ValueKind == System.Text.Json.JsonValueKind.True ||
+                                    likelyTitleRow.ValueKind == System.Text.Json.JsonValueKind.False)
+                                    ? likelyTitleRow.GetBoolean()
+                                    : null,
+                            segment.TryGetProperty("height", out var textHeight) &&
+                                textHeight.ValueKind == System.Text.Json.JsonValueKind.Number &&
+                                textHeight.TryGetDouble(out var height)
+                                    ? height
+                                    : null))
+                        .Where(candidate => candidate is not null)
+                        .Cast<Spellbook.Services.OcrTitleCandidate>()
+                        .ToList()
+                    : [];
+            candidateName = segments.Count > 0
+                ? segments.FirstOrDefault(candidate => candidate.IsLikelyTitleRow != false)?.Name ?? ""
+                : Spellbook.Services.CardTitleExtractor.FromOcr(recognizedText);
             mediaMessage = string.IsNullOrWhiteSpace(candidateName)
                 ? "No readable card title found. Enter the card name yourself."
                 : "Review and correct the proposed card name before adding it.";
