@@ -202,6 +202,51 @@ test('detailed OCR retains title-size evidence for artist footer names', async (
   assert.equal(footer.height, 10);
 });
 
+test('detailed OCR calculates height and center from each spatial group', async () => {
+  const video = createVideo();
+  const words = [
+    { text: 'Baneslayer', confidence: 95, bbox: { x0: 100, y0: 100, x1: 210, y1: 124 } },
+    { text: 'Angel', confidence: 96, bbox: { x0: 225, y0: 100, x1: 275, y1: 124 } },
+    { text: 'Flying,', confidence: 95, bbox: { x0: 430, y0: 105, x1: 485, y1: 119 } },
+    { text: 'first', confidence: 95, bbox: { x0: 500, y0: 105, x1: 530, y1: 119 } },
+    { text: 'strike,', confidence: 95, bbox: { x0: 545, y0: 105, x1: 595, y1: 119 } },
+    { text: 'lifelink,', confidence: 95, bbox: { x0: 610, y0: 105, x1: 670, y1: 119 } },
+    { text: 'vigilance', confidence: 95, bbox: { x0: 685, y0: 105, x1: 755, y1: 119 } }
+  ];
+  const media = createMedia(video, async () => ({
+    data: { text: 'Baneslayer Angel Flying, first strike, lifelink, vigilance', confidence: 95, words }
+  }));
+
+  const result = await media.recognizeDetailed('data:image/jpeg;base64,AA==');
+  const title = result.segments.find(segment => segment.text === 'Baneslayer Angel');
+  const rules = result.segments.find(segment => segment.text.startsWith('Flying, first strike'));
+
+  assert.equal(title.height, 24);
+  assert.equal(title.y, 112);
+  assert.equal(rules.height, 14);
+  assert.equal(rules.y, 112);
+});
+
+test('detailed OCR does not compare titles from vertically separated overlapping cards', async () => {
+  const video = createVideo();
+  const words = [
+    { text: 'Baneslayer', confidence: 95, bbox: { x0: 100, y0: 100, x1: 210, y1: 124 } },
+    { text: 'Angel', confidence: 95, bbox: { x0: 225, y0: 100, x1: 275, y1: 124 } },
+    { text: 'Oblivion', confidence: 95, bbox: { x0: 100, y0: 230, x1: 180, y1: 248 } },
+    { text: 'Ring', confidence: 95, bbox: { x0: 195, y0: 230, x1: 235, y1: 248 } }
+  ];
+  const media = createMedia(video, async () => ({
+    data: { text: 'Baneslayer Angel\nOblivion Ring', confidence: 95, words }
+  }));
+
+  const result = await media.recognizeDetailed('data:image/jpeg;base64,AA==');
+  const baneslayer = result.segments.find(segment => segment.text === 'Baneslayer Angel');
+  const oblivion = result.segments.find(segment => segment.text === 'Oblivion Ring');
+
+  assert.equal(baneslayer.isLikelyTitleRow, true);
+  assert.equal(oblivion.isLikelyTitleRow, true);
+});
+
 test('detailed OCR scopes title-size peers to vertically separated cards at different scales', async () => {
   const video = createVideo();
   const words = [

@@ -71,6 +71,10 @@ window.spellbookMedia = (() => {
         text,
         x0: box.x0,
         x1: box.x1,
+        y0: box.y0,
+        y1: box.y1,
+        height,
+        center,
         confidence: Number.isFinite(word.confidence) ? word.confidence : null,
         manaToken,
         typeSeparator
@@ -84,7 +88,7 @@ window.spellbookMedia = (() => {
       for (const word of row.words) {
         const previous = group[group.length - 1];
         const gap = previous ? word.x0 - previous.x1 : 0;
-        const split = previous && gap > Math.max(22, row.height * 2.1);
+        const split = previous && gap > Math.max(22, Math.max(previous.height, word.height) * 2.1);
         if (split) {
           groups.push(group);
           group = [];
@@ -103,12 +107,14 @@ window.spellbookMedia = (() => {
         const confidence = confidenceValues.length
           ? Math.round(confidenceValues.reduce((sum, value) => sum + value, 0) / confidenceValues.length * 10) / 10
           : null;
+        const y0 = Math.min(...wordsInGroup.map(word => word.y0));
+        const y1 = Math.max(...wordsInGroup.map(word => word.y1));
         segments.push({
           text,
           confidence,
           x: Math.min(...wordsInGroup.map(word => word.x0)),
-          y: row.center,
-          height: row.height,
+          y: (y0 + y1) / 2,
+          height: y1 - y0,
           width: Math.max(...wordsInGroup.map(word => word.x1)) - Math.min(...wordsInGroup.map(word => word.x0))
         });
       }
@@ -124,13 +130,20 @@ window.spellbookMedia = (() => {
         );
         const scaleRatio = Math.min(segment.height, other.height) /
           Math.max(segment.height, other.height);
-        // Distant title-sized rows may belong to different cards in the same column.
-        // Much smaller rows still provide artist/footer context for the local card.
-        return verticalGap <= Math.max(96, Math.max(segment.height, other.height) * 8) ||
-          scaleRatio < 0.7;
+        if (scaleRatio >= 0.7) {
+          return verticalGap <= Math.max(36, Math.max(segment.height, other.height) * 2.5);
+        }
+        // Much smaller rows still provide footer context without allowing one card's
+        // title scale to suppress a title on another card.
+        return true;
       });
       const largestPeerHeight = Math.max(...peers.map(peer => peer.height));
-      segment.isLikelyTitleRow = segment.height >= largestPeerHeight * 0.82;
+      const relativeHeight = segment.height / largestPeerHeight;
+      segment.isLikelyTitleRow = relativeHeight >= 0.82
+        ? true
+        : relativeHeight >= 0.7
+          ? null
+          : false;
     }
     return segments
       .filter(segment => segment.text.split(/\s+/).length >= 2 || segment.text.length >= 3)

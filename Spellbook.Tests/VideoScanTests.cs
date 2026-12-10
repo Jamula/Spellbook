@@ -417,6 +417,61 @@ public sealed class VideoScanTests
     }
 
     [TestMethod]
+    public void ExactSightingsAreConsumedBeforeFuzzyCandidates()
+    {
+        var candidates = VideoCardCandidateBuilder.Build([
+            new(0, "", null, 0, 50, [new("Fireball", 60)]),
+            new(.75, "", null, 1, 50, [
+                new("Firebolt", 61),
+                new("Fireball", 62)
+            ])
+        ]);
+
+        Assert.AreEqual(1, candidates.Count);
+        Assert.AreEqual("Fireball", candidates[0].Name);
+        Assert.AreEqual(2, candidates[0].Sightings);
+
+        var fuzzyOnly = VideoCardCandidateBuilder.Build([
+            new(0, "", null, 0, 50, [new("Fireball", 60)]),
+            new(.75, "", null, 1, 50, [new("Firebolt", 61)])
+        ]);
+        Assert.AreEqual(1, fuzzyOnly.Count);
+        Assert.AreEqual("Firebolt", fuzzyOnly[0].Name);
+        Assert.AreEqual(2, fuzzyOnly[0].Sightings);
+    }
+
+    [TestMethod]
+    public void SpatiallyDistinctSameNameSightingsRemainSeparateAndSkipStackEstimate()
+    {
+        var singleFrame = VideoCardCandidateBuilder.Build([
+            new(0, "", 7, 0, 95, [
+                new("Forest", 97),
+                new("Forest", 96)
+            ])
+        ]);
+
+        Assert.AreEqual(2, singleFrame.Count);
+        Assert.IsTrue(singleFrame.All(candidate => candidate.Quantity == 1));
+        Assert.IsTrue(singleFrame.All(candidate => !candidate.HasStackEstimate));
+
+        var repeated = VideoCardCandidateBuilder.Build([
+            new(0, "", 7, 0, 95, [
+                new("Forest", 97),
+                new("Forest", 96)
+            ]),
+            new(.75, "", 8, 1, 95, [
+                new("Forest", 98),
+                new("Forest", 97)
+            ])
+        ]);
+
+        Assert.AreEqual(2, repeated.Count);
+        Assert.IsTrue(repeated.All(candidate => candidate.Sightings == 2));
+        Assert.IsTrue(repeated.All(candidate => candidate.Quantity == 1));
+        Assert.IsTrue(repeated.All(candidate => !candidate.HasStackEstimate));
+    }
+
+    [TestMethod]
     public void RawMultiCardOcrKeepsLikelyTitlesAndDropsBackgroundAndRulesText()
     {
         var candidates = CardTitleExtractor.CandidatesFromOcr("""

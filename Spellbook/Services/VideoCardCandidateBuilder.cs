@@ -61,20 +61,35 @@ public static class VideoCardCandidateBuilder
             var sightings = ExtractSightings(frame).ToList();
             var usedStructuredOcr = frame.Segments is { Count: > 0 };
             var stackEstimate = sightings.Count == 1 ? frame.StackCountEstimate : null;
-            foreach (var sighting in sightings)
+            var priorCandidates = results.ToArray();
+            var consumed = new HashSet<VideoCardCandidate>();
+            var matched = new bool[sightings.Count];
+
+            for (var i = 0; i < sightings.Count; i++)
             {
-                var prior = FindNearbyMatch(results, sighting, frame);
+                var prior = FindNearbyExactMatch(priorCandidates, sightings[i], frame, consumed);
                 if (prior is not null)
                 {
-                    prior.Name = BetterName(prior, sighting);
-                    prior.LastSeen = frame.Time;
-                    prior.LastSampleIndex = frame.SampleIndex;
-                    prior.Sightings++;
-                    prior.UsedStructuredOcr |= usedStructuredOcr;
-                    ApplyEstimate(prior, stackEstimate);
-                    ApplyConfidence(prior, sighting, frame.OcrConfidence);
-                    continue;
+                    MergeSighting(prior, sightings[i], frame, usedStructuredOcr, stackEstimate);
+                    consumed.Add(prior);
+                    matched[i] = true;
                 }
+            }
+
+            for (var i = 0; i < sightings.Count; i++)
+            {
+                if (matched[i]) continue;
+                var prior = FindNearbyFuzzyMatch(priorCandidates, sightings[i], frame, consumed);
+                if (prior is null) continue;
+                MergeSighting(prior, sightings[i], frame, usedStructuredOcr, stackEstimate);
+                consumed.Add(prior);
+                matched[i] = true;
+            }
+
+            for (var i = 0; i < sightings.Count; i++)
+            {
+                if (matched[i]) continue;
+                var sighting = sightings[i];
                 var candidate = new VideoCardCandidate
                 {
                     Name = sighting.Name,
@@ -104,25 +119,34 @@ public static class VideoCardCandidateBuilder
         var sightings = structured is { Count: > 0 }
             ? structured
             : CardTitleExtractor.CandidatesFromOcr(frame.Text);
-        return sightings
-            .Where(candidate => candidate.Name.Length <= 80)
-            .DistinctBy(candidate => candidate.Name, StringComparer.OrdinalIgnoreCase);
+        return sightings.Where(candidate => candidate.Name.Length <= 80);
     }
 
-    private static VideoCardCandidate? FindNearbyMatch(
+    private static VideoCardCandidate? FindNearbyExactMatch(
         IReadOnlyList<VideoCardCandidate> candidates,
         OcrTitleCandidate sighting,
-        VideoOcrFrame frame)
+        VideoOcrFrame frame,
+        ISet<VideoCardCandidate> consumed)
     {
         for (var i = candidates.Count - 1; i >= 0; i--)
         {
             var candidate = candidates[i];
-            if (IsNearby(candidate, frame) &&
+            if (!consumed.Contains(candidate) &&
+                IsNearby(candidate, frame) &&
                 string.Equals(candidate.Name, sighting.Name, StringComparison.OrdinalIgnoreCase))
             {
                 return candidate;
             }
         }
+        return null;
+    }
+
+    private static VideoCardCandidate? FindNearbyFuzzyMatch(
+        IReadOnlyList<VideoCardCandidate> candidates,
+        OcrTitleCandidate sighting,
+        VideoOcrFrame frame,
+        ISet<VideoCardCandidate> consumed)
+    {
         var sightingUncertain = sighting.Confidence < UncertainOcrThreshold ||
             HasUncertainTitleNoise(sighting.Name);
         for (var i = candidates.Count - 1; i >= 0; i--)
@@ -130,7 +154,8 @@ public static class VideoCardCandidateBuilder
             var candidate = candidates[i];
             var sameFrame = Math.Abs(frame.Time - candidate.LastSeen) < 0.001 ||
                 frame.SampleIndex >= 0 && frame.SampleIndex == candidate.LastSampleIndex;
-            if (!sameFrame && IsNearby(candidate, frame) &&
+            if (!consumed.Contains(candidate) &&
+                !sameFrame && IsNearby(candidate, frame) &&
                 (candidate.IsUncertainName || sightingUncertain) &&
                 AreNearOcrMatches(candidate.Name, sighting.Name))
             {
@@ -138,6 +163,22 @@ public static class VideoCardCandidateBuilder
             }
         }
         return null;
+    }
+
+    private static void MergeSighting(
+        VideoCardCandidate candidate,
+        OcrTitleCandidate sighting,
+        VideoOcrFrame frame,
+        bool usedStructuredOcr,
+        int? stackEstimate)
+    {
+        candidate.Name = BetterName(candidate, sighting);
+        candidate.LastSeen = frame.Time;
+        candidate.LastSampleIndex = frame.SampleIndex;
+        candidate.Sightings++;
+        candidate.UsedStructuredOcr |= usedStructuredOcr;
+        ApplyEstimate(candidate, stackEstimate);
+        ApplyConfidence(candidate, sighting, frame.OcrConfidence);
     }
 
     private static bool IsNearby(VideoCardCandidate candidate, VideoOcrFrame frame) =>
