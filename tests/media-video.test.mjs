@@ -181,6 +181,32 @@ test('detailed OCR retains title-size evidence for artist footer names', async (
   assert.equal(footer.height, 10);
 });
 
+test('detailed OCR scopes title-size peers to vertically separated cards at different scales', async () => {
+  const video = createVideo();
+  const words = [
+    { text: 'Lightning', confidence: 98, bbox: { x0: 100, y0: 100, x1: 205, y1: 124 } },
+    { text: 'Bolt', confidence: 99, bbox: { x0: 220, y0: 100, x1: 265, y1: 124 } },
+    { text: 'Chris', confidence: 99, bbox: { x0: 100, y0: 850, x1: 137, y1: 860 } },
+    { text: 'Rahn', confidence: 99, bbox: { x0: 146, y0: 850, x1: 175, y1: 860 } },
+    { text: 'Counterspell', confidence: 99, bbox: { x0: 105, y0: 1000, x1: 270, y1: 1018 } },
+    { text: 'Mark', confidence: 99, bbox: { x0: 100, y0: 1700, x1: 132, y1: 1710 } },
+    { text: 'Tedin', confidence: 99, bbox: { x0: 141, y0: 1700, x1: 175, y1: 1710 } }
+  ];
+  const media = createMedia(video, async () => ({
+    data: { text: 'Lightning Bolt\nChris Rahn\nCounterspell\nMark Tedin', confidence: 98, words }
+  }));
+
+  const result = await media.recognizeDetailed('data:image/jpeg;base64,AA==');
+  const segment = text => result.segments.find(candidate => candidate.text === text);
+
+  assert.equal(segment('Lightning Bolt').height, 24);
+  assert.equal(segment('Lightning Bolt').isLikelyTitleRow, true);
+  assert.equal(segment('Counterspell').height, 18);
+  assert.equal(segment('Counterspell').isLikelyTitleRow, true);
+  assert.equal(segment('Chris Rahn').isLikelyTitleRow, false);
+  assert.equal(segment('Mark Tedin').isLikelyTitleRow, false);
+});
+
 test('cancelling while metadata is loading stops the scan without capturing a frame', async () => {
   const video = createVideo();
   const media = createMedia(video);

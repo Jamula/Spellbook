@@ -116,7 +116,17 @@ window.spellbookMedia = (() => {
       const peers = segments.filter(other => {
         const overlap = Math.min(segment.x + segment.width, other.x + other.width) -
           Math.max(segment.x, other.x);
-        return overlap >= Math.min(segment.width, other.width) * 0.3;
+        if (overlap < Math.min(segment.width, other.width) * 0.3) return false;
+        const verticalGap = Math.max(
+          0,
+          Math.abs(segment.y - other.y) - (segment.height + other.height) / 2
+        );
+        const scaleRatio = Math.min(segment.height, other.height) /
+          Math.max(segment.height, other.height);
+        // Distant title-sized rows may belong to different cards in the same column.
+        // Much smaller rows still provide artist/footer context for the local card.
+        return verticalGap <= Math.max(96, Math.max(segment.height, other.height) * 8) ||
+          scaleRatio < 0.7;
       });
       const largestPeerHeight = Math.max(...peers.map(peer => peer.height));
       segment.isLikelyTitleRow = segment.height >= largestPeerHeight * 0.82;
