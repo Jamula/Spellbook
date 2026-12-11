@@ -7,11 +7,18 @@ shadow mode; it does not enqueue or merge pull requests. The caller does not
 yet supply the exact-head coverage evidence needed for eligible shadow
 decisions.
 
-The synthetic shadow replay and policy evaluators consume repository metadata
-only and retain read-only `GITHUB_TOKEN` permissions. A policy at
+The reusable automode and telemetry workflows consume default-branch policy and
+repository metadata under read-only `GITHUB_TOKEN` permissions. A policy at
 `mode: "disabled"` or with `killSwitch: true`, a false caller `enabled` input,
-or `FACTORY_KILL_SWITCH=true` stops evaluation. This repository does not
-execute consumer pull-request code in any privileged workflow.
+or `FACTORY_KILL_SWITCH=true` stops those pinned workflows. The caller's
+`validate-policy` job executes the proposed tree's Node wiring test, but its
+token remains read-only. Other workflows are outside this guarantee: for
+example, `build.yml` executes pull-request tests with `code-quality: write`.
+
+The synthetic shadow replay is pinned separately, does not consume the
+consumer policy, and does not observe the automode/telemetry stop inputs or
+`FACTORY_KILL_SWITCH`. It runs the pinned factory's synthetic tests with
+read-only contents access; stopping it requires disabling the replay workflow.
 
 The callers and their `factory_ref` inputs must use the same reviewed 40-hex
 SoftwareFactory commit. Dependabot checks GitHub Actions weekly; review and
@@ -24,9 +31,14 @@ those workflows.
 The Live Board caller deploys only a verified bundle from `main`; enabling it
 does not itself establish a working GitHub Pages site. The owner opted in to
 local learning receipts. The pinned telemetry implementation stores sanitized
-artifacts in this repository's Actions storage; the caller explicitly keeps
-`share_with_software_factory: false`, so it does not export them to
-SoftwareFactory. No schedules or external telemetry destinations are added.
+artifacts in this repository's Actions storage. At this revision,
+`share_with_software_factory: true` selects the opted-in local learning-receipt
+format, including consent binding, provenance, and an execution receipt;
+despite the input's name, the pinned workflow never exports externally and
+always reports `learning_loop_shared: false`. The policy's
+`shareSanitizedMetadataWithFactory: false` retains the separate explicit
+external-sharing intent. No schedules, cross-repository transport, or external
+telemetry destinations are added.
 
 ## Billing evidence and activation gates
 
