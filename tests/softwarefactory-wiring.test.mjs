@@ -128,6 +128,60 @@ test('consumer workflow gates remain non-weakening', () => {
     assert.ok(emittedChecks.has(check), `build.yml must emit required check: ${check}`);
   }
 
+  const protectedCondition = "github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'";
+  const blockingJobs = [
+    {
+      id: 'build',
+      condition: protectedCondition,
+      steps: ['Verify main-CI recovery contracts', 'Build']
+    },
+    {
+      id: 'webkit-smoke',
+      steps: ['Run iPhone WebKit smoke against published static output']
+    },
+    {
+      id: 'ios-safari-compat',
+      steps: ['Verify iPhone PWA metadata', 'Verify local video readiness']
+    },
+    {
+      id: 'release-readiness',
+      steps: [
+        'Verify release safety contracts',
+        'Verify release static SPA server',
+        'Verify packaged release integrity and Pages Functions bundle',
+        'Verify Wrangler compiles packaged Pages Functions'
+      ]
+    }
+  ];
+  for (const expected of blockingJobs) {
+    const job = jobs.find(candidate => candidate.id === expected.id);
+    assert.ok(job, `Missing blocking job: ${expected.id}`);
+    assert.equal(
+      job.body.match(/^    if:\s*(.+)$/m)?.[1],
+      expected.condition,
+      `${expected.id} has an unexpected job condition`
+    );
+    assert.doesNotMatch(
+      job.body,
+      /^    continue-on-error\s*:/m,
+      `${expected.id} failures must propagate`
+    );
+    for (const stepName of expected.steps) {
+      const step = workflowSteps(job).find(candidate => candidate.name === stepName);
+      assert.ok(step, `${expected.id} is missing substantive step: ${stepName}`);
+      assert.doesNotMatch(
+        step.body,
+        /^        if\s*:/m,
+        `${expected.id} step "${stepName}" cannot be conditionally disabled`
+      );
+      assert.doesNotMatch(
+        step.body,
+        /^        continue-on-error\s*:/m,
+        `${expected.id} step "${stepName}" failures must propagate`
+      );
+    }
+  }
+
   const coverageJob = jobs.find(job => job.id === 'coverage');
   assert.ok(coverageJob, 'Missing coverage job');
   assert.equal(coverageJob.name, 'Test coverage');
