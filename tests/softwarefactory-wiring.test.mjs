@@ -61,6 +61,17 @@ const workflowSteps = job => {
   }));
 };
 
+const isCheckoutStep = step =>
+  /^[ \t]*-?[ \t]*uses:\s*actions\/checkout@/m.test(step);
+
+test('checkout detection handles named and unnamed steps', () => {
+  assert.equal(isCheckoutStep('- uses: actions/checkout@0123456789abcdef'), true);
+  assert.equal(
+    isCheckoutStep('- name: Check out source\n        uses: actions/checkout@0123456789abcdef'),
+    true
+  );
+});
+
 test('consumer policy keeps the requested safeguards for the scenario', () => {
   assert.equal(policy.repository, 'Jamula/Spellbook');
   assert.equal(policy.repositoryId, 1448979947);
@@ -243,7 +254,7 @@ test('read-only evaluators never execute consumer PR code with write permissions
           stepStarts[index].index,
           stepStarts[index + 1]?.index ?? job.body.length
         );
-        if (/^\s*uses:\s*actions\/checkout@/m.test(step)) {
+        if (isCheckoutStep(step)) {
           assert.match(
             step,
             /^          persist-credentials:\s*false\s*$/m,
