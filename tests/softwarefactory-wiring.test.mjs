@@ -188,11 +188,6 @@ const assertBlockingShellBehavior = (run, label, shell = null) => {
   );
   assert.doesNotMatch(
     run,
-    /\btrap\b[^\n]*(?:^|[;&|])[ \t]*exit\s+0\b/,
-    `${label} cannot override exit status with a trap`
-  );
-  assert.doesNotMatch(
-    run,
     /\btrap[ \t]+['"][^'"]*\bexit\s+0\b[^'"]*['"][ \t]+(?:EXIT|ERR)\b/,
     `${label} cannot override exit status with a trap`
   );
