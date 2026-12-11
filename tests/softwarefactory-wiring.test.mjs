@@ -16,6 +16,34 @@ const workflowPaths = {
 };
 const shadowReplayPath = '.github/workflows/softwarefactory-shadow-replay.yml';
 
+const workflowJobs = text => {
+  const jobsText = text.split(/^jobs:\s*\n/m)[1];
+  assert.ok(jobsText, 'Missing jobs section');
+  const starts = [...jobsText.matchAll(/^  ([\w-]+):\s*$/gm)];
+  return starts.map((start, index) => {
+    const body = jobsText.slice(
+      start.index + start[0].length,
+      starts[index + 1]?.index ?? jobsText.length
+    );
+    return {
+      id: start[1],
+      name: body.match(/^    name:\s*(.+?)\s*$/m)?.[1] ?? start[1],
+      body
+    };
+  });
+};
+
+const workflowSteps = job => {
+  const starts = [...job.body.matchAll(/^      - name:\s*(.+?)\s*$/gm)];
+  return starts.map((start, index) => ({
+    name: start[1],
+    body: job.body.slice(
+      start.index + start[0].length,
+      starts[index + 1]?.index ?? job.body.length
+    )
+  }));
+};
+
 test('consumer policy keeps the requested shadow safeguards', () => {
   assert.equal(policy.repository, 'Jamula/Spellbook');
   assert.equal(policy.repositoryId, 1448979947);
@@ -60,7 +88,7 @@ test('all factory callers use one immutable matching pin and are enabled', () =>
     pins.push(use[1]);
   }
   assert.equal(new Set(pins).size, 1, 'Factory callers must use the same reviewed revision');
-  assert.match(read(workflowPaths['reusable-kpi-telemetry.yml']), /^\s*share_with_software_factory: false$/m);
+  assert.match(read(workflowPaths['reusable-kpi-telemetry.yml']), /^\s*share_with_software_factory: true$/m);
 });
 
 test('synthetic shadow replay remains a separately pinned read-only caller', () => {
@@ -75,13 +103,47 @@ test('synthetic shadow replay remains a separately pinned read-only caller', () 
 
 test('consumer workflow gates remain non-weakening', () => {
   const build = read('.github/workflows/build.yml');
-  for (const job of ['build', 'Test coverage', 'webkit-smoke', 'ios-safari-compat', 'release-readiness']) {
-    assert.ok(policy.checks.some(check => check.name === job), `Missing policy check: ${job}`);
+  const jobs = workflowJobs(build);
+  const emittedChecks = new Set(jobs.map(job => job.name));
+  const requiredBuildChecks = ['build', 'Test coverage', 'webkit-smoke', 'ios-safari-compat', 'release-readiness'];
+  for (const check of requiredBuildChecks) {
+    assert.ok(policy.checks.some(candidate => candidate.name === check), `Missing policy check: ${check}`);
+    assert.ok(emittedChecks.has(check), `build.yml must emit required check: ${check}`);
   }
-  assert.match(build, /^  webkit-smoke:$/m);
-  assert.match(build, /^  ios-safari-compat:$/m);
-  assert.match(build, /^  release-readiness:$/m);
-  assert.match(build, /CoverageChecker\/CoverageChecker\.csproj --configuration Release -- coverage\.cobertura\.xml --require-branch/);
+
+  const coverageJob = jobs.find(job => job.id === 'coverage');
+  assert.ok(coverageJob, 'Missing coverage job');
+  assert.equal(coverageJob.name, 'Test coverage');
+  assert.equal(
+    coverageJob.body.match(/^    if:\s*(.+)$/m)?.[1],
+    "github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'",
+    'Coverage must remain enabled for protected events'
+  );
+  assert.doesNotMatch(
+    coverageJob.body,
+    /^    continue-on-error\s*:/m,
+    'Coverage job failures must propagate'
+  );
+
+  const coverageGate = workflowSteps(coverageJob).find(step =>
+    step.body.includes(
+      'CoverageChecker/CoverageChecker.csproj --configuration Release -- coverage.cobertura.xml --require-branch'
+    )
+  );
+  assert.ok(coverageGate, 'Missing application coverage gate');
+  assert.doesNotMatch(coverageGate.body, /^        if\s*:/m, 'Coverage gate cannot be conditionally disabled');
+  assert.doesNotMatch(
+    coverageGate.body,
+    /^        continue-on-error\s*:/m,
+    'Coverage gate failures must propagate'
+  );
+  const run = coverageGate.body.match(/^        run: \|\n((?:          .*(?:\n|$))+)/m)?.[1];
+  assert.ok(run, 'Coverage gate must have a blocking multiline run');
+  const finalCommand = run.trimEnd().split('\n').at(-1).trim();
+  assert.equal(
+    finalCommand,
+    'dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj --configuration Release -- coverage.cobertura.xml --require-branch'
+  );
 });
 
 test('read-only evaluators never execute consumer PR code with write permissions', () => {
@@ -152,10 +214,17 @@ test('the pinned factory validator accepts the proposed policy', {
   assert.equal(result.policy.mode, 'shadow');
   assert.deepEqual(result.policy.mainRequiredChecks, policy.checks);
 
-  const stopped = parseRepositoryGatePolicyJson(
-    JSON.stringify({...policy, mode: 'disabled', killSwitch: true}),
+  const disabled = parseRepositoryGatePolicyJson(
+    JSON.stringify({...policy, mode: 'disabled', killSwitch: false}),
     {expectedRepositoryId: 1448979947}
   );
-  assert.equal(stopped.valid, true, stopped.reason);
-  assert.equal(stopped.policy.effectivelyDisabled, true);
+  assert.equal(disabled.valid, true, disabled.reason);
+  assert.equal(disabled.policy.effectivelyDisabled, true);
+
+  const killed = parseRepositoryGatePolicyJson(
+    JSON.stringify({...policy, mode: 'shadow', killSwitch: true}),
+    {expectedRepositoryId: 1448979947}
+  );
+  assert.equal(killed.valid, true, killed.reason);
+  assert.equal(killed.policy.effectivelyDisabled, true);
 });
