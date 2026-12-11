@@ -13,15 +13,6 @@ import {test} from 'node:test';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const scenarios = {
-  active: {mode: 'shadow', killSwitch: false, callersEnabled: true},
-  'policy-disabled': {mode: 'disabled', killSwitch: false, callersEnabled: true},
-  'kill-switch': {mode: 'shadow', killSwitch: true, callersEnabled: true},
-  'callers-disabled': {mode: 'shadow', killSwitch: false, callersEnabled: false}
-};
-const scenarioName = process.env.SOFTWAREFACTORY_WIRING_SCENARIO ?? 'active';
-const scenario = scenarios[scenarioName];
-assert.ok(scenario, `Unknown SoftwareFactory wiring scenario: ${scenarioName}`);
 const wiringRoot = process.env.SOFTWAREFACTORY_WIRING_ROOT ?? root;
 const read = path => readFileSync(join(wiringRoot, path), 'utf8').replace(/\r\n/g, '\n');
 const policyJson = read('.github/softwarefactory-policy.json');
@@ -32,6 +23,22 @@ const workflowPaths = {
   'reusable-kpi-telemetry.yml': '.github/workflows/softwarefactory-kpi-telemetry.yml'
 };
 const shadowReplayPath = '.github/workflows/softwarefactory-shadow-replay.yml';
+const callerEnablement = text => {
+  const matches = [...text.matchAll(/^[ \t]*enabled:[ \t]*(true|false)[ \t]*$/gm)];
+  assert.equal(matches.length, 1, 'Factory caller must have exactly one boolean enabled input');
+  return matches[0][1] === 'true';
+};
+const configuration = {
+  policyActive: policy.mode !== 'disabled' && !policy.killSwitch,
+  callers: Object.fromEntries(
+    Object.entries(workflowPaths).map(([workflow, path]) => [
+      workflow,
+      callerEnablement(read(path))
+    ])
+  )
+};
+configuration.active = configuration.policyActive &&
+  Object.values(configuration.callers).every(enabled => enabled);
 
 const workflowJobs = text => {
   const jobsText = text.split(/^jobs:\s*\n/m)[1];
@@ -62,21 +69,47 @@ const workflowSteps = job => {
 };
 
 const isCheckoutStep = step =>
-  /^[ \t]*-?[ \t]*uses:\s*actions\/checkout@/m.test(step);
+  /^[ \t]*(?:-[ \t]+)?uses:[ \t]*(?:actions\/checkout@[^\s"'#]+|["']actions\/checkout@[^"'\s]+["'])[ \t]*(?:#.*)?$/m.test(step);
+
+const stepRun = step => {
+  const inline = step.body.match(/^        run:[ \t]+(?![|>])(.+?)[ \t]*$/m)?.[1];
+  if (inline) {
+    const quoted = inline.match(/^(['"])(.*)\1$/);
+    return quoted?.[2] ?? inline;
+  }
+
+  const block = step.body.match(
+    /^        run:[ \t]+[|>][^\n]*\n((?:          .*(?:\n|$))*)/m
+  )?.[1];
+  assert.ok(block, `Step "${step.name}" must define a run command`);
+  return block.split('\n').map(line => line.slice(10)).join('\n');
+};
 
 test('checkout detection handles named and unnamed steps', () => {
   assert.equal(isCheckoutStep('- uses: actions/checkout@0123456789abcdef'), true);
+  assert.equal(isCheckoutStep("- uses: 'actions/checkout@0123456789abcdef'"), true);
+  assert.equal(isCheckoutStep('- uses: "actions/checkout@0123456789abcdef"'), true);
   assert.equal(
     isCheckoutStep('- name: Check out source\n        uses: actions/checkout@0123456789abcdef'),
     true
   );
+  assert.equal(
+    isCheckoutStep("- name: Check out source\n        uses: 'actions/checkout@0123456789abcdef'"),
+    true
+  );
+  assert.equal(
+    isCheckoutStep('- name: Check out source\n        uses: "actions/checkout@0123456789abcdef"'),
+    true
+  );
+  assert.equal(isCheckoutStep("- uses: 'actions/setup-node@0123456789abcdef'"), false);
 });
 
-test('consumer policy keeps the requested safeguards for the scenario', () => {
+test('consumer policy keeps the requested safeguards for the selected configuration', () => {
   assert.equal(policy.repository, 'Jamula/Spellbook');
   assert.equal(policy.repositoryId, 1448979947);
-  assert.equal(policy.mode, scenario.mode);
-  assert.equal(policy.killSwitch, scenario.killSwitch);
+  assert.ok(['shadow', 'disabled'].includes(policy.mode), `Unexpected policy mode: ${policy.mode}`);
+  assert.equal(typeof policy.killSwitch, 'boolean');
+  assert.equal(configuration.policyActive, policy.mode !== 'disabled' && !policy.killSwitch);
   assert.equal(policy.requireFormalApproval, true);
   assert.equal(policy.maxActive, 2);
   assert.deepEqual(policy.coverage, {line: 97, branch: 90});
@@ -103,7 +136,7 @@ test('consumer policy keeps the requested safeguards for the scenario', () => {
   }
 });
 
-test('all factory callers use one immutable matching pin and the expected enablement', () => {
+test('all factory callers use one immutable matching pin and valid independent enablement', () => {
   const pins = [];
   for (const [workflow, path] of Object.entries(workflowPaths)) {
     const text = read(path);
@@ -111,12 +144,31 @@ test('all factory callers use one immutable matching pin and the expected enable
     const ref = text.match(/^\s*factory_ref: ([0-9a-f]{40})$/m);
     assert.ok(use && ref, `${path} must pin the reusable workflow and factory_ref`);
     assert.equal(use[1], ref[1], `${path} has mismatched factory pins`);
-    const enabled = [...text.matchAll(/^\s*enabled: (\S+)$/gm)].map(match => match[1]);
-    assert.deepEqual(enabled, [String(scenario.callersEnabled)], `${path} has unexpected enablement`);
+    assert.equal(
+      callerEnablement(text),
+      configuration.callers[workflow],
+      `${path} has inconsistent enablement`
+    );
     pins.push(use[1]);
   }
   assert.equal(new Set(pins).size, 1, 'Factory callers must use the same reviewed revision');
   assert.match(read(workflowPaths['reusable-kpi-telemetry.yml']), /^\s*share_with_software_factory: true$/m);
+});
+
+test('file configuration preserves a strict active state and explicit stops', () => {
+  const hasCallerStop = Object.values(configuration.callers).includes(false);
+  assert.equal(
+    configuration.active,
+    configuration.policyActive && !hasCallerStop,
+    'Active state must agree with the policy and every caller input'
+  );
+  if (configuration.active) {
+    assert.equal(policy.mode, 'shadow');
+    assert.equal(policy.killSwitch, false);
+    assert.deepEqual(Object.values(configuration.callers), [true, true, true]);
+  } else {
+    assert.ok(!configuration.policyActive || hasCallerStop, 'A stopped configuration must be file-backed');
+  }
 });
 
 test('synthetic shadow replay remains a separately pinned read-only caller', () => {
@@ -144,23 +196,58 @@ test('consumer workflow gates remain non-weakening', () => {
     {
       id: 'build',
       condition: protectedCondition,
-      steps: ['Verify main-CI recovery contracts', 'Build']
+      steps: [
+        {
+          name: 'Verify main-CI recovery contracts',
+          command: /^python3\s+-m\s+unittest\s+discover\s+-s\s+\.github\/scripts\s+-p\s+['"]?test_reconcile\.py['"]?\s+-v\s*$/m
+        },
+        {
+          name: 'Build',
+          command: /^dotnet\s+build\s+['"]?Spellbook\/Spellbook\.csproj['"]?\s+--configuration(?:\s+|=)Release\s+--no-restore\s+--warnaserror\s*$/m
+        }
+      ]
     },
     {
       id: 'webkit-smoke',
-      steps: ['Run iPhone WebKit smoke against published static output']
+      steps: [
+        {
+          name: 'Run iPhone WebKit smoke against published static output',
+          command: /^node\s+--test\s+['"]?tests\/browser\/webkit-smoke\.test\.mjs['"]?(?:\s+>+\s*[\w.-]+(?:\s+2>&1)?)?\s*$/m
+        }
+      ]
     },
     {
       id: 'ios-safari-compat',
-      steps: ['Verify iPhone PWA metadata', 'Verify local video readiness']
+      steps: [
+        {
+          name: 'Verify iPhone PWA metadata',
+          command: /^python3\s+-\s*<<\s*['"]?PY['"]?\s*$/m
+        },
+        {
+          name: 'Verify local video readiness',
+          command: /^node\s+--test\s+['"]?tests\/media-video\.test\.mjs['"]?\s*$/m
+        }
+      ]
     },
     {
       id: 'release-readiness',
       steps: [
-        'Verify release safety contracts',
-        'Verify release static SPA server',
-        'Verify packaged release integrity and Pages Functions bundle',
-        'Verify Wrangler compiles packaged Pages Functions'
+        {
+          name: 'Verify release safety contracts',
+          command: /^python3\s+-m\s+unittest\s+discover\s+-s\s+\.github\/release-tools\s+-p\s+['"]?test_release\.py['"]?\s+-v\s*$/m
+        },
+        {
+          name: 'Verify release static SPA server',
+          command: /^node\s+--test\s+['"]?tests\/release-serve-site\.test\.mjs['"]?\s*$/m
+        },
+        {
+          name: 'Verify packaged release integrity and Pages Functions bundle',
+          command: /^python3\s+['"]?\.github\/release-tools\/release\.py['"]?\s+verify\s+['"]?release-bundle\/spellbook-site\.zip['"]?\s+['"]?\$COMMIT['"]?\s+--require-functions\s+--destination\s+['"]?release-site['"]?\s*$/m
+        },
+        {
+          name: 'Verify Wrangler compiles packaged Pages Functions',
+          command: /^[ \t]*['"]?\.?\.?\/\.github\/release-tools\/node_modules\/\.bin\/wrangler['"]?\s+pages\s+functions\s+build\s+functions\s+\\?\s*$/m
+        }
       ]
     }
   ];
@@ -177,18 +264,23 @@ test('consumer workflow gates remain non-weakening', () => {
       /^    continue-on-error\s*:/m,
       `${expected.id} failures must propagate`
     );
-    for (const stepName of expected.steps) {
-      const step = workflowSteps(job).find(candidate => candidate.name === stepName);
-      assert.ok(step, `${expected.id} is missing substantive step: ${stepName}`);
+    for (const expectedStep of expected.steps) {
+      const step = workflowSteps(job).find(candidate => candidate.name === expectedStep.name);
+      assert.ok(step, `${expected.id} is missing substantive step: ${expectedStep.name}`);
       assert.doesNotMatch(
         step.body,
         /^        if\s*:/m,
-        `${expected.id} step "${stepName}" cannot be conditionally disabled`
+        `${expected.id} step "${expectedStep.name}" cannot be conditionally disabled`
       );
       assert.doesNotMatch(
         step.body,
         /^        continue-on-error\s*:/m,
-        `${expected.id} step "${stepName}" failures must propagate`
+        `${expected.id} step "${expectedStep.name}" failures must propagate`
+      );
+      assert.match(
+        stepRun(step),
+        expectedStep.command,
+        `${expected.id} step "${expectedStep.name}" must execute its intended command`
       );
     }
   }
@@ -321,16 +413,17 @@ test('the pinned factory validator accepts the proposed policy', {
   const {parseRepositoryGatePolicyJson} = await import(validatorUrl.href);
   const result = parseRepositoryGatePolicyJson(policyJson, {expectedRepositoryId: 1448979947});
   assert.equal(result.valid, true, result.reason);
-  assert.equal(result.policy.mode, scenario.mode);
+  assert.equal(result.policy.mode, policy.mode);
   assert.deepEqual(result.policy.mainRequiredChecks, policy.checks);
   assert.equal(
     result.policy.effectivelyDisabled,
-    scenario.mode === 'disabled' || scenario.killSwitch
+    policy.mode === 'disabled' || policy.killSwitch
   );
 });
 
 test('documented file-based stops pass the full wiring suite', {
-  skip: scenarioName !== 'active' && 'variant suites do not recurse'
+  skip: process.env.SOFTWAREFACTORY_WIRING_FIXTURE_CHILD === '1' &&
+    'variant suites do not recurse'
 }, () => {
   const fixturePaths = [
     '.github/softwarefactory-policy.json',
@@ -338,35 +431,102 @@ test('documented file-based stops pass the full wiring suite', {
     shadowReplayPath,
     ...Object.values(workflowPaths)
   ];
+  const scenarios = [
+    {
+      name: 'active',
+      mode: 'shadow',
+      killSwitch: false,
+      callers: {
+        'reusable-automode-enqueue.yml': true,
+        'reusable-board-pages.yml': true,
+        'reusable-kpi-telemetry.yml': true
+      }
+    },
+    {
+      name: 'policy-disabled',
+      mode: 'disabled',
+      killSwitch: false,
+      callers: {
+        'reusable-automode-enqueue.yml': true,
+        'reusable-board-pages.yml': true,
+        'reusable-kpi-telemetry.yml': true
+      }
+    },
+    {
+      name: 'kill-switch',
+      mode: 'shadow',
+      killSwitch: true,
+      callers: {
+        'reusable-automode-enqueue.yml': true,
+        'reusable-board-pages.yml': true,
+        'reusable-kpi-telemetry.yml': true
+      }
+    },
+    {
+      name: 'automode-disabled',
+      mode: 'shadow',
+      killSwitch: false,
+      callers: {
+        'reusable-automode-enqueue.yml': false,
+        'reusable-board-pages.yml': true,
+        'reusable-kpi-telemetry.yml': true
+      }
+    },
+    {
+      name: 'board-disabled',
+      mode: 'shadow',
+      killSwitch: false,
+      callers: {
+        'reusable-automode-enqueue.yml': true,
+        'reusable-board-pages.yml': false,
+        'reusable-kpi-telemetry.yml': true
+      }
+    },
+    {
+      name: 'telemetry-disabled',
+      mode: 'shadow',
+      killSwitch: false,
+      callers: {
+        'reusable-automode-enqueue.yml': true,
+        'reusable-board-pages.yml': true,
+        'reusable-kpi-telemetry.yml': false
+      }
+    }
+  ];
 
-  for (const [name, variant] of Object.entries(scenarios)) {
-    if (name === 'active') continue;
+  for (const variant of scenarios) {
     const fixtureRoot = mkdtempSync(join(root, '.softwarefactory-wiring-'));
     try {
       for (const path of fixturePaths) {
         const destination = join(fixtureRoot, path);
         mkdirSync(dirname(destination), {recursive: true});
-        copyFileSync(join(root, path), destination);
+        copyFileSync(join(wiringRoot, path), destination);
       }
 
-      const variantPolicy = {...policy, mode: variant.mode, killSwitch: variant.killSwitch};
+      const variantPolicy = {
+        ...policy,
+        mode: variant.mode,
+        killSwitch: variant.killSwitch
+      };
       writeFileSync(
         join(fixtureRoot, '.github/softwarefactory-policy.json'),
         `${JSON.stringify(variantPolicy, null, 2)}\n`
       );
-      if (!variant.callersEnabled) {
-        for (const path of Object.values(workflowPaths)) {
-          const workflow = readFileSync(join(fixtureRoot, path), 'utf8');
-          const disabled = workflow.replace(/^(\s*enabled:\s*)true$/gm, '$1false');
-          assert.notEqual(disabled, workflow, `${path} must contain an enabled input to disable`);
-          writeFileSync(join(fixtureRoot, path), disabled);
-        }
+      for (const [caller, path] of Object.entries(workflowPaths)) {
+        const workflow = readFileSync(join(fixtureRoot, path), 'utf8');
+        const matches = [...workflow.matchAll(/^([ \t]*enabled:[ \t]*)(?:true|false)[ \t]*$/gm)];
+        assert.equal(matches.length, 1, `${path} must contain one enabled input`);
+        const configured = workflow.replace(
+          /^([ \t]*enabled:[ \t]*)(?:true|false)[ \t]*$/m,
+          `$1${variant.callers[caller]}`
+        );
+        writeFileSync(join(fixtureRoot, path), configured);
       }
 
       const childEnv = {
         ...process.env,
         SOFTWAREFACTORY_WIRING_ROOT: fixtureRoot,
-        SOFTWAREFACTORY_WIRING_SCENARIO: name
+        SOFTWAREFACTORY_WIRING_FIXTURE_CHILD: '1'
       };
       delete childEnv.NODE_TEST_CONTEXT;
       const child = spawnSync(process.execPath, [
@@ -380,12 +540,12 @@ test('documented file-based stops pass the full wiring suite', {
       assert.equal(
         child.status,
         0,
-        `${name} wiring fixture failed\n${child.stdout}\n${child.stderr}`
+        `${variant.name} wiring fixture failed\n${child.stdout}\n${child.stderr}`
       );
       assert.match(
         `${child.stdout}${child.stderr}`,
         /fail 0/m,
-        `${name} wiring fixture must have no failures`
+        `${variant.name} wiring fixture must have no failures`
       );
     } finally {
       rmSync(fixtureRoot, {recursive: true, force: true});
