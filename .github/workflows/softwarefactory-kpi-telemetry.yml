@@ -22,4 +22,4 @@ jobs:
       factory_ref: 19b0e24f80fc2231bb6ee17b09e268c455a8d41d
       milestone_bucket: consumer-custom
       enabled: true
-      share_with_software_factory: true
+      share_with_software_factory: false
