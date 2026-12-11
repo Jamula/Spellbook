@@ -74,7 +74,8 @@ else
                 exchange.Identity,
                 exchange.ExpiresAtUtc.Value,
                 validation.SignInAttemptGeneration,
-                exchange.AccessToken);
+                exchange.AccessToken,
+                exchange.RefreshToken);
         }
         catch (InvalidOperationException)
         {

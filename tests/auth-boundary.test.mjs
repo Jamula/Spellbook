@@ -216,6 +216,26 @@ test('missing server configuration and JWKS outages fail closed with 503', async
   assert.equal(jwksDown.response.status, 503);
 });
 
+test('forbidden JWT header properties fail closed even when their values are falsy', async () => {
+  const payload = { iss: ISSUER, aud: AUDIENCE, sub: 'user-alice', exp: NOW_SEC + 600 };
+  const forbiddenHeaders = ['jwk', 'jku', 'x5u', 'x5c', 'crit'];
+  const falsyValues = [null, '', false, 0, []];
+
+  for (const name of forbiddenHeaders) {
+    for (const value of falsyValues) {
+      let jwksFetched = 0;
+      const token = await signJwt(rsaKey, payload, { [name]: value });
+      const result = await verifyAccessToken(token, {
+        ...baseOptions,
+        getJwks: async () => { jwksFetched += 1; return jwks; }
+      });
+      assert.equal(result.ok, false, `Expected ${name}=${JSON.stringify(value)} to be rejected`);
+      assert.equal(result.status, 401);
+      assert.equal(jwksFetched, 0);
+    }
+  }
+});
+
 test('nonnumeric time settings fail closed before token verification', async () => {
   const validToken = await signJwt(rsaKey, {
     iss: ISSUER, aud: AUDIENCE, sub: 'user-alice', exp: NOW_SEC + 600

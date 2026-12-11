@@ -41,6 +41,7 @@ All private routes enforce:
    - **Name:** `Spellbook Private Decks API`
    - **Identifier (Audience):** `https://spellbook-ag4.pages.dev/api`
    - **Signing Algorithm:** `RS256`
+   - Enable **Allow Offline Access** so the public SPA can request the `offline_access` scope and receive rotating refresh tokens.
 4. Verify your tenant's public JWKS document is reachable at:
    `https://<your-tenant-domain>/.well-known/jwks.json`
 

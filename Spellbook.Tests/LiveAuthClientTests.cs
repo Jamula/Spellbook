@@ -31,6 +31,15 @@ public sealed class LiveAuthClientTests
             "openid profile",
             audience: audience);
 
+    private static OidcClientConfiguration CreateRefreshConfig() =>
+        OidcClientConfiguration.Create(
+            Authority,
+            ClientId,
+            "https://spellbook-ag4.pages.dev/authentication/login-callback",
+            "https://spellbook-ag4.pages.dev/settings",
+            "openid profile offline_access",
+            audience: Audience);
+
     private static string BuildJwt(object payload, object? header = null)
     {
         var headerJson = JsonSerializer.Serialize(header ?? new { alg = "RS256", typ = "JWT", kid = "k1" });
@@ -67,7 +76,8 @@ public sealed class LiveAuthClientTests
         string accessIssuer = Issuer,
         string idIssuer = Issuer,
         string? idSubject = null,
-        string? tokenType = "Bearer")
+        string? tokenType = "Bearer",
+        string? refreshToken = "refresh-token-1")
     {
         var accessToken = BuildJwt(new
         {
@@ -98,6 +108,36 @@ public sealed class LiveAuthClientTests
         };
         if (tokenType is not null)
             body["token_type"] = tokenType;
+        if (refreshToken is not null)
+            body["refresh_token"] = refreshToken;
+        return JsonSerializer.Serialize(body);
+    }
+
+    private static string CreateRefreshTokenResponseJson(
+        DateTimeOffset now,
+        string subject = "auth0|alice",
+        string issuer = Issuer,
+        object? accessAudience = null,
+        string? tokenType = "Bearer",
+        string? refreshToken = "refresh-token-2",
+        int expiresIn = 1800,
+        int accessExpOffsetSeconds = 3600)
+    {
+        var body = new Dictionary<string, object?>
+        {
+            ["access_token"] = BuildJwt(new
+            {
+                iss = issuer,
+                sub = subject,
+                aud = accessAudience ?? Audience,
+                exp = now.AddSeconds(accessExpOffsetSeconds).ToUnixTimeSeconds()
+            }),
+            ["expires_in"] = expiresIn
+        };
+        if (tokenType is not null)
+            body["token_type"] = tokenType;
+        if (refreshToken is not null)
+            body["refresh_token"] = refreshToken;
         return JsonSerializer.Serialize(body);
     }
 
@@ -119,15 +159,17 @@ public sealed class LiveAuthClientTests
         TestChecks.AreEqual(Authority, parsed.OidcConfiguration.Authority);
         TestChecks.AreEqual(ClientId, parsed.OidcConfiguration.ClientId);
         TestChecks.AreEqual(Audience, parsed.OidcConfiguration.Audience);
+        TestChecks.AreEqual("openid profile offline_access", parsed.OidcConfiguration.Scope);
+        TestChecks.IsTrue(parsed.OidcConfiguration.UsesRefreshTokens);
         TestChecks.AreEqual("https://spellbook-ag4.pages.dev/authentication/login-callback", parsed.OidcConfiguration.RedirectUri.AbsoluteUri);
         TestChecks.AreEqual("https://spellbook-ag4.pages.dev/settings", parsed.OidcConfiguration.PostLogoutRedirectUri.AbsoluteUri);
 
-        var authOnly = AuthConfigClient.ParseConfig(
+        var missingAudience = AuthConfigClient.ParseConfig(
             """{"enabled":true,"authority":"https://spellbook-test.us.auth0.com","clientId":"cid","audience":null,"storageEnabled":false}""",
             AppOrigin);
-        TestChecks.IsTrue(authOnly.Enabled);
-        TestChecks.IsFalse(authOnly.StorageEnabled);
-        TestChecks.IsNull(authOnly.OidcConfiguration!.Audience);
+        TestChecks.IsFalse(missingAudience.Enabled);
+        TestChecks.IsFalse(missingAudience.StorageEnabled);
+        TestChecks.IsNull(missingAudience.OidcConfiguration);
 
         foreach (var badJson in new string?[]
         {
@@ -320,6 +362,167 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public async Task OidcTokenClientRotatesRefreshTokensAndRejectsChangedIdentityOrReuse()
+    {
+        var config = CreateRefreshConfig();
+        var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+        string? capturedForm = null;
+        var client = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (req, ct) =>
+            {
+                capturedForm = await req.Content!.ReadAsStringAsync(ct);
+                return CreateResponse(HttpStatusCode.OK, CreateRefreshTokenResponseJson(BaseTime));
+            })),
+            new FixedTimeProvider(BaseTime));
+
+        var refreshed = await client.RefreshTokenAsync(config, "refresh-token-1", identity);
+        TestChecks.IsTrue(refreshed.Succeeded);
+        Assert.IsNotNull(refreshed.AccessToken);
+        Assert.IsNotNull(refreshed.RefreshToken);
+        TestChecks.AreEqual("refresh-token-2", refreshed.RefreshToken);
+        TestChecks.AreEqual(identity, refreshed.Identity);
+        TestChecks.Contains("grant_type=refresh_token", capturedForm!);
+        TestChecks.Contains("client_id=spellbook_public_spa_client_id", capturedForm!);
+        TestChecks.Contains("refresh_token=refresh-token-1", capturedForm!);
+        TestChecks.DoesNotContain("client_secret", capturedForm!);
+        TestChecks.DoesNotContain(refreshed.AccessToken, refreshed.ToString());
+        TestChecks.DoesNotContain(refreshed.RefreshToken, refreshed.ToString());
+
+        var invalidResponses = new (string Json, string Error)[]
+        {
+            (CreateRefreshTokenResponseJson(BaseTime, refreshToken: null), "missing_tokens"),
+            (CreateRefreshTokenResponseJson(BaseTime, tokenType: null), "invalid_token_type"),
+            (CreateRefreshTokenResponseJson(BaseTime, tokenType: "DPoP"), "invalid_token_type"),
+            (CreateRefreshTokenResponseJson(BaseTime, subject: "auth0|bob"), "subject_mismatch"),
+            (CreateRefreshTokenResponseJson(BaseTime, issuer: "https://evil.example/"), "invalid_issuer"),
+            (CreateRefreshTokenResponseJson(BaseTime, accessAudience: "https://other-api.example"), "invalid_audience"),
+            (CreateRefreshTokenResponseJson(BaseTime, accessExpOffsetSeconds: -1), "expired_token")
+        };
+        foreach (var (json, expectedError) in invalidResponses)
+        {
+            var rejected = OidcTokenClient.ParseAndValidateRefreshTokenResponse(
+                json,
+                config,
+                identity,
+                BaseTime);
+            TestChecks.IsFalse(rejected.Succeeded);
+            TestChecks.AreEqual(expectedError, rejected.ErrorCode);
+        }
+
+        var reuseClient = new OidcTokenClient(
+            new HttpClient(new StubHandler((_, _) =>
+                Task.FromResult(CreateResponse(HttpStatusCode.BadRequest, """{"error":"invalid_grant"}""")))),
+            new FixedTimeProvider(BaseTime));
+        var reused = await reuseClient.RefreshTokenAsync(config, "already-used-token", identity);
+        TestChecks.IsFalse(reused.Succeeded);
+        TestChecks.AreEqual("invalid_grant", reused.ErrorCode);
+        TestChecks.Contains("reused", reused.ErrorMessage!);
+    }
+
+    [TestMethod]
+    public async Task AccountSessionBoundaryRotatesRefreshTokenAndFailsClosedOnReuse()
+    {
+        var config = CreateRefreshConfig();
+        var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+        var clock = new FakeTimeProvider(BaseTime);
+        var capturedForms = new List<string>();
+        var calls = 0;
+        var requestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseResponse = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refreshApplied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (req, ct) =>
+            {
+                capturedForms.Add(await req.Content!.ReadAsStringAsync(ct));
+                calls++;
+                if (calls == 1)
+                {
+                    requestStarted.TrySetResult();
+                    return await releaseResponse.Task;
+                }
+
+                return CreateResponse(HttpStatusCode.BadRequest, """{"error":"invalid_grant"}""");
+            })),
+            clock);
+        var cleared = 0;
+        var boundary = new AccountSessionBoundary(
+            config,
+            clock,
+            () => cleared++,
+            tokenClient: tokenClient);
+        boundary.CompleteSignIn(
+            identity,
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-1",
+            refreshToken: "refresh-token-1");
+
+        boundary.SessionChanged += () =>
+        {
+            if (boundary.GetSession().Status == AccountSessionStatus.Authenticated &&
+                boundary.GetAccessToken() != "access-token-1")
+                refreshApplied.TrySetResult();
+        };
+        clock.Advance(TimeSpan.FromMinutes(9));
+        await requestStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        releaseResponse.TrySetResult(CreateResponse(
+            HttpStatusCode.OK,
+            CreateRefreshTokenResponseJson(clock.GetUtcNow())));
+        await refreshApplied.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        TestChecks.AreEqual(AccountSessionStatus.Authenticated, boundary.GetSession().Status);
+        Assert.IsNotNull(boundary.GetAccessToken());
+        TestChecks.AreNotEqual("access-token-1", boundary.GetAccessToken());
+        TestChecks.Contains("refresh_token=refresh-token-1", capturedForms[0]);
+
+        TestChecks.IsFalse(await boundary.RefreshSessionAsync());
+        TestChecks.AreEqual(AccountSessionStatus.Expired, boundary.GetSession().Status);
+        TestChecks.IsNull(boundary.GetAccessToken());
+        TestChecks.AreEqual(1, cleared);
+        TestChecks.Contains("refresh_token=refresh-token-2", capturedForms[1]);
+        TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner());
+    }
+
+    [TestMethod]
+    public async Task LateRefreshResponseCannotResurrectAnExpiredSession()
+    {
+        var config = CreateRefreshConfig();
+        var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+        var clock = new FakeTimeProvider(BaseTime);
+        var requestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseResponse = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (_, _) =>
+            {
+                requestStarted.TrySetResult();
+                return await releaseResponse.Task;
+            })),
+            clock);
+        var cleared = 0;
+        var boundary = new AccountSessionBoundary(
+            config,
+            clock,
+            () => cleared++,
+            tokenClient: tokenClient);
+        boundary.CompleteSignIn(
+            identity,
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-1",
+            refreshToken: "refresh-token-1");
+
+        var pendingRefresh = boundary.RefreshSessionAsync();
+        await requestStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        clock.Advance(TimeSpan.FromMinutes(11));
+        TestChecks.AreEqual(AccountSessionStatus.Expired, boundary.GetSession().Status);
+        releaseResponse.TrySetResult(CreateResponse(
+            HttpStatusCode.OK,
+            CreateRefreshTokenResponseJson(clock.GetUtcNow())));
+
+        TestChecks.IsFalse(await pendingRefresh);
+        TestChecks.AreEqual(AccountSessionStatus.Expired, boundary.GetSession().Status);
+        TestChecks.IsNull(boundary.GetAccessToken());
+        TestChecks.AreEqual(1, cleared);
+    }
+
+    [TestMethod]
     public void OidcTokenClientRejectsMalformedMismatchedAndExpiredTokenResponses()
     {
         var config = CreateConfig();
@@ -363,11 +566,20 @@ public sealed class LiveAuthClientTests
         var noExpiresIn = JsonSerializer.Serialize(new
         {
             access_token = BuildJwt(new { iss = Issuer, sub = "auth0|1", aud = Audience, exp = BaseTime.AddMinutes(20).ToUnixTimeSeconds() }),
-            id_token = BuildJwt(new { iss = Issuer, sub = "auth0|1", aud = ClientId, nonce, exp = BaseTime.AddMinutes(30).ToUnixTimeSeconds() })
+            id_token = BuildJwt(new { iss = Issuer, sub = "auth0|1", aud = ClientId, nonce, exp = BaseTime.AddMinutes(30).ToUnixTimeSeconds() }),
+            token_type = "Bearer"
         });
         var noExpiresInResult = OidcTokenClient.ParseAndValidateTokenResponse(noExpiresIn, config, nonce, BaseTime);
         TestChecks.IsTrue(noExpiresInResult.Succeeded);
         TestChecks.AreEqual(BaseTime.AddMinutes(20), noExpiresInResult.ExpiresAtUtc);
+
+        var missingRequiredRefresh = OidcTokenClient.ParseAndValidateTokenResponse(
+            CreateValidTokenResponseJson(nonce, BaseTime, refreshToken: null),
+            CreateRefreshConfig(),
+            nonce,
+            BaseTime);
+        TestChecks.IsFalse(missingRequiredRefresh.Succeeded);
+        TestChecks.AreEqual("missing_refresh_token", missingRequiredRefresh.ErrorCode);
 
         // Negative validation cases.
         var badCases = new (string Json, string ExpectedError)[]
@@ -376,6 +588,7 @@ public sealed class LiveAuthClientTests
             ("[]", "invalid_response"),
             ("{bad", "invalid_response"),
             (CreateValidTokenResponseJson(nonce, BaseTime, tokenType: "DPoP"), "invalid_token_type"),
+            (CreateValidTokenResponseJson(nonce, BaseTime, tokenType: null), "invalid_token_type"),
             ("""{"access_token":"only-one"}""", "missing_tokens"),
             (CreateValidTokenResponseJson(nonce, BaseTime, expiresIn: 0), "invalid_expiry"),
             (CreateValidTokenResponseJson(nonce, BaseTime, expiresIn: 40 * 24 * 3600), "invalid_expiry"),
@@ -729,5 +942,79 @@ public sealed class LiveAuthClientTests
     private sealed class FixedTimeProvider(DateTimeOffset initialUtc) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => initialUtc;
+    }
+
+    private sealed class FakeTimeProvider(DateTimeOffset initialUtc) : TimeProvider
+    {
+        private DateTimeOffset currentUtc = initialUtc;
+        private readonly List<FakeTimer> timers = [];
+
+        public override DateTimeOffset GetUtcNow() => currentUtc;
+
+        public override ITimer CreateTimer(
+            TimerCallback callback,
+            object? state,
+            TimeSpan dueTime,
+            TimeSpan period)
+        {
+            var timer = new FakeTimer(this, callback, state, dueTime, period);
+            timers.Add(timer);
+            return timer;
+        }
+
+        public void Advance(TimeSpan delta)
+        {
+            currentUtc += delta;
+            foreach (var timer in timers.ToArray())
+                timer.FireIfDue(currentUtc);
+        }
+
+        private sealed class FakeTimer(
+            FakeTimeProvider provider,
+            TimerCallback callback,
+            object? state,
+            TimeSpan dueTime,
+            TimeSpan period) : ITimer
+        {
+            private DateTimeOffset? dueAt = dueTime == Timeout.InfiniteTimeSpan
+                ? null
+                : provider.GetUtcNow() + dueTime;
+            private TimeSpan repeatPeriod = period;
+            private bool disposed;
+
+            public bool Change(TimeSpan newDueTime, TimeSpan newPeriod)
+            {
+                if (disposed)
+                    return false;
+                dueAt = newDueTime == Timeout.InfiniteTimeSpan
+                    ? null
+                    : provider.GetUtcNow() + newDueTime;
+                repeatPeriod = newPeriod;
+                return true;
+            }
+
+            public void FireIfDue(DateTimeOffset now)
+            {
+                if (disposed || dueAt is not { } target || target > now)
+                    return;
+
+                dueAt = repeatPeriod == Timeout.InfiniteTimeSpan || repeatPeriod <= TimeSpan.Zero
+                    ? null
+                    : now + repeatPeriod;
+                callback(state);
+            }
+
+            public void Dispose()
+            {
+                disposed = true;
+                dueAt = null;
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
     }
 }

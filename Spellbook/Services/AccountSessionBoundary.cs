@@ -13,10 +13,13 @@ public sealed class AccountSessionBoundary
     private readonly TimeProvider timeProvider;
     private readonly Action? onPrivateStateCleared;
     private readonly IPkceAuthRequestStore? transactionStore;
+    private readonly OidcTokenClient? tokenClient;
+    private readonly SemaphoreSlim refreshGate = new(1, 1);
 
     private AuthSessionState state = new(AccountSessionStatus.Guest, null, null, GuestDefaultMessage);
     private PkceAuthRequest? pendingRequest;
     private string? accessToken;
+    private string? refreshToken;
     private ITimer? expiryTimer;
     private bool pendingPrivateCleanup;
     private bool pendingTransactionCleanup;
@@ -27,13 +30,15 @@ public sealed class AccountSessionBoundary
         TimeProvider? timeProvider = null,
         Action? onPrivateStateCleared = null,
         IPkceAuthRequestStore? transactionStore = null,
-        bool storageEnabled = false)
+        bool storageEnabled = false,
+        OidcTokenClient? tokenClient = null)
     {
         this.configuration = configuration;
         IsStorageEnabled = configuration is not null && storageEnabled;
         this.timeProvider = timeProvider ?? TimeProvider.System;
         this.onPrivateStateCleared = onPrivateStateCleared;
         this.transactionStore = transactionStore;
+        this.tokenClient = tokenClient;
     }
 
     public event Action? SessionChanged;
@@ -66,7 +71,9 @@ public sealed class AccountSessionBoundary
             if (transactionStore is not null)
                 pendingTransactionCleanup = true;
             StopExpiryTimer();
-            if (state.Status == AccountSessionStatus.Authenticated || accessToken is not null)
+            if (state.Status == AccountSessionStatus.Authenticated ||
+                accessToken is not null ||
+                refreshToken is not null)
             {
                 state = new AuthSessionState(
                     AccountSessionStatus.Guest,
@@ -182,7 +189,8 @@ public sealed class AccountSessionBoundary
         AccountIdentity identity,
         DateTimeOffset expiresAtUtc,
         long? signInAttemptGeneration = null,
-        string? accessToken = null)
+        string? accessToken = null,
+        string? refreshToken = null)
     {
         ArgumentNullException.ThrowIfNull(identity);
         GetSession();
@@ -212,14 +220,73 @@ public sealed class AccountSessionBoundary
         sessionGeneration++;
         pendingRequest = null;
         this.accessToken = string.IsNullOrWhiteSpace(accessToken) ? null : accessToken.Trim();
+        this.refreshToken = string.IsNullOrWhiteSpace(refreshToken) ? null : refreshToken;
         state = new AuthSessionState(
             AccountSessionStatus.Authenticated,
             identity,
             expiresAtUtc,
             $"Signed in as {identity.PublicLabel}.");
-        ScheduleExpiry(expiresAtUtc - now);
+        ScheduleSessionTimer(expiresAtUtc);
         NotifySessionChanged();
         return state;
+    }
+
+    public async Task<bool> RefreshSessionAsync(CancellationToken cancellationToken = default)
+    {
+        await refreshGate.WaitAsync(cancellationToken);
+        try
+        {
+            var current = GetSession();
+            var currentConfig = configuration;
+            var currentRefreshToken = refreshToken;
+            if (tokenClient is null ||
+                currentConfig is not { } ||
+                !currentConfig.UsesRefreshTokens ||
+                current.Status != AccountSessionStatus.Authenticated ||
+                current.Identity is null ||
+                string.IsNullOrWhiteSpace(currentRefreshToken))
+            {
+                return false;
+            }
+
+            var expectedGeneration = sessionGeneration;
+            var refreshed = await tokenClient.RefreshTokenAsync(
+                currentConfig,
+                currentRefreshToken,
+                current.Identity,
+                cancellationToken);
+            if (expectedGeneration != sessionGeneration)
+                return false;
+
+            if (!refreshed.Succeeded ||
+                state.Status != AccountSessionStatus.Authenticated ||
+                state.Identity is null ||
+                !string.Equals(state.Identity.AccountKey, current.Identity.AccountKey, StringComparison.Ordinal) ||
+                refreshed.Identity is null ||
+                refreshed.AccessToken is null ||
+                refreshed.RefreshToken is null ||
+                refreshed.ExpiresAtUtc is null ||
+                !string.Equals(refreshed.Identity.AccountKey, current.Identity.AccountKey, StringComparison.Ordinal))
+            {
+                ExpireAfterRefreshFailure();
+                return false;
+            }
+
+            accessToken = refreshed.AccessToken;
+            refreshToken = refreshed.RefreshToken;
+            state = current with
+            {
+                ExpiresAtUtc = refreshed.ExpiresAtUtc,
+                Message = $"Signed in as {current.Identity.PublicLabel}."
+            };
+            ScheduleSessionTimer(refreshed.ExpiresAtUtc.Value);
+            NotifySessionChanged();
+            return true;
+        }
+        finally
+        {
+            refreshGate.Release();
+        }
     }
 
     public async ValueTask<string> SignOutAsync(
@@ -289,14 +356,49 @@ public sealed class AccountSessionBoundary
         return owner;
     }
 
-    private void ScheduleExpiry(TimeSpan delay)
+    private void ScheduleSessionTimer(DateTimeOffset expiresAtUtc)
     {
         StopExpiryTimer();
+        var remaining = expiresAtUtc - timeProvider.GetUtcNow();
+        if (remaining <= TimeSpan.Zero)
+        {
+            ExpireIfDue();
+            return;
+        }
+
+        var delay = remaining;
+        if (tokenClient is not null &&
+            configuration?.UsesRefreshTokens == true &&
+            refreshToken is not null)
+        {
+            var leadTicks = Math.Min(TimeSpan.FromMinutes(1).Ticks, Math.Max(1, remaining.Ticks / 10));
+            delay = TimeSpan.FromTicks(Math.Max(0, remaining.Ticks - leadTicks));
+        }
+
         expiryTimer = timeProvider.CreateTimer(
-            static boundary => ((AccountSessionBoundary)boundary!).ExpireIfDue(),
+            static boundary => ((AccountSessionBoundary)boundary!).HandleSessionTimer(),
             this,
             delay,
             Timeout.InfiniteTimeSpan);
+    }
+
+    private void HandleSessionTimer()
+    {
+        ExpireIfDue();
+        if (state.Status != AccountSessionStatus.Authenticated)
+            return;
+
+        _ = RefreshSessionAsync();
+    }
+
+    private void ExpireAfterRefreshFailure()
+    {
+        sessionGeneration++;
+        pendingRequest = null;
+        StopExpiryTimer();
+        state = new AuthSessionState(AccountSessionStatus.Expired, null, null, ExpiredMessage);
+        TryClearPrivateState();
+        NotifySessionChanged();
     }
 
     private void ExpireIfDue()
@@ -305,6 +407,7 @@ public sealed class AccountSessionBoundary
             state.IsAuthenticatedAt(timeProvider.GetUtcNow()))
             return;
 
+        sessionGeneration++;
         pendingRequest = null;
         StopExpiryTimer();
         state = new AuthSessionState(AccountSessionStatus.Expired, null, null, ExpiredMessage);
@@ -315,6 +418,7 @@ public sealed class AccountSessionBoundary
     private bool TryClearPrivateState()
     {
         accessToken = null;
+        refreshToken = null;
         pendingPrivateCleanup = true;
         try
         {

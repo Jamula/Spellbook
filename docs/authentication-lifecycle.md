@@ -51,6 +51,7 @@ Evaluated on 2026-12-05 against official provider documentation for compatibilit
   - Owner key is `SHA-256(exactIssuer + "\n" + exactSubject)` — derived strictly from verified `(issuer, subject)` without identity-claim normalization, never email or client-supplied user ID.
   - Expiry is scheduled at `ExpiresAtUtc`; the transition notifies Settings, clears private in-memory state, and fails closed (`UnauthorizedAccessException`) without touching guest decks. Failed cleanup revokes the session and blocks a new sign-in until cleanup succeeds.
   - Switching from User A to User B clears User A's private state before User B's session activates.
+  - Runtime sign-in requests `offline_access`; the client keeps Auth0 rotating refresh tokens only in memory, replaces them after every refresh, and immediately expires/clears the session when reuse or another refresh failure is reported.
   - Sign-out clears session, tab-scoped pending PKCE state, and private cache while leaving local guest decks untouched.
   - `AccountControls.razor` in Settings surfaces honest guest/unconfigured status today (disabled Sign in button, zero JS calls) and supports authenticated/expired recovery UI when a provider is configured.
 
@@ -82,7 +83,7 @@ Evaluated on 2026-12-05 against official provider documentation for compatibilit
 ### Lifecycle Flows
 1. **Guest / Local-Only (Default):** Full deck editing, card search, scanner, and lossless JSON export/import work without an account. Backup filenames use `local`.
 2. **Sign-In (Future, after provider approval):** User clicks Sign in -> PKCE S256 redirect to approved OIDC issuer -> callback validates single-use `state` and `code` -> session activates -> safe return navigation. Local decks remain untouched until explicit user consent in the #30 migration flow.
-3. **Session Expiry & iPhone Safari Recovery:** When a session expires (or Safari ITP clears third-party state), private cached state is cleared immediately, private API calls fail closed with HTTP 401, local guest decks remain usable, and Settings prompts clean re-authentication.
+3. **Session Expiry & iPhone Safari Recovery:** When a rotating refresh grant is available, the client renews the access token shortly before expiry and retains only the latest refresh token in memory. When the session expires, refresh reuse is detected, or Safari clears in-memory third-party state, private cached state is cleared immediately, private API calls fail closed, local guest decks remain usable, and Settings prompts clean re-authentication.
 4. **Sign-Out & Account Switching:** Clears active session, pending PKCE state, and private cached state so User B never sees User A's cached data; local guest decks are preserved.
 5. **Data Export:** Users can export lossless JSON backups at any time in Settings (using sanitized handle while signed in, `local` as guest).
 6. **Account Deletion (paired with #30):** Explicit user confirmation deletes all server-side decks and account profile records owned by `ownerId`, revokes/ends the active session, and leaves local browser decks intact unless the user separately chooses to clear local browser data.

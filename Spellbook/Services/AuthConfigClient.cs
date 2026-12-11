@@ -83,14 +83,10 @@ public sealed class AuthConfigClient
                 clientIdElement.ValueKind != JsonValueKind.String)
                 return RuntimeAuthConfig.Disabled;
 
-            string? audience = null;
-            if (root.TryGetProperty("audience", out var audienceElement) &&
-                audienceElement.ValueKind != JsonValueKind.Null)
-            {
-                if (audienceElement.ValueKind != JsonValueKind.String)
-                    return RuntimeAuthConfig.Disabled;
-                audience = audienceElement.GetString();
-            }
+            if (!root.TryGetProperty("audience", out var audienceElement) ||
+                audienceElement.ValueKind != JsonValueKind.String)
+                return RuntimeAuthConfig.Disabled;
+            var audience = audienceElement.GetString();
 
             var storageEnabled = root.TryGetProperty("storageEnabled", out var storageElement) &&
                 storageElement.ValueKind == JsonValueKind.True;
@@ -101,7 +97,7 @@ public sealed class AuthConfigClient
                 clientIdElement.GetString()!,
                 $"{origin}/authentication/login-callback",
                 $"{origin}/settings",
-                scope: "openid profile",
+                scope: "openid profile offline_access",
                 audience: audience);
 
             return new RuntimeAuthConfig(true, storageEnabled, oidc);
