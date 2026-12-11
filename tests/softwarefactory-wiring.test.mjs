@@ -47,7 +47,7 @@ const workflowSteps = job => {
     name: job.body.slice(start.index, start.index + start[0].length)
       .match(/^      - name:\s*(.+?)\s*$/)?.[1] ?? null,
     body: job.body.slice(
-      start.index + start[0].length,
+      start.index,
       starts[index + 1]?.index ?? job.body.length
     )
   }));
@@ -78,6 +78,24 @@ const indentedBlock = (body, key, indent) => {
     break;
   }
   return lines.slice(start + 1, end).join('\n');
+};
+
+const assertCheckoutCredentialsDisabled = (step, path) => {
+  if (!isCheckoutStep(step.body)) return false;
+  const withBlock = indentedBlock(step.body, 'with', 8);
+  assert.ok(
+    withBlock,
+    `${path} checkout step "${step.name ?? 'unnamed'}" must define with inputs`
+  );
+  const persistCredentials = withBlock.match(
+    /^          persist-credentials:\s*(true|false)\s*(?:#.*)?$/m
+  )?.[1];
+  assert.equal(
+    persistCredentials,
+    'false',
+    `${path} checkout step "${step.name ?? 'unnamed'}" must disable with.persist-credentials`
+  );
+  return true;
 };
 
 const jobWithValue = (job, key) => {
@@ -158,6 +176,27 @@ test('checkout detection handles named and unnamed steps', () => {
     true
   );
   assert.equal(isCheckoutStep("- uses: 'actions/setup-node@0123456789abcdef'"), false);
+});
+
+test('workflow parsing feeds unnamed checkout steps to the credential guard', () => {
+  const job = {
+    id: 'validate',
+    body: `    steps:
+      - uses: actions/checkout@0123456789abcdef
+        with:
+          persist-credentials: false
+`
+  };
+  const steps = workflowSteps(job);
+  assert.equal(steps.length, 1);
+  assert.equal(steps[0].name, null);
+  assert.equal(assertCheckoutCredentialsDisabled(steps[0], 'fixture.yml'), true);
+
+  const unsafeJob = {...job, body: job.body.replace('persist-credentials: false', 'persist-credentials: true')};
+  assert.throws(
+    () => assertCheckoutCredentialsDisabled(workflowSteps(unsafeJob)[0], 'fixture.yml'),
+    /must disable with\.persist-credentials/
+  );
 });
 
 test('consumer policy keeps the requested safeguards for the selected configuration', () => {
@@ -451,21 +490,7 @@ test('read-only evaluators never execute consumer PR code with write permissions
     const jobs = workflowJobs(workflow);
     for (const job of jobs) {
       for (const step of workflowSteps(job)) {
-        if (isCheckoutStep(step.body)) {
-          const withBlock = indentedBlock(step.body, 'with', 8);
-          assert.ok(
-            withBlock,
-            `${path} checkout step "${step.name ?? 'unnamed'}" must define with inputs`
-          );
-          const persistCredentials = withBlock.match(
-            /^          persist-credentials:\s*(true|false)\s*(?:#.*)?$/m
-          )?.[1];
-          assert.equal(
-            persistCredentials,
-            'false',
-            `${path} checkout step "${step.name ?? 'unnamed'}" must disable with.persist-credentials`
-          );
-        }
+        assertCheckoutCredentialsDisabled(step, path);
       }
 
       if (usesReference(job.body, 4)?.startsWith(
