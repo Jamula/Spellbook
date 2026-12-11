@@ -27,7 +27,7 @@ const shadowReplayPath = '.github/workflows/softwarefactory-shadow-replay.yml';
 const workflowJobs = text => {
   const jobsText = text.split(/^jobs:\s*\n/m)[1];
   assert.ok(jobsText, 'Missing jobs section');
-  const starts = [...jobsText.matchAll(/^  ([\w-]+):\s*$/gm)];
+  const starts = [...jobsText.matchAll(/^  ([\w-]+):[ \t]*(?:#.*)?$/gm)];
   return starts.map((start, index) => {
     const body = jobsText.slice(
       start.index + start[0].length,
@@ -159,20 +159,27 @@ const stepRun = step => {
   return block.split('\n').map(line => line.slice(10)).join('\n');
 };
 
-const assertBlockingShellBehavior = (run, label) => {
+const assertBlockingShellBehavior = (run, label, shell = null) => {
+  if (shell !== null) {
+    assert.match(
+      shell,
+      /(?:^|\s)(?:-e|--errexit|-o\s+errexit)(?:\s|$)/,
+      `${label} shell must enable fail-fast behavior`
+    );
+  }
   assert.doesNotMatch(
     run,
-    /^[ \t]*set\s+\+e\b/m,
+    /(?:^|[;&|])[ \t]*set\s+\+e\b/m,
     `${label} cannot disable shell error propagation`
   );
   assert.doesNotMatch(
     run,
-    /^[ \t]*exit\s+0\b/m,
+    /(?:^|[;&|])[ \t]*exit\s+0\b/m,
     `${label} cannot convert a failed command into success`
   );
   assert.doesNotMatch(
     run,
-    /\|\|\s*(?:true|:)\s*(?:#.*)?$/m,
+    /\|\|\s*(?:true|:)\b/,
     `${label} cannot ignore command failures`
   );
 };
@@ -194,6 +201,33 @@ const assertWebKitStatusPropagation = (run, label) => {
     'exit "$status"',
     `${label} must propagate the captured status at the end`
   );
+};
+
+const assertNoWritePermissions = (workflow, path) => {
+  assert.doesNotMatch(
+    workflow,
+    /^[ \t]+[\w-]+:[ \t]*(?:write|["']write["'])[ \t]*(?:#.*)?$/m,
+    `${path} must not grant a write permission`
+  );
+};
+
+const scalarValue = (body, key, indent) => {
+  const match = body.match(
+    new RegExp(`^ {${indent}}${key}:[ \\t]*(?:["']([^"']+)["']|([^\\s#]+))`, 'm')
+  );
+  return match?.[1] ?? match?.[2] ?? null;
+};
+
+const effectiveStepShell = (workflow, job, step) => {
+  const stepShell = scalarValue(step.body, 'shell', 8);
+  if (stepShell !== null) return stepShell;
+  const jobDefaults = indentedBlock(job.body, 'defaults', 4);
+  const jobRun = jobDefaults === null ? null : indentedBlock(jobDefaults, 'run', 6);
+  const jobShell = jobRun === null ? null : scalarValue(jobRun, 'shell', 8);
+  if (jobShell !== null) return jobShell;
+  const workflowDefaults = indentedBlock(workflow, 'defaults', 0);
+  const workflowRun = workflowDefaults === null ? null : indentedBlock(workflowDefaults, 'run', 2);
+  return workflowRun === null ? null : scalarValue(workflowRun, 'shell', 4);
 };
 
 test('checkout detection handles named and unnamed steps', () => {
@@ -236,6 +270,30 @@ test('workflow parsing feeds unnamed checkout steps to the credential guard', ()
   );
 });
 
+test('job headers with inline comments remain subject to checkout safety', () => {
+  const workflow = `jobs:
+  validate-policy: # proposed tree
+    steps:
+      - uses: actions/checkout@0123456789abcdef
+        with:
+          persist-credentials: true
+`;
+  const [job] = workflowJobs(workflow);
+  assert.equal(job.id, 'validate-policy');
+  assert.throws(
+    () => assertCheckoutCredentialsDisabled(workflowSteps(job)[0], 'fixture.yml'),
+    /must disable with\.persist-credentials/
+  );
+});
+
+test('read-only permission guard rejects quoted job-level writes', () => {
+  assert.doesNotThrow(() => assertNoWritePermissions('permissions:\n  contents: read\n', 'fixture.yml'));
+  assert.throws(
+    () => assertNoWritePermissions('jobs:\n  validate:\n    permissions:\n      contents: "write"\n', 'fixture.yml'),
+    /must not grant a write permission/
+  );
+});
+
 test('blocking shell assertions reject commands that mask failures', () => {
   const requiredCommand = 'node --test tests/media-video.test.mjs';
   assert.throws(
@@ -245,6 +303,25 @@ test('blocking shell assertions reject commands that mask failures', () => {
   assert.throws(
     () => assertBlockingShellBehavior(`${requiredCommand} || true`, 'fixture step'),
     /ignore command failures/
+  );
+  assert.throws(
+    () => assertBlockingShellBehavior(`echo setup; set +e\n${requiredCommand}\necho done`, 'fixture step'),
+    /disable shell error propagation/
+  );
+  assert.throws(
+    () => assertBlockingShellBehavior(`${requiredCommand}; exit 0\necho done`, 'fixture step'),
+    /convert a failed command into success/
+  );
+  assert.throws(
+    () => assertBlockingShellBehavior(`${requiredCommand} || true; echo done`, 'fixture step'),
+    /ignore command failures/
+  );
+  assert.throws(
+    () => assertBlockingShellBehavior(`${requiredCommand}\necho done`, 'fixture step', 'bash {0}'),
+    /shell must enable fail-fast behavior/
+  );
+  assert.doesNotThrow(
+    () => assertBlockingShellBehavior(`${requiredCommand}\necho done`, 'fixture step', 'bash -e {0}')
   );
 
   const webKitRun = `python3 -m http.server 4173 &
@@ -483,7 +560,11 @@ test('consumer workflow gates remain non-weakening', () => {
       if (expectedStep.preservesStatus) {
         assertWebKitStatusPropagation(run, `${expected.id} step "${expectedStep.name}"`);
       } else {
-        assertBlockingShellBehavior(run, `${expected.id} step "${expectedStep.name}"`);
+        assertBlockingShellBehavior(
+          run,
+          `${expected.id} step "${expectedStep.name}"`,
+          effectiveStepShell(build, job, step)
+        );
       }
     }
   }
@@ -522,7 +603,11 @@ test('consumer workflow gates remain non-weakening', () => {
     finalCommand,
     'dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj --configuration Release -- coverage.cobertura.xml --require-branch'
   );
-  assertBlockingShellBehavior(run, 'coverage gate');
+  assertBlockingShellBehavior(
+    run,
+    'coverage gate',
+    effectiveStepShell(build, coverageJob, coverageGate)
+  );
 });
 
 test('read-only evaluators never execute consumer PR code with write permissions', () => {
@@ -533,7 +618,7 @@ test('read-only evaluators never execute consumer PR code with write permissions
   ]) {
     const workflow = read(path);
     assert.doesNotMatch(workflow, /pull_request_target/);
-    assert.doesNotMatch(workflow, /:\s*write\b/, `${path} must remain read-only`);
+    assertNoWritePermissions(workflow, path);
   }
 
   const automodePath = '.github/workflows/softwarefactory-automode.yml';
