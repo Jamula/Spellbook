@@ -97,7 +97,7 @@ const stepFieldIndent = step => {
 };
 
 const isCheckoutStep = step =>
-  /^[ \t]*(?:-[ \t]+)?uses:[ \t]*(?:actions\/checkout@[^\s"'#]+|["']actions\/checkout@[^"'\s]+["'])[ \t]*(?:#.*)?$/m.test(step);
+  /^[ \t]*(?:-[ \t]+)?uses:[ \t]*(?:actions\/checkout@[^\s"'#]+|["']actions\/checkout@[^"'\s]+["'])[ \t]*(?:#.*)?$/mi.test(step);
 
 const usesReference = (body, indent) => {
   const match = body.match(
@@ -166,10 +166,9 @@ const jobNeeds = job => {
 };
 
 const reusableCallerJob = (text, workflow) => {
+  const expected = `Jamula/SoftwareFactory/.github/workflows/${workflow}@`.toLowerCase();
   const matches = workflowJobs(text).filter(job =>
-    usesReference(job.body, 4)?.includes(
-      `Jamula/SoftwareFactory/.github/workflows/${workflow}@`
-    )
+    usesReference(job.body, 4)?.toLowerCase().includes(expected)
   );
   assert.equal(matches.length, 1, `${workflow} must be called by exactly one job`);
   return matches[0];
@@ -206,12 +205,18 @@ const stepRun = step => {
   const header = step.body.match(
     new RegExp(`^ {${fieldIndent}}run:[ \\t]+([|>])[^\\n]*$`, 'm')
   )?.[1];
-  assert.equal(header, '|', `Step "${step.name}" must use a literal run scalar`);
+  assert.ok(['|', '>'].includes(header), `Step "${step.name}" must define a supported run scalar`);
   const block = indentedBlock(step.body, 'run', fieldIndent, true);
   assert.ok(block !== null, `Step "${step.name}" must define a run command`);
-  return block.split('\n').map(line =>
+  const lines = block.split('\n').map(line =>
     line.trim() === '' ? '' : line.slice(fieldIndent + 2)
-  ).join('\n');
+  );
+  if (header === '|') return lines.join('\n');
+  return lines.reduce((folded, line, index) => {
+    if (index === 0) return line;
+    if (line === '' || folded.endsWith('\n')) return `${folded}\n${line}`;
+    return `${folded} ${line}`;
+  }, '');
 };
 
 const pwaMetadataChecks = [
@@ -247,13 +252,23 @@ const assertBlockingShellBehavior = (run, label, shell = null) => {
   );
   assert.doesNotMatch(
     run,
+    /(?:^|[;&|])[ \t]*set\s+\+(?:[A-Za-z]*e[A-Za-z]*|o\s+errexit)\b/m,
+    `${label} cannot disable errexit`
+  );
+  assert.doesNotMatch(
+    run,
     /(?:^|[;&|}]|\bthen\b|\bdo\b)[ \t]*exit\s+0\b/m,
     `${label} cannot convert a failed command into success`
   );
   assert.doesNotMatch(
     run,
-    /\|\|\s*(?:true|:)(?=[ \t;|&)}]|$)/m,
+    /\|\|/,
     `${label} cannot ignore command failures`
+  );
+  assert.doesNotMatch(
+    run,
+    /(?:^|[;&])[ \t]*(?:if|elif)\b|\bthen\b/m,
+    `${label} cannot place required validation inside a conditional`
   );
   assertNoStatusOverrideTraps(run, label);
 };
@@ -272,6 +287,26 @@ const assertWebKitStatusPropagation = (run, label) => {
   )]
     .map(match => match[1]);
   assert.deepEqual(statusAssignments, ['$?'], `${label} must capture status exactly once`);
+  assert.doesNotMatch(
+    run,
+    /\b(?:export|declare|readonly|local|typeset|let)\b[^\n;&|]*\bstatus\s*=/,
+    `${label} cannot write status through a declaration`
+  );
+  assert.doesNotMatch(
+    run,
+    /\bread\b[^\n;&|]*\bstatus\b/,
+    `${label} cannot write status through read`
+  );
+  assert.doesNotMatch(
+    run,
+    /\$\{[ \t]*status[ \t]*:?=/,
+    `${label} cannot assign status through parameter expansion`
+  );
+  assert.doesNotMatch(
+    run,
+    /(?:\bstatus[ \t]*\+\+|\+\+[ \t]*status\b|\bstatus[ \t]*--|--[ \t]*status\b)/,
+    `${label} cannot increment or decrement status`
+  );
   assert.match(
     run,
     /^node\s+--test\s+['"]?tests\/browser\/webkit-smoke\.test\.mjs['"]?[^\n]*\n[ \t]*status\s*=\s*\$\?\s*$/m,
@@ -333,6 +368,7 @@ const effectiveStepShell = (workflow, job, step) => {
 
 test('checkout detection handles named and unnamed steps', () => {
   assert.equal(isCheckoutStep('- uses: actions/checkout@0123456789abcdef'), true);
+  assert.equal(isCheckoutStep('- uses: Actions/Checkout@0123456789abcdef'), true);
   assert.equal(isCheckoutStep("- uses: 'actions/checkout@0123456789abcdef'"), true);
   assert.equal(isCheckoutStep('- uses: "actions/checkout@0123456789abcdef"'), true);
   assert.equal(
@@ -390,6 +426,17 @@ test('workflow parsing accepts quoted job IDs and indentless steps', () => {
     () => assertCheckoutCredentialsDisabled({...step, body: unsafe}, 'fixture.yml'),
     /must disable with\.persist-credentials/
   );
+
+  const mixedCaseCaller = `jobs:
+  evaluate:
+    uses: Jamula/softwarefactory/.github/workflows/reusable-automode-enqueue.yml@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    with:
+      enabled: true
+`;
+  assert.equal(
+    reusableCallerJob(mixedCaseCaller, 'reusable-automode-enqueue.yml').id,
+    'evaluate'
+  );
 });
 
 test('job headers with inline comments remain subject to checkout safety', () => {
@@ -443,6 +490,14 @@ test('blocking shell assertions reject commands that mask failures', () => {
   assert.throws(
     () => assertBlockingShellBehavior(`echo setup; set +e\n${requiredCommand}\necho done`, 'fixture step'),
     /disable shell error propagation/
+  );
+  assert.throws(
+    () => assertBlockingShellBehavior(`echo setup; set +eu\n${requiredCommand}\necho done`, 'fixture step'),
+    /disable errexit/
+  );
+  assert.throws(
+    () => assertBlockingShellBehavior(`echo setup; set +o errexit\n${requiredCommand}\necho done`, 'fixture step'),
+    /disable errexit/
   );
   assert.throws(
     () => assertBlockingShellBehavior(`${requiredCommand}; exit 0\necho done`, 'fixture step'),
@@ -505,6 +560,20 @@ exit "$status"`;
     ),
     /capture status exactly once/
   );
+  for (const mutation of [
+    'export status=0',
+    'declare status=0',
+    'let status=0',
+    'read -r status <<< 0'
+  ]) {
+    assert.throws(
+      () => assertWebKitStatusPropagation(
+        webKitRun.replace('exit "$status"', `${mutation}\nexit "$status"`),
+        'WebKit fixture step'
+      ),
+      /cannot write status/
+    );
+  }
   assert.throws(
     () => assertWebKitStatusPropagation(
       webKitRun.replace('exit "$status"', '[ "$status" -ne 0 ] && exit 0\nexit "$status"'),
@@ -551,7 +620,10 @@ test('step run extraction preserves blank lines and rejects folded scalars', () 
           node --test tests/media-video.test.mjs
 `
   };
-  assert.throws(() => stepRun(folded), /must use a literal run scalar/);
+  assert.equal(
+    stepRun(folded),
+    'echo setup node --test tests/media-video.test.mjs\n'
+  );
 });
 
 test('PWA metadata assertions must be executable', () => {
@@ -653,7 +725,10 @@ test('all factory callers use one immutable matching pin and valid independent e
     const text = read(path);
     const job = reusableCallerJob(text, workflow);
     const use = usesReference(job.body, 4)?.match(
-      new RegExp(`^Jamula/SoftwareFactory/\\.github/workflows/${workflow.replace('.', '\\.')}@([0-9a-f]{40})$`)
+      new RegExp(
+        `^Jamula/SoftwareFactory/\\.github/workflows/${workflow.replace('.', '\\.')}@([0-9a-f]{40})$`,
+        'i'
+      )
     );
     const ref = jobWithValue(job, 'factory_ref');
     assert.ok(use && ref, `${path} must pin the reusable workflow and factory_ref`);
@@ -736,6 +811,7 @@ test('consumer workflow gates remain non-weakening', () => {
         {
           name: 'Run iPhone WebKit smoke against published static output',
           command: /^node\s+--test\s+['"]?tests\/browser\/webkit-smoke\.test\.mjs['"]?(?:\s+>+\s*[\w.-]+(?:\s+2>&1)?)?\s*$/m,
+          multiline: true,
           preservesStatus: true
         }
       ]
@@ -747,6 +823,7 @@ test('consumer workflow gates remain non-weakening', () => {
         {
           name: 'Verify iPhone PWA metadata',
           command: /^python3\s+-\s*<<\s*['"]?PY['"]?\s*$/m,
+          multiline: true,
           contents: pwaMetadataChecks
         },
         {
@@ -769,11 +846,13 @@ test('consumer workflow gates remain non-weakening', () => {
         },
         {
           name: 'Verify packaged release integrity and Pages Functions bundle',
-          command: /^python3\s+['"]?\.github\/release-tools\/release\.py['"]?\s+verify\s+['"]?release-bundle\/spellbook-site\.zip['"]?\s+['"]?\$COMMIT['"]?\s+--require-functions\s+--destination\s+['"]?release-site['"]?\s*$/m
+          command: /^python3\s+['"]?\.github\/release-tools\/release\.py['"]?\s+verify\s+['"]?release-bundle\/spellbook-site\.zip['"]?\s+['"]?\$COMMIT['"]?\s+--require-functions\s+--destination\s+['"]?release-site['"]?\s*$/m,
+          multiline: true
         },
         {
           name: 'Verify Wrangler compiles packaged Pages Functions',
-          command: /^[ \t]*['"]?\.?\.?\/\.github\/release-tools\/node_modules\/\.bin\/wrangler['"]?\s+pages\s+functions\s+build\s+functions\s+\\?\s*$/m
+          command: /^[ \t]*['"]?\.?\.?\/\.github\/release-tools\/node_modules\/\.bin\/wrangler['"]?\s+pages\s+functions\s+build\s+functions\s+\\?\s*$/m,
+          multiline: true
         }
       ]
     }
@@ -811,6 +890,11 @@ test('consumer workflow gates remain non-weakening', () => {
         `${expected.id} step "${expectedStep.name}" failures must propagate`
       );
       const run = stepRun(step);
+      assert.equal(
+        expectedStep.multiline || run.trim().split('\n').length === 1,
+        true,
+        `${expected.id} step "${expectedStep.name}" must be one complete command unless explicitly multiline`
+      );
       assert.match(
         run,
         expectedStep.command,
@@ -876,6 +960,50 @@ test('consumer workflow gates remain non-weakening', () => {
     'coverage gate',
     effectiveStepShell(build, coverageJob, coverageGate)
   );
+
+  const coverageExecutionSteps = [
+    {
+      name: 'Test with Cobertura coverage',
+      command: /^dotnet test --project Spellbook\.Tests\/Spellbook\.Tests\.csproj --configuration Release --no-restore --results-directory coverage --coverage --coverage-output-format cobertura --coverage-output coverage\.cobertura\.xml --coverage-settings coverage\.runsettings --report-trx --report-trx-filename tests\.trx$/,
+      condition: null
+    },
+    {
+      name: 'Summarize test results and verify tests executed',
+      command: /^python3 \.github\/scripts\/check-test-results\.py coverage\/tests\.trx$/,
+      condition: "${{ !cancelled() && steps.tests.outcome != 'skipped' }}"
+    }
+  ];
+  for (const expectedStep of coverageExecutionSteps) {
+    const step = workflowSteps(coverageJob).find(candidate => candidate.name === expectedStep.name);
+    assert.ok(step, `Test coverage is missing required step: ${expectedStep.name}`);
+    const fieldIndent = stepFieldIndent(step);
+    assert.equal(
+      scalarValue(step.body, 'if', fieldIndent),
+      expectedStep.condition,
+      `${expectedStep.name} has an unexpected condition`
+    );
+    assert.equal(
+      scalarValue(step.body, 'continue-on-error', fieldIndent),
+      null,
+      `${expectedStep.name} failures must propagate`
+    );
+    const stepCommand = stepRun(step).trim();
+    assert.equal(
+      stepCommand.split('\n').length,
+      1,
+      `${expectedStep.name} must be one complete command`
+    );
+    assert.match(
+      stepCommand,
+      expectedStep.command,
+      `${expectedStep.name} must execute its intended command`
+    );
+    assertBlockingShellBehavior(
+      stepCommand,
+      expectedStep.name,
+      effectiveStepShell(build, coverageJob, step)
+    );
+  }
 });
 
 test('read-only evaluators never execute consumer PR code with write permissions', () => {
@@ -902,8 +1030,8 @@ test('read-only evaluators never execute consumer PR code with write permissions
         assertCheckoutCredentialsDisabled(step, path);
       }
 
-      if (usesReference(job.body, 4)?.startsWith(
-        'Jamula/SoftwareFactory/.github/workflows/'
+      if (usesReference(job.body, 4)?.toLowerCase().startsWith(
+        'jamula/softwarefactory/.github/workflows/'
       )) {
         assert.doesNotMatch(
           job.body,
