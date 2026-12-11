@@ -14,6 +14,9 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const wiringRoot = process.env.SOFTWAREFACTORY_WIRING_ROOT ?? root;
+const expectedFixture = process.env.SOFTWAREFACTORY_WIRING_EXPECTED === undefined
+  ? null
+  : JSON.parse(process.env.SOFTWAREFACTORY_WIRING_EXPECTED);
 const read = path => readFileSync(join(wiringRoot, path), 'utf8').replace(/\r\n/g, '\n');
 const policyJson = read('.github/softwarefactory-policy.json');
 const policy = JSON.parse(policyJson);
@@ -46,20 +49,23 @@ const workflowJobs = text => {
 
 const workflowSteps = job => {
   const lines = job.body.split('\n');
-  const stepsHeader = lines.findIndex(line => /^    steps:/.test(line));
-  if (stepsHeader < 0) return [];
-  assert.match(
-    lines[stepsHeader],
-    /^    steps:[ \t]*(?:#.*)?$/,
-    `Job "${job.id}" must use a block steps sequence`
+  const stepsCandidate = lines.findIndex(line =>
+    /^    (?:"steps"|'steps'|steps)[ \t]*:/.test(line)
   );
+  const stepsHeader = lines.findIndex(line =>
+    /^    (?:"steps"|'steps'|steps)[ \t]*:[ \t]*(?:#.*)?$/.test(line)
+  );
+  if (stepsCandidate >= 0 && stepsHeader < 0) {
+    assert.fail(`Job "${job.id}" must use a block steps sequence`);
+  }
+  if (stepsHeader < 0) return [];
 
   const itemIndexes = [];
   let sequenceIndent = null;
   let end = lines.length;
   for (let index = stepsHeader + 1; index < lines.length; index += 1) {
     const line = lines[index];
-    if (line.trim() === '') continue;
+    if (line.trim() === '' || /^[ \t]*#/.test(line)) continue;
     const indent = line.search(/\S/);
     const item = line.match(/^([ ]*)-[ \t]+/);
     if (sequenceIndent === null) {
@@ -328,6 +334,11 @@ const assertWebKitStatusPropagation = (run, label) => {
 const assertNoWritePermissions = (workflow, path) => {
   assert.doesNotMatch(
     workflow,
+    /^[ \t]*permissions:[ \t]*\{[^\n}]*$/m,
+    `${path} must not grant permissions through an unsupported multiline flow mapping`
+  );
+  assert.doesNotMatch(
+    workflow,
     /^[ \t]*permissions:[ \t]*(?:write-all|["']write-all["'])[ \t]*(?:#.*)?$/m,
     `${path} must not grant write-all permissions`
   );
@@ -348,10 +359,24 @@ const assertNoWritePermissions = (workflow, path) => {
 };
 
 const scalarValue = (body, key, indent) => {
+  const yamlKey = `(?:"${key}"|'${key}'|${key})`;
   const match = body.match(
-    new RegExp(`^ {${indent}}${key}:[ \\t]*(?:"([^"]*)"|'([^']*)'|([^\\n#]*\\S))[ \\t]*(?:#.*)?$`, 'm')
+    new RegExp(`^ {${indent}}${yamlKey}[ \\t]*:[ \\t]*(?:"([^"]*)"|'([^']*)'|([^\\n#]*\\S))[ \\t]*(?:#.*)?$`, 'm')
   );
   return match?.[1] ?? match?.[2] ?? match?.[3]?.trim() ?? null;
+};
+
+const protectedScalarValue = (body, key, indent, label) => {
+  const yamlKey = `(?:"${key}"|'${key}'|${key})`;
+  const fieldPresent = new RegExp(
+    `^ {${indent}}${yamlKey}[ \\t]*:`,
+    'm'
+  ).test(body);
+  const value = scalarValue(body, key, indent);
+  if (fieldPresent) {
+    assert.notEqual(value, null, `${label} ${key} must use a supported inline value`);
+  }
+  return value;
 };
 
 const effectiveStepShell = (workflow, job, step) => {
@@ -408,24 +433,30 @@ test('workflow parsing feeds unnamed checkout steps to the credential guard', ()
 });
 
 test('workflow parsing accepts quoted job IDs and indentless steps', () => {
-  const workflow = `jobs:
+  for (const stepsKey of ['steps :', '"steps" :']) {
+    const workflow = `jobs:
   "validate-policy":
-    steps:
+    ${stepsKey} # proposed tree
+    # comment before the first item
     - uses: actions/checkout@0123456789abcdef
       with:
         persist-credentials: false
+    # comment between checkout steps
+    - uses: actions/checkout@0123456789abcdef
+      with:
+        persist-credentials: true
 `;
-  const [job] = workflowJobs(workflow);
-  const [step] = workflowSteps(job);
-  assert.equal(job.id, 'validate-policy');
-  assert.equal(step.name, null);
-  assert.equal(assertCheckoutCredentialsDisabled(step, 'fixture.yml'), true);
-
-  const unsafe = step.body.replace('persist-credentials: false', 'persist-credentials: true');
-  assert.throws(
-    () => assertCheckoutCredentialsDisabled({...step, body: unsafe}, 'fixture.yml'),
-    /must disable with\.persist-credentials/
-  );
+    const [job] = workflowJobs(workflow);
+    const steps = workflowSteps(job);
+    assert.equal(job.id, 'validate-policy');
+    assert.equal(steps.length, 2);
+    assert.equal(steps[0].name, null);
+    assert.equal(assertCheckoutCredentialsDisabled(steps[0], 'fixture.yml'), true);
+    assert.throws(
+      () => assertCheckoutCredentialsDisabled(steps[1], 'fixture.yml'),
+      /must disable with\.persist-credentials/
+    );
+  }
 
   const mixedCaseCaller = `jobs:
   evaluate:
@@ -468,6 +499,7 @@ test('read-only permission guard rejects quoted job-level writes', () => {
     'permissions: {contents: "write", pull-requests: read}\n',
     'permissions: {"contents": write}\n',
     'permissions: {\'contents\': "write"}\n',
+    'permissions: {contents: write,\n  pull-requests: read}\n',
     'jobs:\n  validate:\n    permissions:\n      "contents": write\n'
   ]) {
     assert.throws(
@@ -687,6 +719,21 @@ jobs:
   );
 });
 
+test('protected condition fields support quoted keys and reject multiline values', () => {
+  assert.equal(
+    protectedScalarValue('        "if": false\n', 'if', 8, 'fixture step'),
+    'false'
+  );
+  assert.equal(
+    protectedScalarValue('        "continue-on-error": true\n', 'continue-on-error', 8, 'fixture step'),
+    'true'
+  );
+  assert.throws(
+    () => protectedScalarValue('        "if":\n          false\n', 'if', 8, 'fixture step'),
+    /must use a supported inline value/
+  );
+});
+
 test('consumer policy keeps the requested safeguards for the selected configuration', () => {
   assert.equal(policy.repository, 'Jamula/Spellbook');
   assert.equal(policy.repositoryId, 1448979947);
@@ -716,6 +763,11 @@ test('consumer policy keeps the requested safeguards for the selected configurat
   });
   for (const path of ['.github/workflows', '.github/softwarefactory-policy.json', 'docs/softwarefactory.md']) {
     assert.ok(policy.protectedPaths.includes(path), `Missing protected path: ${path}`);
+  }
+  if (expectedFixture !== null) {
+    assert.equal(policy.mode, expectedFixture.mode);
+    assert.equal(policy.killSwitch, expectedFixture.killSwitch);
+    assert.deepEqual(configuration.callers, expectedFixture.callers);
   }
 });
 
@@ -861,8 +913,8 @@ test('consumer workflow gates remain non-weakening', () => {
     const job = jobs.find(candidate => candidate.id === expected.id);
     assert.ok(job, `Missing blocking job: ${expected.id}`);
     assert.equal(
-      job.body.match(/^    if:\s*(.+)$/m)?.[1],
-      expected.condition,
+      protectedScalarValue(job.body, 'if', 4, `${expected.id} job`),
+      expected.condition ?? null,
       `${expected.id} has an unexpected job condition`
     );
     assert.deepEqual(
@@ -870,9 +922,9 @@ test('consumer workflow gates remain non-weakening', () => {
       expected.needs,
       `${expected.id} has an unexpected dependency graph`
     );
-    assert.doesNotMatch(
-      job.body,
-      /^    continue-on-error\s*:/m,
+    assert.equal(
+      protectedScalarValue(job.body, 'continue-on-error', 4, `${expected.id} job`),
+      null,
       `${expected.id} failures must propagate`
     );
     for (const expectedStep of expected.steps) {
@@ -880,12 +932,22 @@ test('consumer workflow gates remain non-weakening', () => {
       assert.ok(step, `${expected.id} is missing substantive step: ${expectedStep.name}`);
       const fieldIndent = stepFieldIndent(step);
       assert.equal(
-        scalarValue(step.body, 'if', fieldIndent),
+        protectedScalarValue(
+          step.body,
+          'if',
+          fieldIndent,
+          `${expected.id} step "${expectedStep.name}"`
+        ),
         null,
         `${expected.id} step "${expectedStep.name}" cannot be conditionally disabled`
       );
       assert.equal(
-        scalarValue(step.body, 'continue-on-error', fieldIndent),
+        protectedScalarValue(
+          step.body,
+          'continue-on-error',
+          fieldIndent,
+          `${expected.id} step "${expectedStep.name}"`
+        ),
         null,
         `${expected.id} step "${expectedStep.name}" failures must propagate`
       );
@@ -922,13 +984,13 @@ test('consumer workflow gates remain non-weakening', () => {
   assert.equal(coverageJob.name, 'Test coverage');
   assert.deepEqual(jobNeeds(coverageJob), [], 'Test coverage must not depend on a skippable job');
   assert.equal(
-    coverageJob.body.match(/^    if:\s*(.+)$/m)?.[1],
+    protectedScalarValue(coverageJob.body, 'if', 4, 'Test coverage job'),
     "github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'",
     'Coverage must remain enabled for protected events'
   );
-  assert.doesNotMatch(
-    coverageJob.body,
-    /^    continue-on-error\s*:/m,
+  assert.equal(
+    protectedScalarValue(coverageJob.body, 'continue-on-error', 4, 'Test coverage job'),
+    null,
     'Coverage job failures must propagate'
   );
 
@@ -940,12 +1002,17 @@ test('consumer workflow gates remain non-weakening', () => {
   assert.ok(coverageGate, 'Missing application coverage gate');
   const coverageFieldIndent = stepFieldIndent(coverageGate);
   assert.equal(
-    scalarValue(coverageGate.body, 'if', coverageFieldIndent),
+    protectedScalarValue(coverageGate.body, 'if', coverageFieldIndent, 'Coverage gate'),
     null,
     'Coverage gate cannot be conditionally disabled'
   );
   assert.equal(
-    scalarValue(coverageGate.body, 'continue-on-error', coverageFieldIndent),
+    protectedScalarValue(
+      coverageGate.body,
+      'continue-on-error',
+      coverageFieldIndent,
+      'Coverage gate'
+    ),
     null,
     'Coverage gate failures must propagate'
   );
@@ -971,6 +1038,11 @@ test('consumer workflow gates remain non-weakening', () => {
       name: 'Summarize test results and verify tests executed',
       command: /^python3 \.github\/scripts\/check-test-results\.py coverage\/tests\.trx$/,
       condition: "${{ !cancelled() && steps.tests.outcome != 'skipped' }}"
+    },
+    {
+      name: 'Verify coverage gate boundary cases',
+      command: /^bash \.github\/scripts\/test-coverage-checker\.sh$/,
+      condition: null
     }
   ];
   for (const expectedStep of coverageExecutionSteps) {
@@ -978,12 +1050,17 @@ test('consumer workflow gates remain non-weakening', () => {
     assert.ok(step, `Test coverage is missing required step: ${expectedStep.name}`);
     const fieldIndent = stepFieldIndent(step);
     assert.equal(
-      scalarValue(step.body, 'if', fieldIndent),
+      protectedScalarValue(step.body, 'if', fieldIndent, expectedStep.name),
       expectedStep.condition,
       `${expectedStep.name} has an unexpected condition`
     );
     assert.equal(
-      scalarValue(step.body, 'continue-on-error', fieldIndent),
+      protectedScalarValue(
+        step.body,
+        'continue-on-error',
+        fieldIndent,
+        expectedStep.name
+      ),
       null,
       `${expectedStep.name} failures must propagate`
     );
@@ -1026,13 +1103,18 @@ test('read-only evaluators never execute consumer PR code with write permissions
     const workflow = read(path);
     const jobs = workflowJobs(workflow);
     for (const job of jobs) {
-      for (const step of workflowSteps(job)) {
+      const reusable = usesReference(job.body, 4)?.toLowerCase().startsWith(
+        'jamula/softwarefactory/.github/workflows/'
+      ) ?? false;
+      const steps = workflowSteps(job);
+      if (!reusable) {
+        assert.ok(steps.length > 0, `${path} job "${job.id}" must define parseable steps`);
+      }
+      for (const step of steps) {
         assertCheckoutCredentialsDisabled(step, path);
       }
 
-      if (usesReference(job.body, 4)?.toLowerCase().startsWith(
-        'jamula/softwarefactory/.github/workflows/'
-      )) {
+      if (reusable) {
         assert.doesNotMatch(
           job.body,
           /\bsecrets\b/,
@@ -1208,7 +1290,12 @@ test('documented file-based stops pass the full wiring suite', {
       const childEnv = {
         ...process.env,
         SOFTWAREFACTORY_WIRING_ROOT: fixtureRoot,
-        SOFTWAREFACTORY_WIRING_FIXTURE_CHILD: '1'
+        SOFTWAREFACTORY_WIRING_FIXTURE_CHILD: '1',
+        SOFTWAREFACTORY_WIRING_EXPECTED: JSON.stringify({
+          mode: variant.mode,
+          killSwitch: variant.killSwitch,
+          callers: variant.callers
+        })
       };
       delete childEnv.NODE_TEST_CONTEXT;
       const child = spawnSync(process.execPath, [
