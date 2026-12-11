@@ -23,22 +23,6 @@ const workflowPaths = {
   'reusable-kpi-telemetry.yml': '.github/workflows/softwarefactory-kpi-telemetry.yml'
 };
 const shadowReplayPath = '.github/workflows/softwarefactory-shadow-replay.yml';
-const callerEnablement = text => {
-  const matches = [...text.matchAll(/^[ \t]*enabled:[ \t]*(true|false)[ \t]*$/gm)];
-  assert.equal(matches.length, 1, 'Factory caller must have exactly one boolean enabled input');
-  return matches[0][1] === 'true';
-};
-const configuration = {
-  policyActive: policy.mode !== 'disabled' && !policy.killSwitch,
-  callers: Object.fromEntries(
-    Object.entries(workflowPaths).map(([workflow, path]) => [
-      workflow,
-      callerEnablement(read(path))
-    ])
-  )
-};
-configuration.active = configuration.policyActive &&
-  Object.values(configuration.callers).every(enabled => enabled);
 
 const workflowJobs = text => {
   const jobsText = text.split(/^jobs:\s*\n/m)[1];
@@ -58,9 +42,10 @@ const workflowJobs = text => {
 };
 
 const workflowSteps = job => {
-  const starts = [...job.body.matchAll(/^      - name:\s*(.+?)\s*$/gm)];
+  const starts = [...job.body.matchAll(/^      -(?:\s+.*)?$/gm)];
   return starts.map((start, index) => ({
-    name: start[1],
+    name: job.body.slice(start.index, start.index + start[0].length)
+      .match(/^      - name:\s*(.+?)\s*$/)?.[1] ?? null,
     body: job.body.slice(
       start.index + start[0].length,
       starts[index + 1]?.index ?? job.body.length
@@ -70,6 +55,77 @@ const workflowSteps = job => {
 
 const isCheckoutStep = step =>
   /^[ \t]*(?:-[ \t]+)?uses:[ \t]*(?:actions\/checkout@[^\s"'#]+|["']actions\/checkout@[^"'\s]+["'])[ \t]*(?:#.*)?$/m.test(step);
+
+const usesReference = (body, indent) => {
+  const match = body.match(
+    new RegExp(`^ {${indent}}uses:\\s*(?:["']([^"'#]+)["']|([^\\s#]+))\\s*(?:#.*)?$`, 'm')
+  );
+  return match?.[1] ?? match?.[2] ?? null;
+};
+
+const indentedBlock = (body, key, indent) => {
+  const lines = body.split('\n');
+  const keyPattern = new RegExp(`^ {${indent}}${key}:\\s*(?:#.*)?$`);
+  const start = lines.findIndex(line => keyPattern.test(line));
+  if (start < 0) return null;
+  let end = start + 1;
+  while (end < lines.length) {
+    const line = lines[end];
+    if (line.trim() === '' || line.search(/\S/) > indent) {
+      end += 1;
+      continue;
+    }
+    break;
+  }
+  return lines.slice(start + 1, end).join('\n');
+};
+
+const jobWithValue = (job, key) => {
+  const withBlock = indentedBlock(job.body, 'with', 4);
+  assert.ok(withBlock, `Reusable workflow job "${job.id}" must define with inputs`);
+  return withBlock.match(
+    new RegExp(`^ {6}${key}:\\s*(?:["']([^"']+)["']|([^\\s#]+))\\s*(?:#.*)?$`, 'm')
+  )?.slice(1).find(Boolean) ?? null;
+};
+
+const jobNeeds = job => {
+  const match = job.body.match(/^    needs:\s*(.+?)\s*$/m)?.[1];
+  if (!match) return [];
+  if (match.startsWith('[') && match.endsWith(']')) {
+    return match.slice(1, -1).split(',').map(value =>
+      value.trim().replace(/^['"]|['"]$/g, '')
+    ).filter(Boolean);
+  }
+  return [match.replace(/^['"]|['"]$/g, '')];
+};
+
+const reusableCallerJob = (text, workflow) => {
+  const matches = workflowJobs(text).filter(job =>
+    usesReference(job.body, 4)?.includes(
+      `Jamula/SoftwareFactory/.github/workflows/${workflow}@`
+    )
+  );
+  assert.equal(matches.length, 1, `${workflow} must be called by exactly one job`);
+  return matches[0];
+};
+
+const callerEnablement = (text, workflow) => {
+  const value = jobWithValue(reusableCallerJob(text, workflow), 'enabled');
+  assert.ok(['true', 'false'].includes(value), `${workflow} enabled input must be boolean`);
+  return value === 'true';
+};
+
+const configuration = {
+  policyActive: policy.mode !== 'disabled' && !policy.killSwitch,
+  callers: Object.fromEntries(
+    Object.entries(workflowPaths).map(([workflow, path]) => [
+      workflow,
+      callerEnablement(read(path), workflow)
+    ])
+  )
+};
+configuration.active = configuration.policyActive &&
+  Object.values(configuration.callers).every(enabled => enabled);
 
 const stepRun = step => {
   const inline = step.body.match(/^        run:[ \t]+(?![|>])(.+?)[ \t]*$/m)?.[1];
@@ -140,12 +196,15 @@ test('all factory callers use one immutable matching pin and valid independent e
   const pins = [];
   for (const [workflow, path] of Object.entries(workflowPaths)) {
     const text = read(path);
-    const use = text.match(new RegExp(`^\\s*uses: Jamula/SoftwareFactory/\\.github/workflows/${workflow.replace('.', '\\.')}@([0-9a-f]{40})$`, 'm'));
-    const ref = text.match(/^\s*factory_ref: ([0-9a-f]{40})$/m);
+    const job = reusableCallerJob(text, workflow);
+    const use = usesReference(job.body, 4)?.match(
+      new RegExp(`^Jamula/SoftwareFactory/\\.github/workflows/${workflow.replace('.', '\\.')}@([0-9a-f]{40})$`)
+    );
+    const ref = jobWithValue(job, 'factory_ref');
     assert.ok(use && ref, `${path} must pin the reusable workflow and factory_ref`);
-    assert.equal(use[1], ref[1], `${path} has mismatched factory pins`);
+    assert.equal(use[1], ref, `${path} has mismatched factory pins`);
     assert.equal(
-      callerEnablement(text),
+      callerEnablement(text, workflow),
       configuration.callers[workflow],
       `${path} has inconsistent enablement`
     );
@@ -184,11 +243,18 @@ test('synthetic shadow replay remains a separately pinned read-only caller', () 
 test('consumer workflow gates remain non-weakening', () => {
   const build = read('.github/workflows/build.yml');
   const jobs = workflowJobs(build);
-  const emittedChecks = new Set(jobs.map(job => job.name));
-  const requiredBuildChecks = ['build', 'Test coverage', 'webkit-smoke', 'ios-safari-compat', 'release-readiness'];
-  for (const check of requiredBuildChecks) {
+  const requiredJobChecks = new Map([
+    ['build', 'build'],
+    ['coverage', 'Test coverage'],
+    ['webkit-smoke', 'webkit-smoke'],
+    ['ios-safari-compat', 'ios-safari-compat'],
+    ['release-readiness', 'release-readiness']
+  ]);
+  for (const [jobId, check] of requiredJobChecks) {
     assert.ok(policy.checks.some(candidate => candidate.name === check), `Missing policy check: ${check}`);
-    assert.ok(emittedChecks.has(check), `build.yml must emit required check: ${check}`);
+    const job = jobs.find(candidate => candidate.id === jobId);
+    assert.ok(job, `build.yml is missing required job: ${jobId}`);
+    assert.equal(job.name, check, `${jobId} must emit required check: ${check}`);
   }
 
   const protectedCondition = "github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'";
@@ -196,6 +262,7 @@ test('consumer workflow gates remain non-weakening', () => {
     {
       id: 'build',
       condition: protectedCondition,
+      needs: [],
       steps: [
         {
           name: 'Verify main-CI recovery contracts',
@@ -209,19 +276,29 @@ test('consumer workflow gates remain non-weakening', () => {
     },
     {
       id: 'webkit-smoke',
+      needs: ['build'],
       steps: [
         {
           name: 'Run iPhone WebKit smoke against published static output',
-          command: /^node\s+--test\s+['"]?tests\/browser\/webkit-smoke\.test\.mjs['"]?(?:\s+>+\s*[\w.-]+(?:\s+2>&1)?)?\s*$/m
+          command: /^node\s+--test\s+['"]?tests\/browser\/webkit-smoke\.test\.mjs['"]?(?:\s+>+\s*[\w.-]+(?:\s+2>&1)?)?\s*$/m,
+          preservesStatus: true
         }
       ]
     },
     {
       id: 'ios-safari-compat',
+      needs: ['build'],
       steps: [
         {
           name: 'Verify iPhone PWA metadata',
-          command: /^python3\s+-\s*<<\s*['"]?PY['"]?\s*$/m
+          command: /^python3\s+-\s*<<\s*['"]?PY['"]?\s*$/m,
+          contents: [
+            /manifest\["display"\]\s*==\s*["']standalone["']/,
+            /manifest\["start_url"\]\s*==\s*["']\/["']/,
+            /['"]apple-mobile-web-app-title['"]\s+in\s+index/,
+            /['"]rel="apple-touch-icon"['"]\s+in\s+index/,
+            /manifest\["icons"\]/
+          ]
         },
         {
           name: 'Verify local video readiness',
@@ -231,6 +308,7 @@ test('consumer workflow gates remain non-weakening', () => {
     },
     {
       id: 'release-readiness',
+      needs: ['build'],
       steps: [
         {
           name: 'Verify release safety contracts',
@@ -259,6 +337,11 @@ test('consumer workflow gates remain non-weakening', () => {
       expected.condition,
       `${expected.id} has an unexpected job condition`
     );
+    assert.deepEqual(
+      jobNeeds(job),
+      expected.needs,
+      `${expected.id} has an unexpected dependency graph`
+    );
     assert.doesNotMatch(
       job.body,
       /^    continue-on-error\s*:/m,
@@ -277,17 +360,44 @@ test('consumer workflow gates remain non-weakening', () => {
         /^        continue-on-error\s*:/m,
         `${expected.id} step "${expectedStep.name}" failures must propagate`
       );
+      const run = stepRun(step);
       assert.match(
-        stepRun(step),
+        run,
         expectedStep.command,
         `${expected.id} step "${expectedStep.name}" must execute its intended command`
       );
+      for (const content of expectedStep.contents ?? []) {
+        assert.match(
+          run,
+          content,
+          `${expected.id} step "${expectedStep.name}" must retain its substantive validation`
+        );
+      }
+      if (expectedStep.preservesStatus) {
+        const statusAssignments = [...run.matchAll(/^status=(.+)$/gm)].map(match => match[1]);
+        assert.deepEqual(
+          statusAssignments,
+          ['$?'],
+          `${expected.id} step "${expectedStep.name}" must capture status exactly once`
+        );
+        assert.match(
+          run,
+          /^node\s+--test\s+['"]?tests\/browser\/webkit-smoke\.test\.mjs['"]?[^\n]*\nstatus=\$\?\n/m,
+          `${expected.id} step "${expectedStep.name}" must capture the smoke status immediately`
+        );
+        assert.equal(
+          run.trimEnd().split('\n').at(-1).trim(),
+          'exit "$status"',
+          `${expected.id} step "${expectedStep.name}" must propagate the captured status`
+        );
+      }
     }
   }
 
   const coverageJob = jobs.find(job => job.id === 'coverage');
   assert.ok(coverageJob, 'Missing coverage job');
   assert.equal(coverageJob.name, 'Test coverage');
+  assert.deepEqual(jobNeeds(coverageJob), [], 'Test coverage must not depend on a skippable job');
   assert.equal(
     coverageJob.body.match(/^    if:\s*(.+)$/m)?.[1],
     "github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'",
@@ -340,22 +450,27 @@ test('read-only evaluators never execute consumer PR code with write permissions
     const workflow = read(path);
     const jobs = workflowJobs(workflow);
     for (const job of jobs) {
-      const stepStarts = [...job.body.matchAll(/^      - /gm)];
-      for (let index = 0; index < stepStarts.length; index += 1) {
-        const step = job.body.slice(
-          stepStarts[index].index,
-          stepStarts[index + 1]?.index ?? job.body.length
-        );
-        if (isCheckoutStep(step)) {
-          assert.match(
-            step,
-            /^          persist-credentials:\s*false\s*$/m,
-            `${path} checkout step "${step.match(/^      - name:\s*(.+)$/m)?.[1] ?? 'unnamed'}" must disable credential persistence`
+      for (const step of workflowSteps(job)) {
+        if (isCheckoutStep(step.body)) {
+          const withBlock = indentedBlock(step.body, 'with', 8);
+          assert.ok(
+            withBlock,
+            `${path} checkout step "${step.name ?? 'unnamed'}" must define with inputs`
+          );
+          const persistCredentials = withBlock.match(
+            /^          persist-credentials:\s*(true|false)\s*(?:#.*)?$/m
+          )?.[1];
+          assert.equal(
+            persistCredentials,
+            'false',
+            `${path} checkout step "${step.name ?? 'unnamed'}" must disable with.persist-credentials`
           );
         }
       }
 
-      if (/^\s*uses:\s*Jamula\/SoftwareFactory\/\.github\/workflows\//m.test(job.body)) {
+      if (usesReference(job.body, 4)?.startsWith(
+        'Jamula/SoftwareFactory/.github/workflows/'
+      )) {
         assert.doesNotMatch(
           job.body,
           /\bsecrets\b/,
@@ -513,13 +628,18 @@ test('documented file-based stops pass the full wiring suite', {
         `${JSON.stringify(variantPolicy, null, 2)}\n`
       );
       for (const [caller, path] of Object.entries(workflowPaths)) {
-        const workflow = readFileSync(join(fixtureRoot, path), 'utf8');
-        const matches = [...workflow.matchAll(/^([ \t]*enabled:[ \t]*)(?:true|false)[ \t]*$/gm)];
-        assert.equal(matches.length, 1, `${path} must contain one enabled input`);
-        const configured = workflow.replace(
-          /^([ \t]*enabled:[ \t]*)(?:true|false)[ \t]*$/m,
-          `$1${variant.callers[caller]}`
+        const workflow = readFileSync(join(fixtureRoot, path), 'utf8').replace(/\r\n/g, '\n');
+        const job = reusableCallerJob(workflow, caller);
+        const configuredBody = job.body.replace(
+          /^      enabled:[ \t]*(?:true|false)[ \t]*$/m,
+          `      enabled: ${variant.callers[caller]}`
         );
+        assert.equal(
+          jobWithValue({...job, body: configuredBody}, 'enabled'),
+          String(variant.callers[caller]),
+          `${path} must set the caller enabled input`
+        );
+        const configured = workflow.replace(job.body, configuredBody);
         writeFileSync(join(fixtureRoot, path), configured);
       }
 
