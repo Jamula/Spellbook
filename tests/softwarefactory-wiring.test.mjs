@@ -1,12 +1,29 @@
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
-import {readFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {execFileSync, spawnSync} from 'node:child_process';
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs';
+import {dirname, join} from 'node:path';
 import {test} from 'node:test';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const read = path => readFileSync(join(root, path), 'utf8').replace(/\r\n/g, '\n');
+const scenarios = {
+  active: {mode: 'shadow', killSwitch: false, callersEnabled: true},
+  'policy-disabled': {mode: 'disabled', killSwitch: false, callersEnabled: true},
+  'kill-switch': {mode: 'shadow', killSwitch: true, callersEnabled: true},
+  'callers-disabled': {mode: 'shadow', killSwitch: false, callersEnabled: false}
+};
+const scenarioName = process.env.SOFTWAREFACTORY_WIRING_SCENARIO ?? 'active';
+const scenario = scenarios[scenarioName];
+assert.ok(scenario, `Unknown SoftwareFactory wiring scenario: ${scenarioName}`);
+const wiringRoot = process.env.SOFTWAREFACTORY_WIRING_ROOT ?? root;
+const read = path => readFileSync(join(wiringRoot, path), 'utf8').replace(/\r\n/g, '\n');
 const policyJson = read('.github/softwarefactory-policy.json');
 const policy = JSON.parse(policyJson);
 const workflowPaths = {
@@ -44,11 +61,11 @@ const workflowSteps = job => {
   }));
 };
 
-test('consumer policy keeps the requested shadow safeguards', () => {
+test('consumer policy keeps the requested safeguards for the scenario', () => {
   assert.equal(policy.repository, 'Jamula/Spellbook');
   assert.equal(policy.repositoryId, 1448979947);
-  assert.equal(policy.mode, 'shadow');
-  assert.equal(policy.killSwitch, false);
+  assert.equal(policy.mode, scenario.mode);
+  assert.equal(policy.killSwitch, scenario.killSwitch);
   assert.equal(policy.requireFormalApproval, true);
   assert.equal(policy.maxActive, 2);
   assert.deepEqual(policy.coverage, {line: 97, branch: 90});
@@ -75,7 +92,7 @@ test('consumer policy keeps the requested shadow safeguards', () => {
   }
 });
 
-test('all factory callers use one immutable matching pin and are enabled', () => {
+test('all factory callers use one immutable matching pin and the expected enablement', () => {
   const pins = [];
   for (const [workflow, path] of Object.entries(workflowPaths)) {
     const text = read(path);
@@ -84,7 +101,7 @@ test('all factory callers use one immutable matching pin and are enabled', () =>
     assert.ok(use && ref, `${path} must pin the reusable workflow and factory_ref`);
     assert.equal(use[1], ref[1], `${path} has mismatched factory pins`);
     const enabled = [...text.matchAll(/^\s*enabled: (\S+)$/gm)].map(match => match[1]);
-    assert.deepEqual(enabled, ['true'], `${path} must be enabled`);
+    assert.deepEqual(enabled, [String(scenario.callersEnabled)], `${path} has unexpected enablement`);
     pins.push(use[1]);
   }
   assert.equal(new Set(pins).size, 1, 'Factory callers must use the same reviewed revision');
@@ -157,10 +174,39 @@ test('read-only evaluators never execute consumer PR code with write permissions
     assert.doesNotMatch(workflow, /:\s*write\b/, `${path} must remain read-only`);
   }
 
-  const automode = read('.github/workflows/softwarefactory-automode.yml');
+  const automodePath = '.github/workflows/softwarefactory-automode.yml';
+  const automode = read(automodePath);
   assert.match(automode, /^permissions:\n  contents: read\n  pull-requests: read\n  checks: read$/m);
   assert.match(automode, /ref: \$\{\{ github\.sha \}\}/);
-  assert.doesNotMatch(automode, /persist-credentials:\s*true|secrets\./);
+
+  for (const path of [...Object.values(workflowPaths), shadowReplayPath]) {
+    const workflow = read(path);
+    const jobs = workflowJobs(workflow);
+    for (const job of jobs) {
+      const stepStarts = [...job.body.matchAll(/^      - /gm)];
+      for (let index = 0; index < stepStarts.length; index += 1) {
+        const step = job.body.slice(
+          stepStarts[index].index,
+          stepStarts[index + 1]?.index ?? job.body.length
+        );
+        if (/^\s*uses:\s*actions\/checkout@/m.test(step)) {
+          assert.match(
+            step,
+            /^          persist-credentials:\s*false\s*$/m,
+            `${path} checkout step "${step.match(/^      - name:\s*(.+)$/m)?.[1] ?? 'unnamed'}" must disable credential persistence`
+          );
+        }
+      }
+
+      if (/^\s*uses:\s*Jamula\/SoftwareFactory\/\.github\/workflows\//m.test(job.body)) {
+        assert.doesNotMatch(
+          job.body,
+          /\bsecrets\b/,
+          `${path} reusable workflow job "${job.id}" must not receive secrets`
+        );
+      }
+    }
+  }
 });
 
 test('policy validation runs for merge queue candidates without shadow evaluation', () => {
@@ -210,21 +256,74 @@ test('the pinned factory validator accepts the proposed policy', {
   const {parseRepositoryGatePolicyJson} = await import(validatorUrl.href);
   const result = parseRepositoryGatePolicyJson(policyJson, {expectedRepositoryId: 1448979947});
   assert.equal(result.valid, true, result.reason);
-  assert.equal(result.policy.effectivelyDisabled, false);
-  assert.equal(result.policy.mode, 'shadow');
+  assert.equal(result.policy.mode, scenario.mode);
   assert.deepEqual(result.policy.mainRequiredChecks, policy.checks);
-
-  const disabled = parseRepositoryGatePolicyJson(
-    JSON.stringify({...policy, mode: 'disabled', killSwitch: false}),
-    {expectedRepositoryId: 1448979947}
+  assert.equal(
+    result.policy.effectivelyDisabled,
+    scenario.mode === 'disabled' || scenario.killSwitch
   );
-  assert.equal(disabled.valid, true, disabled.reason);
-  assert.equal(disabled.policy.effectivelyDisabled, true);
+});
 
-  const killed = parseRepositoryGatePolicyJson(
-    JSON.stringify({...policy, mode: 'shadow', killSwitch: true}),
-    {expectedRepositoryId: 1448979947}
-  );
-  assert.equal(killed.valid, true, killed.reason);
-  assert.equal(killed.policy.effectivelyDisabled, true);
+test('documented file-based stops pass the full wiring suite', {
+  skip: scenarioName !== 'active' && 'variant suites do not recurse'
+}, () => {
+  const fixturePaths = [
+    '.github/softwarefactory-policy.json',
+    '.github/workflows/build.yml',
+    shadowReplayPath,
+    ...Object.values(workflowPaths)
+  ];
+
+  for (const [name, variant] of Object.entries(scenarios)) {
+    if (name === 'active') continue;
+    const fixtureRoot = mkdtempSync(join(root, '.softwarefactory-wiring-'));
+    try {
+      for (const path of fixturePaths) {
+        const destination = join(fixtureRoot, path);
+        mkdirSync(dirname(destination), {recursive: true});
+        copyFileSync(join(root, path), destination);
+      }
+
+      const variantPolicy = {...policy, mode: variant.mode, killSwitch: variant.killSwitch};
+      writeFileSync(
+        join(fixtureRoot, '.github/softwarefactory-policy.json'),
+        `${JSON.stringify(variantPolicy, null, 2)}\n`
+      );
+      if (!variant.callersEnabled) {
+        for (const path of Object.values(workflowPaths)) {
+          const workflow = readFileSync(join(fixtureRoot, path), 'utf8');
+          const disabled = workflow.replace(/^(\s*enabled:\s*)true$/gm, '$1false');
+          assert.notEqual(disabled, workflow, `${path} must contain an enabled input to disable`);
+          writeFileSync(join(fixtureRoot, path), disabled);
+        }
+      }
+
+      const childEnv = {
+        ...process.env,
+        SOFTWAREFACTORY_WIRING_ROOT: fixtureRoot,
+        SOFTWAREFACTORY_WIRING_SCENARIO: name
+      };
+      delete childEnv.NODE_TEST_CONTEXT;
+      const child = spawnSync(process.execPath, [
+        '--test',
+        fileURLToPath(import.meta.url)
+      ], {
+        cwd: root,
+        encoding: 'utf8',
+        env: childEnv
+      });
+      assert.equal(
+        child.status,
+        0,
+        `${name} wiring fixture failed\n${child.stdout}\n${child.stderr}`
+      );
+      assert.match(
+        `${child.stdout}${child.stderr}`,
+        /fail 0/m,
+        `${name} wiring fixture must have no failures`
+      );
+    } finally {
+      rmSync(fixtureRoot, {recursive: true, force: true});
+    }
+  }
 });
