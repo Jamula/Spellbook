@@ -159,6 +159,43 @@ const stepRun = step => {
   return block.split('\n').map(line => line.slice(10)).join('\n');
 };
 
+const assertBlockingShellBehavior = (run, label) => {
+  assert.doesNotMatch(
+    run,
+    /^[ \t]*set\s+\+e\b/m,
+    `${label} cannot disable shell error propagation`
+  );
+  assert.doesNotMatch(
+    run,
+    /^[ \t]*exit\s+0\b/m,
+    `${label} cannot convert a failed command into success`
+  );
+  assert.doesNotMatch(
+    run,
+    /\|\|\s*(?:true|:)\s*(?:#.*)?$/m,
+    `${label} cannot ignore command failures`
+  );
+};
+
+const assertWebKitStatusPropagation = (run, label) => {
+  const statusAssignments = [...run.matchAll(/^[ \t]*status\s*=\s*(.+?)\s*$/gm)]
+    .map(match => match[1]);
+  assert.deepEqual(statusAssignments, ['$?'], `${label} must capture status exactly once`);
+  assert.match(
+    run,
+    /^node\s+--test\s+['"]?tests\/browser\/webkit-smoke\.test\.mjs['"]?[^\n]*\n[ \t]*status\s*=\s*\$\?\s*$/m,
+    `${label} must capture the smoke status immediately`
+  );
+  const exits = [...run.matchAll(/^[ \t]*exit[ \t]+(.+?)[ \t]*$/gm)]
+    .map(match => match[1]);
+  assert.deepEqual(exits, ['"$status"'], `${label} must have only the final captured-status exit`);
+  assert.equal(
+    run.trimEnd().split('\n').at(-1).trim(),
+    'exit "$status"',
+    `${label} must propagate the captured status at the end`
+  );
+};
+
 test('checkout detection handles named and unnamed steps', () => {
   assert.equal(isCheckoutStep('- uses: actions/checkout@0123456789abcdef'), true);
   assert.equal(isCheckoutStep("- uses: 'actions/checkout@0123456789abcdef'"), true);
@@ -196,6 +233,37 @@ test('workflow parsing feeds unnamed checkout steps to the credential guard', ()
   assert.throws(
     () => assertCheckoutCredentialsDisabled(workflowSteps(unsafeJob)[0], 'fixture.yml'),
     /must disable with\.persist-credentials/
+  );
+});
+
+test('blocking shell assertions reject commands that mask failures', () => {
+  const requiredCommand = 'node --test tests/media-video.test.mjs';
+  assert.throws(
+    () => assertBlockingShellBehavior(`${requiredCommand}\nset +e\nexit 0`, 'fixture step'),
+    /disable shell error propagation/
+  );
+  assert.throws(
+    () => assertBlockingShellBehavior(`${requiredCommand} || true`, 'fixture step'),
+    /ignore command failures/
+  );
+
+  const webKitRun = `python3 -m http.server 4173 &
+node --test tests/browser/webkit-smoke.test.mjs
+status=$?
+exit "$status"`;
+  assert.throws(
+    () => assertWebKitStatusPropagation(
+      webKitRun.replace('exit "$status"', '  exit 0\nexit "$status"'),
+      'WebKit fixture step'
+    ),
+    /only the final captured-status exit/
+  );
+  assert.throws(
+    () => assertWebKitStatusPropagation(
+      webKitRun.replace('status=$?', '  status=0'),
+      'WebKit fixture step'
+    ),
+    /capture status exactly once/
   );
 });
 
@@ -413,22 +481,9 @@ test('consumer workflow gates remain non-weakening', () => {
         );
       }
       if (expectedStep.preservesStatus) {
-        const statusAssignments = [...run.matchAll(/^status=(.+)$/gm)].map(match => match[1]);
-        assert.deepEqual(
-          statusAssignments,
-          ['$?'],
-          `${expected.id} step "${expectedStep.name}" must capture status exactly once`
-        );
-        assert.match(
-          run,
-          /^node\s+--test\s+['"]?tests\/browser\/webkit-smoke\.test\.mjs['"]?[^\n]*\nstatus=\$\?\n/m,
-          `${expected.id} step "${expectedStep.name}" must capture the smoke status immediately`
-        );
-        assert.equal(
-          run.trimEnd().split('\n').at(-1).trim(),
-          'exit "$status"',
-          `${expected.id} step "${expectedStep.name}" must propagate the captured status`
-        );
+        assertWebKitStatusPropagation(run, `${expected.id} step "${expectedStep.name}"`);
+      } else {
+        assertBlockingShellBehavior(run, `${expected.id} step "${expectedStep.name}"`);
       }
     }
   }
@@ -467,6 +522,7 @@ test('consumer workflow gates remain non-weakening', () => {
     finalCommand,
     'dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj --configuration Release -- coverage.cobertura.xml --require-branch'
   );
+  assertBlockingShellBehavior(run, 'coverage gate');
 });
 
 test('read-only evaluators never execute consumer PR code with write permissions', () => {
