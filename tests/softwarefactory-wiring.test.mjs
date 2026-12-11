@@ -27,30 +27,73 @@ const shadowReplayPath = '.github/workflows/softwarefactory-shadow-replay.yml';
 const workflowJobs = text => {
   const jobsText = text.split(/^jobs:\s*\n/m)[1];
   assert.ok(jobsText, 'Missing jobs section');
-  const starts = [...jobsText.matchAll(/^  ([\w-]+):[ \t]*(?:#.*)?$/gm)];
+  const starts = [...jobsText.matchAll(
+    /^  (?:"([^"]+)"|'([^']+)'|([\w-]+)):[ \t]*(?:#.*)?$/gm
+  )];
   return starts.map((start, index) => {
+    const id = start[1] ?? start[2] ?? start[3];
     const body = jobsText.slice(
       start.index + start[0].length,
       starts[index + 1]?.index ?? jobsText.length
     );
     return {
-      id: start[1],
-      name: body.match(/^    name:\s*(.+?)\s*$/m)?.[1] ?? start[1],
+      id,
+      name: body.match(/^    name:\s*(.+?)\s*$/m)?.[1] ?? id,
       body
     };
   });
 };
 
 const workflowSteps = job => {
-  const starts = [...job.body.matchAll(/^      -(?:\s+.*)?$/gm)];
-  return starts.map((start, index) => ({
-    name: job.body.slice(start.index, start.index + start[0].length)
-      .match(/^      - name:\s*(.+?)\s*$/)?.[1] ?? null,
-    body: job.body.slice(
-      start.index,
-      starts[index + 1]?.index ?? job.body.length
-    )
-  }));
+  const lines = job.body.split('\n');
+  const stepsHeader = lines.findIndex(line => /^    steps:/.test(line));
+  if (stepsHeader < 0) return [];
+  assert.match(
+    lines[stepsHeader],
+    /^    steps:[ \t]*(?:#.*)?$/,
+    `Job "${job.id}" must use a block steps sequence`
+  );
+
+  const itemIndexes = [];
+  let sequenceIndent = null;
+  let end = lines.length;
+  for (let index = stepsHeader + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line.trim() === '') continue;
+    const indent = line.search(/\S/);
+    const item = line.match(/^([ ]*)-[ \t]+/);
+    if (sequenceIndent === null) {
+      if (!item || ![4, 6].includes(item[1].length)) {
+        assert.fail(`Job "${job.id}" must define a regular or indentless steps sequence`);
+      }
+      sequenceIndent = item[1].length;
+    }
+    if (item && item[1].length === sequenceIndent) {
+      itemIndexes.push(index);
+      continue;
+    }
+    if (indent <= 4) {
+      end = index;
+      break;
+    }
+  }
+  assert.ok(itemIndexes.length > 0, `Job "${job.id}" must contain at least one step`);
+  return itemIndexes.map((start, index) => {
+    const stepLines = lines.slice(start, itemIndexes[index + 1] ?? end);
+    const body = `${stepLines.join('\n')}\n`;
+    return {
+      name: stepLines[0].match(
+        new RegExp(`^ {${sequenceIndent}}- name:[ \\t]*(.+?)[ \\t]*(?:#.*)?$`)
+      )?.[1] ?? null,
+      body
+    };
+  });
+};
+
+const stepFieldIndent = step => {
+  const itemIndent = step.body.match(/^([ ]*)-[ \t]+/)?.[1].length;
+  assert.ok(itemIndent !== undefined, 'Step body must start with a sequence item');
+  return itemIndent + 2;
 };
 
 const isCheckoutStep = step =>
@@ -63,9 +106,12 @@ const usesReference = (body, indent) => {
   return match?.[1] ?? match?.[2] ?? null;
 };
 
-const indentedBlock = (body, key, indent) => {
+const indentedBlock = (body, key, indent, allowScalarIndicator = false) => {
   const lines = body.split('\n');
-  const keyPattern = new RegExp(`^ {${indent}}${key}:\\s*(?:#.*)?$`);
+  const keySuffix = allowScalarIndicator
+    ? '[ \\t]+[|>][^\\n]*'
+    : '[ \\t]*(?:#.*)?';
+  const keyPattern = new RegExp(`^ {${indent}}${key}:${keySuffix}$`);
   const start = lines.findIndex(line => keyPattern.test(line));
   if (start < 0) return null;
   let end = start + 1;
@@ -82,13 +128,15 @@ const indentedBlock = (body, key, indent) => {
 
 const assertCheckoutCredentialsDisabled = (step, path) => {
   if (!isCheckoutStep(step.body)) return false;
-  const withBlock = indentedBlock(step.body, 'with', 8);
+  const fieldIndent = stepFieldIndent(step);
+  const inputIndent = fieldIndent + 2;
+  const withBlock = indentedBlock(step.body, 'with', fieldIndent);
   assert.ok(
     withBlock,
     `${path} checkout step "${step.name ?? 'unnamed'}" must define with inputs`
   );
   const persistCredentials = withBlock.match(
-    /^          persist-credentials:\s*(true|false)\s*(?:#.*)?$/m
+    new RegExp(`^ {${inputIndent}}persist-credentials:\\s*(true|false)\\s*(?:#.*)?$`, 'm')
   )?.[1];
   assert.equal(
     persistCredentials,
@@ -146,17 +194,38 @@ configuration.active = configuration.policyActive &&
   Object.values(configuration.callers).every(enabled => enabled);
 
 const stepRun = step => {
-  const inline = step.body.match(/^        run:[ \t]+(?![|>])(.+?)[ \t]*$/m)?.[1];
+  const fieldIndent = stepFieldIndent(step);
+  const inline = step.body.match(
+    new RegExp(`^ {${fieldIndent}}run:[ \\t]+(?![|>])(.+?)[ \\t]*$`, 'm')
+  )?.[1];
   if (inline) {
     const quoted = inline.match(/^(['"])(.*)\1$/);
     return quoted?.[2] ?? inline;
   }
 
-  const block = step.body.match(
-    /^        run:[ \t]+[|>][^\n]*\n((?:          .*(?:\n|$))*)/m
+  const header = step.body.match(
+    new RegExp(`^ {${fieldIndent}}run:[ \\t]+([|>])[^\\n]*$`, 'm')
   )?.[1];
-  assert.ok(block, `Step "${step.name}" must define a run command`);
-  return block.split('\n').map(line => line.slice(10)).join('\n');
+  assert.equal(header, '|', `Step "${step.name}" must use a literal run scalar`);
+  const block = indentedBlock(step.body, 'run', fieldIndent, true);
+  assert.ok(block !== null, `Step "${step.name}" must define a run command`);
+  return block.split('\n').map(line =>
+    line.trim() === '' ? '' : line.slice(fieldIndent + 2)
+  ).join('\n');
+};
+
+const pwaMetadataChecks = [
+  /^[ \t]*assert[ \t]+manifest\["display"\]\s*==\s*["']standalone["']/m,
+  /^[ \t]*assert[ \t]+manifest\["start_url"\]\s*==\s*["']\/["']/m,
+  /^[ \t]*assert[ \t]+['"]apple-mobile-web-app-title['"]\s+in\s+index/m,
+  /^[ \t]*assert[ \t]+['"]rel="apple-touch-icon"['"]\s+in\s+index/m,
+  /^[ \t]*assert[ \t]+manifest\["icons"\]/m
+];
+
+const assertCommandContents = (run, patterns, label) => {
+  for (const pattern of patterns) {
+    assert.match(run, pattern, `${label} must retain its substantive validation`);
+  }
 };
 
 const assertBlockingShellBehavior = (run, label, shell = null) => {
@@ -183,9 +252,13 @@ const assertBlockingShellBehavior = (run, label, shell = null) => {
   );
   assert.doesNotMatch(
     run,
-    /\|\|\s*(?:true|:)(?=[ \t;|&)}]|$)/,
+    /\|\|\s*(?:true|:)(?=[ \t;|&)}]|$)/m,
     `${label} cannot ignore command failures`
   );
+  assertNoStatusOverrideTraps(run, label);
+};
+
+const assertNoStatusOverrideTraps = (run, label) => {
   assert.doesNotMatch(
     run,
     /\btrap[ \t]+['"][^'"]*\bexit\s+0\b[^'"]*['"][ \t]+(?:EXIT|ERR)\b/,
@@ -209,6 +282,7 @@ const assertWebKitStatusPropagation = (run, label) => {
   )]
     .map(match => match[1]);
   assert.deepEqual(exits, ['"$status"'], `${label} must have only the final captured-status exit`);
+  assertNoStatusOverrideTraps(run, label);
   assert.equal(
     run.trimEnd().split('\n').at(-1).trim(),
     'exit "$status"',
@@ -227,13 +301,13 @@ const assertNoWritePermissions = (workflow, path) => {
   )) {
     assert.doesNotMatch(
       match[1],
-      /(?:^|,)[ \t]*[\w-]+[ \t]*:[ \t]*(?:write|["']write["'])(?=[ \t]*(?:,|$))/,
+      /(?:^|,)[ \t]*(?:"[\w-]+"|'[\w-]+'|[\w-]+)[ \t]*:[ \t]*(?:write|["']write["'])(?=[ \t]*(?:,|$))/,
       `${path} must not grant a flow-style write permission`
     );
   }
   assert.doesNotMatch(
     workflow,
-    /^[ \t]+[\w-]+:[ \t]*(?:write|["']write["'])[ \t]*(?:#.*)?$/m,
+    /^[ \t]+(?:"[\w-]+"|'[\w-]+'|[\w-]+):[ \t]*(?:write|["']write["'])[ \t]*(?:#.*)?$/m,
     `${path} must not grant a write permission`
   );
 };
@@ -246,7 +320,7 @@ const scalarValue = (body, key, indent) => {
 };
 
 const effectiveStepShell = (workflow, job, step) => {
-  const stepShell = scalarValue(step.body, 'shell', 8);
+  const stepShell = scalarValue(step.body, 'shell', stepFieldIndent(step));
   if (stepShell !== null) return stepShell;
   const jobDefaults = indentedBlock(job.body, 'defaults', 4);
   const jobRun = jobDefaults === null ? null : indentedBlock(jobDefaults, 'run', 6);
@@ -297,6 +371,27 @@ test('workflow parsing feeds unnamed checkout steps to the credential guard', ()
   );
 });
 
+test('workflow parsing accepts quoted job IDs and indentless steps', () => {
+  const workflow = `jobs:
+  "validate-policy":
+    steps:
+    - uses: actions/checkout@0123456789abcdef
+      with:
+        persist-credentials: false
+`;
+  const [job] = workflowJobs(workflow);
+  const [step] = workflowSteps(job);
+  assert.equal(job.id, 'validate-policy');
+  assert.equal(step.name, null);
+  assert.equal(assertCheckoutCredentialsDisabled(step, 'fixture.yml'), true);
+
+  const unsafe = step.body.replace('persist-credentials: false', 'persist-credentials: true');
+  assert.throws(
+    () => assertCheckoutCredentialsDisabled({...step, body: unsafe}, 'fixture.yml'),
+    /must disable with\.persist-credentials/
+  );
+});
+
 test('job headers with inline comments remain subject to checkout safety', () => {
   const workflow = `jobs:
   validate-policy: # proposed tree
@@ -323,7 +418,10 @@ test('read-only permission guard rejects quoted job-level writes', () => {
     'permissions: write-all\n',
     'permissions: "write-all"\n',
     'permissions: {contents: write}\n',
-    'permissions: {contents: "write", pull-requests: read}\n'
+    'permissions: {contents: "write", pull-requests: read}\n',
+    'permissions: {"contents": write}\n',
+    'permissions: {\'contents\': "write"}\n',
+    'jobs:\n  validate:\n    permissions:\n      "contents": write\n'
   ]) {
     assert.throws(
       () => assertNoWritePermissions(fixture, 'fixture.yml'),
@@ -356,6 +454,10 @@ test('blocking shell assertions reject commands that mask failures', () => {
   );
   assert.throws(
     () => assertBlockingShellBehavior(`{ ${requiredCommand}; } || :`, 'fixture step'),
+    /ignore command failures/
+  );
+  assert.throws(
+    () => assertBlockingShellBehavior(`{ ${requiredCommand}; } || true\necho done`, 'fixture step'),
     /ignore command failures/
   );
   assert.throws(
@@ -416,6 +518,52 @@ exit "$status"`;
       'WebKit fixture step'
     ),
     /only the final captured-status exit/
+  );
+  assert.throws(
+    () => assertWebKitStatusPropagation(
+      `trap 'exit 0' EXIT\n${webKitRun}`,
+      'WebKit fixture step'
+    ),
+    /override exit status with a trap/
+  );
+});
+
+test('step run extraction preserves blank lines and rejects folded scalars', () => {
+  const literal = {
+    name: 'Literal',
+    body: `      - name: Literal
+        run: |
+          echo setup
+
+          node --test tests/media-video.test.mjs
+`
+  };
+  assert.equal(
+    stepRun(literal),
+    'echo setup\n\nnode --test tests/media-video.test.mjs\n'
+  );
+
+  const folded = {
+    name: 'Folded',
+    body: `      - name: Folded
+        run: >-
+          echo setup
+          node --test tests/media-video.test.mjs
+`
+  };
+  assert.throws(() => stepRun(folded), /must use a literal run scalar/);
+});
+
+test('PWA metadata assertions must be executable', () => {
+  const commented = `# assert manifest["display"] == "standalone"
+# assert manifest["start_url"] == "/"
+# assert 'apple-mobile-web-app-title' in index
+# assert 'rel="apple-touch-icon"' in index
+# assert manifest["icons"]
+`;
+  assert.throws(
+    () => assertCommandContents(commented, pwaMetadataChecks, 'PWA fixture'),
+    /must retain its substantive validation/
   );
 });
 
@@ -599,13 +747,7 @@ test('consumer workflow gates remain non-weakening', () => {
         {
           name: 'Verify iPhone PWA metadata',
           command: /^python3\s+-\s*<<\s*['"]?PY['"]?\s*$/m,
-          contents: [
-            /manifest\["display"\]\s*==\s*["']standalone["']/,
-            /manifest\["start_url"\]\s*==\s*["']\/["']/,
-            /['"]apple-mobile-web-app-title['"]\s+in\s+index/,
-            /['"]rel="apple-touch-icon"['"]\s+in\s+index/,
-            /manifest\["icons"\]/
-          ]
+          contents: pwaMetadataChecks
         },
         {
           name: 'Verify local video readiness',
@@ -657,14 +799,15 @@ test('consumer workflow gates remain non-weakening', () => {
     for (const expectedStep of expected.steps) {
       const step = workflowSteps(job).find(candidate => candidate.name === expectedStep.name);
       assert.ok(step, `${expected.id} is missing substantive step: ${expectedStep.name}`);
-      assert.doesNotMatch(
-        step.body,
-        /^        if\s*:/m,
+      const fieldIndent = stepFieldIndent(step);
+      assert.equal(
+        scalarValue(step.body, 'if', fieldIndent),
+        null,
         `${expected.id} step "${expectedStep.name}" cannot be conditionally disabled`
       );
-      assert.doesNotMatch(
-        step.body,
-        /^        continue-on-error\s*:/m,
+      assert.equal(
+        scalarValue(step.body, 'continue-on-error', fieldIndent),
+        null,
         `${expected.id} step "${expectedStep.name}" failures must propagate`
       );
       const run = stepRun(step);
@@ -673,13 +816,11 @@ test('consumer workflow gates remain non-weakening', () => {
         expectedStep.command,
         `${expected.id} step "${expectedStep.name}" must execute its intended command`
       );
-      for (const content of expectedStep.contents ?? []) {
-        assert.match(
-          run,
-          content,
-          `${expected.id} step "${expectedStep.name}" must retain its substantive validation`
-        );
-      }
+      assertCommandContents(
+        run,
+        expectedStep.contents ?? [],
+        `${expected.id} step "${expectedStep.name}"`
+      );
       if (expectedStep.preservesStatus) {
         assertWebKitStatusPropagation(run, `${expected.id} step "${expectedStep.name}"`);
       } else {
@@ -713,14 +854,18 @@ test('consumer workflow gates remain non-weakening', () => {
     )
   );
   assert.ok(coverageGate, 'Missing application coverage gate');
-  assert.doesNotMatch(coverageGate.body, /^        if\s*:/m, 'Coverage gate cannot be conditionally disabled');
-  assert.doesNotMatch(
-    coverageGate.body,
-    /^        continue-on-error\s*:/m,
+  const coverageFieldIndent = stepFieldIndent(coverageGate);
+  assert.equal(
+    scalarValue(coverageGate.body, 'if', coverageFieldIndent),
+    null,
+    'Coverage gate cannot be conditionally disabled'
+  );
+  assert.equal(
+    scalarValue(coverageGate.body, 'continue-on-error', coverageFieldIndent),
+    null,
     'Coverage gate failures must propagate'
   );
-  const run = coverageGate.body.match(/^        run: \|\n((?:          .*(?:\n|$))+)/m)?.[1];
-  assert.ok(run, 'Coverage gate must have a blocking multiline run');
+  const run = stepRun(coverageGate);
   const finalCommand = run.trimEnd().split('\n').at(-1).trim();
   assert.equal(
     finalCommand,
