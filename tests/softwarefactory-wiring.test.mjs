@@ -161,9 +161,13 @@ const stepRun = step => {
 
 const assertBlockingShellBehavior = (run, label, shell = null) => {
   if (shell !== null) {
-    assert.match(
-      shell,
-      /(?:^|\s)(?:-e|--errexit|-o\s+errexit)(?:\s|$)/,
+    const builtIn = /^(?:bash|sh)$/.test(shell);
+    const failFastOption =
+      /(?:^|\s)-[A-Za-z]*e[A-Za-z]*(?:\s|$)/.test(shell) ||
+      /(?:^|\s)--errexit(?:\s|$)/.test(shell) ||
+      /(?:^|\s)-o\s+errexit(?:\s|$)/.test(shell);
+    assert.ok(
+      builtIn || failFastOption,
       `${label} shell must enable fail-fast behavior`
     );
   }
@@ -174,18 +178,30 @@ const assertBlockingShellBehavior = (run, label, shell = null) => {
   );
   assert.doesNotMatch(
     run,
-    /(?:^|[;&|])[ \t]*exit\s+0\b/m,
+    /(?:^|[;&|}]|\bthen\b|\bdo\b)[ \t]*exit\s+0\b/m,
     `${label} cannot convert a failed command into success`
   );
   assert.doesNotMatch(
     run,
-    /\|\|\s*(?:true|:)\b/,
+    /\|\|\s*(?:true|:)(?=[ \t;|&)}]|$)/,
     `${label} cannot ignore command failures`
+  );
+  assert.doesNotMatch(
+    run,
+    /\btrap\b[^\n]*(?:^|[;&|])[ \t]*exit\s+0\b/,
+    `${label} cannot override exit status with a trap`
+  );
+  assert.doesNotMatch(
+    run,
+    /\btrap[ \t]+['"][^'"]*\bexit\s+0\b[^'"]*['"][ \t]+(?:EXIT|ERR)\b/,
+    `${label} cannot override exit status with a trap`
   );
 };
 
 const assertWebKitStatusPropagation = (run, label) => {
-  const statusAssignments = [...run.matchAll(/^[ \t]*status\s*=\s*(.+?)\s*$/gm)]
+  const statusAssignments = [...run.matchAll(
+    /(?:^|[;&|}]|\bthen\b|\bdo\b)[ \t]*status\s*=\s*([^;&|}\n]+?)[ \t]*(?=[;&|}\n]|$)/gm
+  )]
     .map(match => match[1]);
   assert.deepEqual(statusAssignments, ['$?'], `${label} must capture status exactly once`);
   assert.match(
@@ -193,7 +209,9 @@ const assertWebKitStatusPropagation = (run, label) => {
     /^node\s+--test\s+['"]?tests\/browser\/webkit-smoke\.test\.mjs['"]?[^\n]*\n[ \t]*status\s*=\s*\$\?\s*$/m,
     `${label} must capture the smoke status immediately`
   );
-  const exits = [...run.matchAll(/^[ \t]*exit[ \t]+(.+?)[ \t]*$/gm)]
+  const exits = [...run.matchAll(
+    /(?:^|[;&|}]|\bthen\b|\bdo\b)[ \t]*exit[ \t]+([^;&|}\n]+?)[ \t]*(?=[;&|}\n]|$)/gm
+  )]
     .map(match => match[1]);
   assert.deepEqual(exits, ['"$status"'], `${label} must have only the final captured-status exit`);
   assert.equal(
@@ -206,6 +224,20 @@ const assertWebKitStatusPropagation = (run, label) => {
 const assertNoWritePermissions = (workflow, path) => {
   assert.doesNotMatch(
     workflow,
+    /^[ \t]*permissions:[ \t]*(?:write-all|["']write-all["'])[ \t]*(?:#.*)?$/m,
+    `${path} must not grant write-all permissions`
+  );
+  for (const match of workflow.matchAll(
+    /^[ \t]*permissions:[ \t]*\{([^}\n]*)\}[ \t]*(?:#.*)?$/gm
+  )) {
+    assert.doesNotMatch(
+      match[1],
+      /(?:^|,)[ \t]*[\w-]+[ \t]*:[ \t]*(?:write|["']write["'])(?=[ \t]*(?:,|$))/,
+      `${path} must not grant a flow-style write permission`
+    );
+  }
+  assert.doesNotMatch(
+    workflow,
     /^[ \t]+[\w-]+:[ \t]*(?:write|["']write["'])[ \t]*(?:#.*)?$/m,
     `${path} must not grant a write permission`
   );
@@ -213,9 +245,9 @@ const assertNoWritePermissions = (workflow, path) => {
 
 const scalarValue = (body, key, indent) => {
   const match = body.match(
-    new RegExp(`^ {${indent}}${key}:[ \\t]*(?:["']([^"']+)["']|([^\\s#]+))`, 'm')
+    new RegExp(`^ {${indent}}${key}:[ \\t]*(?:"([^"]*)"|'([^']*)'|([^\\n#]*\\S))[ \\t]*(?:#.*)?$`, 'm')
   );
-  return match?.[1] ?? match?.[2] ?? null;
+  return match?.[1] ?? match?.[2] ?? match?.[3]?.trim() ?? null;
 };
 
 const effectiveStepShell = (workflow, job, step) => {
@@ -292,6 +324,17 @@ test('read-only permission guard rejects quoted job-level writes', () => {
     () => assertNoWritePermissions('jobs:\n  validate:\n    permissions:\n      contents: "write"\n', 'fixture.yml'),
     /must not grant a write permission/
   );
+  for (const fixture of [
+    'permissions: write-all\n',
+    'permissions: "write-all"\n',
+    'permissions: {contents: write}\n',
+    'permissions: {contents: "write", pull-requests: read}\n'
+  ]) {
+    assert.throws(
+      () => assertNoWritePermissions(fixture, 'fixture.yml'),
+      /must not grant/
+    );
+  }
 });
 
 test('blocking shell assertions reject commands that mask failures', () => {
@@ -317,12 +360,35 @@ test('blocking shell assertions reject commands that mask failures', () => {
     /ignore command failures/
   );
   assert.throws(
+    () => assertBlockingShellBehavior(`{ ${requiredCommand}; } || :`, 'fixture step'),
+    /ignore command failures/
+  );
+  assert.throws(
+    () => assertBlockingShellBehavior(
+      `if ! ${requiredCommand}; then exit 0; fi`,
+      'fixture step'
+    ),
+    /convert a failed command into success/
+  );
+  assert.throws(
+    () => assertBlockingShellBehavior(
+      `trap 'exit 0' EXIT\n${requiredCommand}`,
+      'fixture step'
+    ),
+    /override exit status with a trap/
+  );
+  assert.throws(
     () => assertBlockingShellBehavior(`${requiredCommand}\necho done`, 'fixture step', 'bash {0}'),
     /shell must enable fail-fast behavior/
   );
   assert.doesNotThrow(
     () => assertBlockingShellBehavior(`${requiredCommand}\necho done`, 'fixture step', 'bash -e {0}')
   );
+  for (const shell of ['bash', 'sh', 'bash -eo pipefail {0}', 'bash -ex {0}', 'bash --norc -e {0}']) {
+    assert.doesNotThrow(
+      () => assertBlockingShellBehavior(`${requiredCommand}\necho done`, 'fixture step', shell)
+    );
+  }
 
   const webKitRun = `python3 -m http.server 4173 &
 node --test tests/browser/webkit-smoke.test.mjs
@@ -341,6 +407,68 @@ exit "$status"`;
       'WebKit fixture step'
     ),
     /capture status exactly once/
+  );
+  assert.throws(
+    () => assertWebKitStatusPropagation(
+      webKitRun.replace('exit "$status"', '[ "$status" -ne 0 ] && exit 0\nexit "$status"'),
+      'WebKit fixture step'
+    ),
+    /only the final captured-status exit/
+  );
+  assert.throws(
+    () => assertWebKitStatusPropagation(
+      webKitRun.replace('exit "$status"', 'if [ "$status" -ne 0 ]; then exit 0; fi\nexit "$status"'),
+      'WebKit fixture step'
+    ),
+    /only the final captured-status exit/
+  );
+});
+
+test('effective shell extraction preserves full step, job, and workflow scalars', () => {
+  const workflowShell = `name: fixture
+defaults:
+  run:
+    shell: bash -e {0}
+jobs:
+  build:
+    steps:
+      - name: Build
+        run: dotnet build
+`;
+  const workflowJob = workflowJobs(workflowShell)[0];
+  const workflowStep = workflowSteps(workflowJob)[0];
+  const inheritedWorkflowShell = effectiveStepShell(workflowShell, workflowJob, workflowStep);
+  assert.equal(inheritedWorkflowShell, 'bash -e {0}');
+  assert.doesNotThrow(() => assertBlockingShellBehavior('dotnet build', 'workflow shell', inheritedWorkflowShell));
+
+  const jobShell = `jobs:
+  build:
+    defaults:
+      run:
+        shell: "bash -eo pipefail {0}"
+    steps:
+      - name: Build
+        run: dotnet build
+`;
+  const [jobWithShell] = workflowJobs(jobShell);
+  const jobStep = workflowSteps(jobWithShell)[0];
+  assert.equal(
+    effectiveStepShell(jobShell, jobWithShell, jobStep),
+    'bash -eo pipefail {0}'
+  );
+
+  const stepShell = `jobs:
+  build:
+    steps:
+      - name: Build
+        shell: bash -ex {0}
+        run: dotnet build
+`;
+  const [jobWithStepShell] = workflowJobs(stepShell);
+  const overriddenStep = workflowSteps(jobWithStepShell)[0];
+  assert.equal(
+    effectiveStepShell(stepShell, jobWithStepShell, overriddenStep),
+    'bash -ex {0}'
   );
 });
 
