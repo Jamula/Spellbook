@@ -7,6 +7,12 @@ shadow mode; it does not enqueue or merge pull requests. The caller does not
 yet supply the exact-head coverage evidence needed for eligible shadow
 decisions.
 
+The synthetic shadow replay and policy evaluators consume repository metadata
+only and retain read-only `GITHUB_TOKEN` permissions. A policy at
+`mode: "disabled"` or with `killSwitch: true`, a false caller `enabled` input,
+or `FACTORY_KILL_SWITCH=true` stops evaluation. This repository does not
+execute consumer pull-request code in any privileged workflow.
+
 The callers and their `factory_ref` inputs must use the same reviewed 40-hex
 SoftwareFactory commit. Dependabot checks GitHub Actions weekly; review and
 update all matching pins together. On pull requests the local wiring test
@@ -17,9 +23,10 @@ those workflows.
 
 The Live Board caller deploys only a verified bundle from `main`; enabling it
 does not itself establish a working GitHub Pages site. The owner opted in to
-learning receipts. The pinned telemetry implementation stores sanitized
-artifacts in this repository's Actions storage; it does not export them to
-SoftwareFactory. No schedules are added.
+local learning receipts. The pinned telemetry implementation stores sanitized
+artifacts in this repository's Actions storage; the caller explicitly keeps
+`share_with_software_factory: false`, so it does not export them to
+SoftwareFactory. No schedules or external telemetry destinations are added.
 
 ## Billing evidence and activation gates
 

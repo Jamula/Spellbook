@@ -14,6 +14,7 @@ const workflowPaths = {
   'reusable-board-pages.yml': '.github/workflows/softwarefactory-live-board.yml',
   'reusable-kpi-telemetry.yml': '.github/workflows/softwarefactory-kpi-telemetry.yml'
 };
+const shadowReplayPath = '.github/workflows/softwarefactory-shadow-replay.yml';
 
 test('consumer policy keeps the requested shadow safeguards', () => {
   assert.equal(policy.repository, 'Jamula/Spellbook');
@@ -59,7 +60,45 @@ test('all factory callers use one immutable matching pin and are enabled', () =>
     pins.push(use[1]);
   }
   assert.equal(new Set(pins).size, 1, 'Factory callers must use the same reviewed revision');
-  assert.match(read(workflowPaths['reusable-kpi-telemetry.yml']), /^\s*share_with_software_factory: true$/m);
+  assert.match(read(workflowPaths['reusable-kpi-telemetry.yml']), /^\s*share_with_software_factory: false$/m);
+});
+
+test('synthetic shadow replay remains a separately pinned read-only caller', () => {
+  const shadowReplay = read(shadowReplayPath);
+  assert.match(
+    shadowReplay,
+    /^    uses: Jamula\/SoftwareFactory\/\.github\/workflows\/shadow-tests\.yml@([0-9a-f]{40})$/m
+  );
+  assert.match(shadowReplay, /^permissions:\n  contents: read$/m);
+  assert.doesNotMatch(shadowReplay, /pull_request_target|:\s*write\b|secrets:|workflow_run:/);
+});
+
+test('consumer workflow gates remain non-weakening', () => {
+  const build = read('.github/workflows/build.yml');
+  for (const job of ['build', 'Test coverage', 'webkit-smoke', 'ios-safari-compat', 'release-readiness']) {
+    assert.ok(policy.checks.some(check => check.name === job), `Missing policy check: ${job}`);
+  }
+  assert.match(build, /^  webkit-smoke:$/m);
+  assert.match(build, /^  ios-safari-compat:$/m);
+  assert.match(build, /^  release-readiness:$/m);
+  assert.match(build, /CoverageChecker\/CoverageChecker\.csproj --configuration Release -- coverage\.cobertura\.xml --require-branch/);
+});
+
+test('read-only evaluators never execute consumer PR code with write permissions', () => {
+  for (const path of [
+    '.github/workflows/softwarefactory-automode.yml',
+    '.github/workflows/softwarefactory-kpi-telemetry.yml',
+    shadowReplayPath
+  ]) {
+    const workflow = read(path);
+    assert.doesNotMatch(workflow, /pull_request_target/);
+    assert.doesNotMatch(workflow, /:\s*write\b/, `${path} must remain read-only`);
+  }
+
+  const automode = read('.github/workflows/softwarefactory-automode.yml');
+  assert.match(automode, /^permissions:\n  contents: read\n  pull-requests: read\n  checks: read$/m);
+  assert.match(automode, /ref: \$\{\{ github\.sha \}\}/);
+  assert.doesNotMatch(automode, /persist-credentials:\s*true|secrets\./);
 });
 
 test('policy validation runs for merge queue candidates without shadow evaluation', () => {
@@ -112,4 +151,11 @@ test('the pinned factory validator accepts the proposed policy', {
   assert.equal(result.policy.effectivelyDisabled, false);
   assert.equal(result.policy.mode, 'shadow');
   assert.deepEqual(result.policy.mainRequiredChecks, policy.checks);
+
+  const stopped = parseRepositoryGatePolicyJson(
+    JSON.stringify({...policy, mode: 'disabled', killSwitch: true}),
+    {expectedRepositoryId: 1448979947}
+  );
+  assert.equal(stopped.valid, true, stopped.reason);
+  assert.equal(stopped.policy.effectivelyDisabled, true);
 });
