@@ -112,7 +112,7 @@ else if (selected is not null)
                 <Spellbook.Components.DeckStatistics Deck="selected" OnChanged="Persist" />
                 <section class="card-scan-panel" aria-label="Scan a card">
                     <h3>Scan a card from a photo or video</h3>
-                    <p>Choose a photo, an iPhone HEIC image, or a video. Scan a video locally to find cards across sampled frames, or scrub and capture one frame. Video OCR and stack-edge estimates run on this device; media is not uploaded. For better estimates, keep visible stack edges in focus; no fixed camera angle is required. Estimates are low-confidence and editable.</p>
+                    <p>Choose a photo, an iPhone HEIC image, or a video. Scan a video locally to find cards across sampled frames, or scrub and capture one frame. Video OCR keeps spatially separated card-title groups instead of treating background text as the title. Media is not uploaded. For better estimates, keep visible stack edges in focus; no fixed camera angle is required. Estimates are low-confidence and editable.</p>
                     <InputFile id="card-media-picker" OnChange="MediaSelected" accept="image/*,.heic,.heif,video/*,.mov,.mp4,.m4v,.webm,video/quicktime" multiple />
                     @if (!string.IsNullOrEmpty(videoUrl))
                     {
@@ -137,11 +137,12 @@ else if (selected is not null)
                         <section class="video-scan-review" aria-label="Video card scan review">
                             <h4>Review cards found in video</h4>
                             <p>Repeated sightings in nearby frames are combined. Any detected stack quantity is a low-confidence estimate from visible edges; correct it before adding.</p>
+                            <p class="muted">Optional spelling correction sends only candidate card names to Scryfall. It never sends the video, frame images, raw OCR text, or other deck contents.</p>
                             @foreach (var candidate in videoCandidates)
                             {
                                 <div class="video-candidate">
-                                    <label>Card name<input maxlength="200" @bind="candidate.Name" /></label>
-                                    <label>Quantity<input type="number" min="1" max="250" @bind="candidate.Quantity" /></label>
+                                    <label>Card name<input maxlength="200" @bind="candidate.Name" @bind:event="oninput" @bind:after="() => InvalidateVideoCandidateVerification(candidate)" disabled="@mediaBusy" /></label>
+                                    <label>Quantity<input type="number" min="1" max="250" @bind="candidate.Quantity" disabled="@mediaBusy" /></label>
                                     @if (!string.IsNullOrEmpty(candidate.ReviewLabel))
                                     {
                                         <small class="video-candidate-uncertain">@candidate.ReviewLabel</small>
@@ -149,6 +150,8 @@ else if (selected is not null)
                                     <small>@candidate.EstimateLabel</small>
                                 </div>
                             }
+                            <button class="secondary" @onclick="VerifyVideoCandidates" disabled="@mediaBusy">Verify candidate names with Scryfall</button>
+                            @if (!string.IsNullOrEmpty(videoNameVerificationMessage)) { <p role="status" class="muted">@videoNameVerificationMessage</p> }
                             <button @onclick="AddVideoCandidates" disabled="@mediaBusy">Add reviewed cards</button>
                         </section>
                     }
@@ -232,6 +235,7 @@ else
     private int videoScanProgress;
     private int videoScanTotal;
     private string videoScanMessage = "";
+    private string videoNameVerificationMessage = "";
     private List<VideoCardCandidate> videoCandidates = [];
     private ScryfallCard? selectedCardMetadata;
     private bool visualMode = true;
@@ -677,7 +681,7 @@ else
             if (generation != scanGeneration) return;
             mediaMessage = Spellbook.Services.VideoCardCandidateBuilder.DescribeCaptureFailure(ex.Message);
         }
-        finally { mediaBusy = false; }
+        finally { if (generation == scanGeneration) mediaBusy = false; }
     }
 
 
@@ -696,6 +700,7 @@ else
         var generation = scanGeneration;
         mediaBusy = true; videoScanActive = true; videoScanProgress = 0; videoScanTotal = 0;
         videoCandidates.Clear(); videoScanMessage = "Preparing on-device OCR. The first scan downloads OCR assets.";
+        videoNameVerificationMessage = "";
         using var callback = DotNetObjectReference.Create(this);
         try
         {
@@ -706,7 +711,29 @@ else
                 frame.GetProperty("text").GetString() ?? "",
                 frame.TryGetProperty("stackCountEstimate", out var estimate) && estimate.ValueKind == System.Text.Json.JsonValueKind.Number && estimate.TryGetInt32(out var count) ? count : null,
                 frame.TryGetProperty("sampleIndex", out var sampleIndex) && sampleIndex.TryGetInt32(out var index) ? index : -1,
-                frame.TryGetProperty("ocrConfidence", out var confidence) && confidence.ValueKind == System.Text.Json.JsonValueKind.Number && confidence.TryGetDouble(out var ocrConf) ? ocrConf : null)).ToList();
+                frame.TryGetProperty("ocrConfidence", out var confidence) && confidence.ValueKind == System.Text.Json.JsonValueKind.Number && confidence.TryGetDouble(out var ocrConf) ? ocrConf : null,
+                frame.TryGetProperty("segments", out var segments) && segments.ValueKind == System.Text.Json.JsonValueKind.Array
+                    ? segments.EnumerateArray()
+                        .Where(segment => segment.TryGetProperty("text", out var text) && text.ValueKind == System.Text.Json.JsonValueKind.String)
+                        .Select(segment => new Spellbook.Services.VideoOcrSegment(
+                            segment.GetProperty("text").GetString() ?? "",
+                            segment.TryGetProperty("confidence", out var segmentConfidence) &&
+                                segmentConfidence.ValueKind == System.Text.Json.JsonValueKind.Number &&
+                                segmentConfidence.TryGetDouble(out var segmentConf)
+                                    ? segmentConf
+                                    : null,
+                            segment.TryGetProperty("isLikelyTitleRow", out var likelyTitleRow) &&
+                                (likelyTitleRow.ValueKind == System.Text.Json.JsonValueKind.True ||
+                                    likelyTitleRow.ValueKind == System.Text.Json.JsonValueKind.False)
+                                    ? likelyTitleRow.GetBoolean()
+                                    : null,
+                            segment.TryGetProperty("height", out var textHeight) &&
+                                textHeight.ValueKind == System.Text.Json.JsonValueKind.Number &&
+                                textHeight.TryGetDouble(out var height)
+                                    ? height
+                                    : null))
+                        .ToList()
+                    : null)).ToList();
             var uniformFrames = result.TryGetProperty("uniformFrames", out var uniform) && uniform.ValueKind == System.Text.Json.JsonValueKind.Number && uniform.TryGetInt32(out var uniformCount) ? uniformCount : 0;
             videoCandidates = Spellbook.Services.VideoCardCandidateBuilder.Build(frames);
             videoScanMessage = Spellbook.Services.VideoCardCandidateBuilder.DescribeScanCompletion(
@@ -725,6 +752,59 @@ else
         {
             if (generation == scanGeneration) { videoScanActive = false; mediaBusy = false; }
         }
+    }
+
+    private async Task VerifyVideoCandidates()
+    {
+        if (selected is null || mediaBusy || videoCandidates.Count == 0) return;
+        var generation = scanGeneration;
+        mediaBusy = true;
+        videoNameVerificationMessage = "Checking candidate card-name spellings with Scryfall…";
+        var corrected = 0;
+        var unmatched = 0;
+        try
+        {
+            foreach (var candidate in videoCandidates.ToList())
+            {
+                var sourceName = candidate.Name.Trim();
+                if (string.IsNullOrWhiteSpace(sourceName)) continue;
+                var result = await JS.InvokeAsync<ScryfallCard?>("spellbookScryfall.fuzzy", sourceName);
+                if (generation != scanGeneration) return;
+                if (!string.Equals(candidate.Name.Trim(), sourceName, StringComparison.Ordinal))
+                    continue;
+                if (result is null || string.IsNullOrWhiteSpace(result.Name))
+                {
+                    candidate.IsNameVerified = false;
+                    unmatched++;
+                    continue;
+                }
+                if (!string.Equals(candidate.Name, result.Name, StringComparison.Ordinal))
+                    corrected++;
+                candidate.Name = result.Name.Trim();
+                candidate.IsNameVerified = true;
+            }
+            videoNameVerificationMessage = corrected > 0
+                ? $"Corrected {corrected} candidate name(s). {unmatched} remained unmatched; review every name before adding."
+                : unmatched > 0
+                    ? $"{unmatched} candidate name(s) did not match. Review or edit them before adding."
+                    : "All candidate names match Scryfall. Review quantities before adding.";
+        }
+        catch (JSException)
+        {
+            if (generation != scanGeneration) return;
+            videoNameVerificationMessage = "Scryfall name correction is unavailable. Existing candidates and edits were preserved.";
+        }
+        finally
+        {
+            if (generation == scanGeneration) mediaBusy = false;
+        }
+    }
+
+    private void InvalidateVideoCandidateVerification(VideoCardCandidate candidate)
+    {
+        candidate.IsNameVerified = false;
+        candidate.IsUncertainName = true;
+        videoNameVerificationMessage = "";
     }
 
     private async Task CancelVideoScan()
@@ -757,13 +837,45 @@ else
         mediaMessage = "Reading card text locally. The first run may take a while while OCR assets download.";
         try
         {
-            var text = await JS.InvokeAsync<string>("spellbookMedia.recognize", photo);
+            var result = await JS.InvokeAsync<System.Text.Json.JsonElement>("spellbookMedia.recognizeDetailed", photo);
             if (generation != scanGeneration) return;
             // A new OCR result invalidates any earlier Scryfall verification for this photo.
             ClearVerificationState();
+            var text = result.TryGetProperty("text", out var recognized) &&
+                recognized.ValueKind == System.Text.Json.JsonValueKind.String
+                    ? recognized.GetString() ?? ""
+                    : "";
             recognizedText = text.Trim();
             // OCR can mistake card names for other printed text. Every candidate must be confirmed.
-            candidateName = Spellbook.Services.CardTitleExtractor.FromOcr(recognizedText);
+            var segments = result.TryGetProperty("segments", out var ocrSegments) &&
+                ocrSegments.ValueKind == System.Text.Json.JsonValueKind.Array
+                    ? ocrSegments.EnumerateArray()
+                        .Where(segment => segment.TryGetProperty("text", out var segmentText) &&
+                            segmentText.ValueKind == System.Text.Json.JsonValueKind.String)
+                        .Select(segment => Spellbook.Services.CardTitleExtractor.Candidate(
+                            segment.GetProperty("text").GetString(),
+                            segment.TryGetProperty("confidence", out var segmentConfidence) &&
+                                segmentConfidence.ValueKind == System.Text.Json.JsonValueKind.Number &&
+                                segmentConfidence.TryGetDouble(out var confidence)
+                                    ? confidence
+                                    : null,
+                            segment.TryGetProperty("isLikelyTitleRow", out var likelyTitleRow) &&
+                                (likelyTitleRow.ValueKind == System.Text.Json.JsonValueKind.True ||
+                                    likelyTitleRow.ValueKind == System.Text.Json.JsonValueKind.False)
+                                    ? likelyTitleRow.GetBoolean()
+                                    : null,
+                            segment.TryGetProperty("height", out var textHeight) &&
+                                textHeight.ValueKind == System.Text.Json.JsonValueKind.Number &&
+                                textHeight.TryGetDouble(out var height)
+                                    ? height
+                                    : null))
+                        .Where(candidate => candidate is not null)
+                        .Cast<Spellbook.Services.OcrTitleCandidate>()
+                        .ToList()
+                    : [];
+            candidateName = segments.Count > 0
+                ? segments.FirstOrDefault(candidate => candidate.IsLikelyTitleRow != false)?.Name ?? ""
+                : Spellbook.Services.CardTitleExtractor.FromOcr(recognizedText);
             mediaMessage = string.IsNullOrWhiteSpace(candidateName)
                 ? "No readable card title found. Enter the card name yourself."
                 : "Review and correct the proposed card name before adding it.";
@@ -773,10 +885,7 @@ else
             if (generation != scanGeneration) return;
             mediaMessage = "On-device OCR is unavailable. You can still type the card name manually.";
         }
-        finally
-        {
-            mediaBusy = false;
-        }
+        finally { if (generation == scanGeneration) mediaBusy = false; }
     }
 
     private async Task ConfirmScannedCard()
@@ -802,10 +911,12 @@ else
     private void ClearScan()
     {
         scanGeneration++;
+        mediaBusy = false;
         videoCandidates.Clear();
         videoScanMessage = "";
         if (videoScanActive) _ = JS.InvokeVoidAsync("spellbookMedia.cancelVideoScan");
         videoScanActive = false;
+        videoNameVerificationMessage = "";
         mediaNames.Clear();
         previewDataUrl = null;
         if (videoUrl is not null) _ = JS.InvokeVoidAsync("spellbookMedia.releaseVideo");

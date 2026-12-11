@@ -7,7 +7,7 @@ const source = await readFile(new URL('../Spellbook/wwwroot/js/scryfall.js', imp
 
 function client(fetchImpl, documentImpl = { getElementById: () => null }) {
   const window = {};
-  vm.runInNewContext(source, { window, fetch: fetchImpl, document: documentImpl });
+  vm.runInNewContext(source, { window, fetch: fetchImpl, document: documentImpl, setTimeout });
   return window.spellbookScryfall;
 }
 
@@ -66,6 +66,68 @@ test('short and overlong queries do not call Scryfall', async () => {
   assert.deepEqual([...(await api.autocomplete('A'))], []);
   assert.deepEqual([...(await api.autocomplete('x'.repeat(161)))], []);
   assert.equal(count, 0);
+});
+
+test('fuzzy lookup corrects OCR spelling and preserves card metadata', async () => {
+  const requests = [];
+  const api = client(async url => {
+    requests.push(url);
+    return {
+      ok: true,
+      json: async () => ({
+        object: 'card',
+        name: 'Adarkar Valkyrie',
+        cmc: 6,
+        mana_cost: '{4}{W}{W}',
+        type_line: 'Snow Creature — Angel',
+        colors: ['W'],
+        image_uris: { small: 'https://cards.scryfall.io/small/front/a/b/valkyrie.jpg' }
+      })
+    };
+  });
+
+  const result = await api.fuzzy('Adarkar Vi');
+
+  assert.equal(result.name, 'Adarkar Valkyrie');
+  assert.equal(result.manaValue, 6);
+  assert.equal(result.imageUrl, 'https://cards.scryfall.io/small/front/a/b/valkyrie.jpg');
+  assert.equal(new URL(requests[0]).pathname, '/cards/named');
+  assert.equal(new URL(requests[0]).searchParams.get('fuzzy'), 'Adarkar Vi');
+});
+
+test('fuzzy lookup fails closed for missing or invalid candidate names', async () => {
+  let calls = 0;
+  const api = client(async () => {
+    calls++;
+    return { ok: false, status: 404 };
+  });
+
+  assert.equal(await api.fuzzy(''), null);
+  assert.equal(await api.fuzzy('x'.repeat(201)), null);
+  assert.equal(await api.fuzzy('Unknown card'), null);
+  assert.equal(calls, 1);
+});
+
+test('exact and fuzzy lookups share card-face metadata mapping', async () => {
+  const card = {
+    object: 'card',
+    name: 'Test // Card',
+    card_faces: [
+      {
+        mana_cost: '{1}{U}',
+        type_line: 'Instant',
+        image_uris: { small: 'https://cards.scryfall.io/small/front/a/b/two-sided.jpg' }
+      },
+      {
+        mana_cost: '{2}{R}',
+        type_line: 'Sorcery'
+      }
+    ],
+    colors: ['U', 'R']
+  };
+  const api = client(async () => ({ ok: true, json: async () => card }));
+
+  assert.deepEqual(await api.exact('Test // Card'), await api.fuzzy('Test Card'));
 });
 
 test('keyboard-active suggestion scrolls within its nearest container', () => {

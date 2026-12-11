@@ -118,6 +118,161 @@ test('video scanning waits for metadata and a decoded first frame', async () => 
   assert.equal(result.cancelled, false);
 });
 
+test('video scan preserves spatial OCR title groups from separate cards', async () => {
+  const video = createVideo();
+  video.duration = 0.05;
+  video.readyState = 2;
+  const words = [
+    { text: 'Baneslayer', confidence: 94, bbox: { x0: 100, y0: 440, x1: 210, y1: 458 } },
+    { text: 'Angel', confidence: 96, bbox: { x0: 230, y0: 439, x1: 282, y1: 458 } },
+    { text: '{R}', confidence: 98, bbox: { x0: 300, y0: 442, x1: 326, y1: 458 } },
+    { text: 'Adarkar', confidence: 62, bbox: { x0: 720, y0: 441, x1: 806, y1: 459 } },
+    { text: 'Vi', confidence: 34, bbox: { x0: 825, y0: 442, x1: 850, y1: 458 } },
+    { text: 'Flying,', confidence: 86, bbox: { x0: 110, y0: 730, x1: 185, y1: 748 } },
+    { text: 'first', confidence: 88, bbox: { x0: 200, y0: 730, x1: 240, y1: 748 } },
+    { text: 'strike', confidence: 89, bbox: { x0: 255, y0: 729, x1: 310, y1: 748 } },
+    { text: 'Opt', confidence: 91, bbox: { x0: 120, y0: 900, x1: 155, y1: 920 } },
+    { text: 'Incinerate', confidence: 96, bbox: { x0: 100, y0: 1030, x1: 205, y1: 1048 } },
+    { text: '1', confidence: 95, bbox: { x0: 225, y0: 1030, x1: 235, y1: 1048 } },
+    { text: 'R', confidence: 94, bbox: { x0: 250, y0: 1030, x1: 262, y1: 1048 } },
+    { text: 'Incinerate', confidence: 96, bbox: { x0: 100, y0: 1080, x1: 205, y1: 1098 } },
+    { text: '{1}{R}', confidence: 95, bbox: { x0: 225, y0: 1080, x1: 282, y1: 1098 } },
+    { text: 'Creature', confidence: 96, bbox: { x0: 100, y0: 1120, x1: 175, y1: 1138 } },
+    { text: '—', confidence: 94, bbox: { x0: 195, y0: 1120, x1: 215, y1: 1138 } },
+    { text: 'Angel', confidence: 97, bbox: { x0: 235, y0: 1120, x1: 290, y1: 1138 } }
+  ];
+  const media = createMedia(video, async () => ({
+    data: { text: 'combined full-frame OCR', confidence: 41, words }
+  }));
+
+  const result = await media.scanVideo('video-preview');
+
+  assert.equal(result.frames.length, 1);
+  assert.deepEqual(
+    [...result.frames[0].segments].map(segment => segment.text),
+    ['Baneslayer Angel {R}', 'Adarkar Vi', 'Flying, first strike', 'Opt', 'Incinerate 1 R', 'Incinerate {1}{R}', 'Creature — Angel']
+  );
+  assert.equal(result.frames[0].segments[0].confidence, 95);
+  assert.equal(result.frames[0].text, 'combined full-frame OCR');
+});
+
+test('video scan drops spatially split mana-only title-row groups', async () => {
+  const video = createVideo();
+  video.duration = 0.05;
+  video.readyState = 2;
+  const words = [
+    { text: 'Counterspell', confidence: 98, bbox: { x0: 100, y0: 100, x1: 215, y1: 118 } },
+    { text: '{U}{U}', confidence: 97, bbox: { x0: 360, y0: 100, x1: 418, y1: 118 } }
+  ];
+  const media = createMedia(video, async () => ({
+    data: { text: 'Counterspell {U}{U}', confidence: 96, words }
+  }));
+
+  const result = await media.scanVideo('video-preview');
+
+  assert.equal(result.frames.length, 1);
+  assert.deepEqual(
+    [...result.frames[0].segments].map(segment => segment.text),
+    ['Counterspell']
+  );
+});
+
+test('detailed OCR retains title-size evidence for artist footer names', async () => {
+  const video = createVideo();
+  const words = [
+    { text: 'Cloudhoof', confidence: 95, bbox: { x0: 100, y0: 100, x1: 196, y1: 124 } },
+    { text: 'Kirin', confidence: 96, bbox: { x0: 208, y0: 100, x1: 260, y1: 124 } },
+    { text: 'Spirit', confidence: 94, bbox: { x0: 100, y0: 250, x1: 151, y1: 266 } },
+    { text: '—', confidence: 92, bbox: { x0: 165, y0: 250, x1: 180, y1: 266 } },
+    { text: 'Spirit', confidence: 95, bbox: { x0: 195, y0: 250, x1: 246, y1: 266 } },
+    { text: 'Chris', confidence: 99, bbox: { x0: 100, y0: 850, x1: 137, y1: 860 } },
+    { text: 'Rahn', confidence: 99, bbox: { x0: 146, y0: 850, x1: 175, y1: 860 } }
+  ];
+  const media = createMedia(video, async () => ({
+    data: { text: 'Cloudhoof Kirin\nSpirit — Spirit\nChris Rahn', confidence: 97, words }
+  }));
+
+  const result = await media.recognizeDetailed('data:image/jpeg;base64,AA==');
+  const title = result.segments.find(segment => segment.text === 'Cloudhoof Kirin');
+  const footer = result.segments.find(segment => segment.text === 'Chris Rahn');
+
+  assert.equal(title.isLikelyTitleRow, true);
+  assert.equal(title.height, 24);
+  assert.equal(footer.isLikelyTitleRow, false);
+  assert.equal(footer.height, 10);
+});
+
+test('detailed OCR calculates height and center from each spatial group', async () => {
+  const video = createVideo();
+  const words = [
+    { text: 'Baneslayer', confidence: 95, bbox: { x0: 100, y0: 100, x1: 210, y1: 124 } },
+    { text: 'Angel', confidence: 96, bbox: { x0: 225, y0: 100, x1: 275, y1: 124 } },
+    { text: 'Flying,', confidence: 95, bbox: { x0: 430, y0: 105, x1: 485, y1: 119 } },
+    { text: 'first', confidence: 95, bbox: { x0: 500, y0: 105, x1: 530, y1: 119 } },
+    { text: 'strike,', confidence: 95, bbox: { x0: 545, y0: 105, x1: 595, y1: 119 } },
+    { text: 'lifelink,', confidence: 95, bbox: { x0: 610, y0: 105, x1: 670, y1: 119 } },
+    { text: 'vigilance', confidence: 95, bbox: { x0: 685, y0: 105, x1: 755, y1: 119 } }
+  ];
+  const media = createMedia(video, async () => ({
+    data: { text: 'Baneslayer Angel Flying, first strike, lifelink, vigilance', confidence: 95, words }
+  }));
+
+  const result = await media.recognizeDetailed('data:image/jpeg;base64,AA==');
+  const title = result.segments.find(segment => segment.text === 'Baneslayer Angel');
+  const rules = result.segments.find(segment => segment.text.startsWith('Flying, first strike'));
+
+  assert.equal(title.height, 24);
+  assert.equal(title.y, 112);
+  assert.equal(rules.height, 14);
+  assert.equal(rules.y, 112);
+});
+
+test('detailed OCR does not compare titles from vertically separated overlapping cards', async () => {
+  const video = createVideo();
+  const words = [
+    { text: 'Baneslayer', confidence: 95, bbox: { x0: 100, y0: 100, x1: 210, y1: 124 } },
+    { text: 'Angel', confidence: 95, bbox: { x0: 225, y0: 100, x1: 275, y1: 124 } },
+    { text: 'Oblivion', confidence: 95, bbox: { x0: 100, y0: 230, x1: 180, y1: 248 } },
+    { text: 'Ring', confidence: 95, bbox: { x0: 195, y0: 230, x1: 235, y1: 248 } }
+  ];
+  const media = createMedia(video, async () => ({
+    data: { text: 'Baneslayer Angel\nOblivion Ring', confidence: 95, words }
+  }));
+
+  const result = await media.recognizeDetailed('data:image/jpeg;base64,AA==');
+  const baneslayer = result.segments.find(segment => segment.text === 'Baneslayer Angel');
+  const oblivion = result.segments.find(segment => segment.text === 'Oblivion Ring');
+
+  assert.equal(baneslayer.isLikelyTitleRow, true);
+  assert.equal(oblivion.isLikelyTitleRow, true);
+});
+
+test('detailed OCR scopes title-size peers to vertically separated cards at different scales', async () => {
+  const video = createVideo();
+  const words = [
+    { text: 'Lightning', confidence: 98, bbox: { x0: 100, y0: 100, x1: 205, y1: 124 } },
+    { text: 'Bolt', confidence: 99, bbox: { x0: 220, y0: 100, x1: 265, y1: 124 } },
+    { text: 'Chris', confidence: 99, bbox: { x0: 100, y0: 850, x1: 137, y1: 860 } },
+    { text: 'Rahn', confidence: 99, bbox: { x0: 146, y0: 850, x1: 175, y1: 860 } },
+    { text: 'Counterspell', confidence: 99, bbox: { x0: 105, y0: 1000, x1: 270, y1: 1018 } },
+    { text: 'Mark', confidence: 99, bbox: { x0: 100, y0: 1700, x1: 132, y1: 1710 } },
+    { text: 'Tedin', confidence: 99, bbox: { x0: 141, y0: 1700, x1: 175, y1: 1710 } }
+  ];
+  const media = createMedia(video, async () => ({
+    data: { text: 'Lightning Bolt\nChris Rahn\nCounterspell\nMark Tedin', confidence: 98, words }
+  }));
+
+  const result = await media.recognizeDetailed('data:image/jpeg;base64,AA==');
+  const segment = text => result.segments.find(candidate => candidate.text === text);
+
+  assert.equal(segment('Lightning Bolt').height, 24);
+  assert.equal(segment('Lightning Bolt').isLikelyTitleRow, true);
+  assert.equal(segment('Counterspell').height, 18);
+  assert.equal(segment('Counterspell').isLikelyTitleRow, true);
+  assert.equal(segment('Chris Rahn').isLikelyTitleRow, false);
+  assert.equal(segment('Mark Tedin').isLikelyTitleRow, false);
+});
+
 test('cancelling while metadata is loading stops the scan without capturing a frame', async () => {
   const video = createVideo();
   const media = createMedia(video);

@@ -29,11 +29,126 @@ window.spellbookMedia = (() => {
     const confidence = typeof result?.data?.confidence === "number" && Number.isFinite(result.data.confidence)
       ? Math.round(result.data.confidence * 10) / 10
       : null;
-    return { text: result?.data?.text || "", confidence };
+    return {
+      text: result?.data?.text || "",
+      confidence,
+      segments: ocrTitleSegments(result?.data?.words)
+    };
   }
   async function recognize(imageDataUrl) {
     const result = await recognizeDetailed(imageDataUrl);
     return result.text;
+  }
+
+  function ocrTitleSegments(words) {
+    if (!Array.isArray(words)) return [];
+    const rows = [];
+    for (const word of words) {
+      const box = word?.bbox;
+      if (!box || ![box.x0, box.y0, box.x1, box.y1].every(Number.isFinite)) continue;
+      const rawText = String(word.text || "").trim();
+      const manaToken = /^(?:\{(?:\d{1,2}|[WUBRGCXS]|[WUBRG]\/[WUBRG])\})+$/i.test(rawText) ||
+        /^\d{1,2}$/.test(rawText) ||
+        /^[WUBRGCXS]$/i.test(rawText);
+      const typeSeparator = /^[-—–]+$/.test(rawText);
+      const text = manaToken || typeSeparator ? (typeSeparator ? "—" : rawText) : rawText
+        .replace(/^[^\p{L}\p{N}']+/u, "")
+        .replace(/[^\p{L}\p{N}'’.,:/-]+$/u, "");
+      if ((!manaToken && !typeSeparator && !/[\p{L}]/u.test(text)) || text.length > 50) continue;
+      const height = Math.max(1, box.y1 - box.y0);
+      const center = (box.y0 + box.y1) / 2;
+      let row = rows.find(existing =>
+        Math.abs(existing.center - center) <= Math.max(8, Math.min(existing.height, height) * 0.8));
+      if (!row) {
+        row = { center, height, words: [] };
+        rows.push(row);
+      } else {
+        const count = row.words.length;
+        row.center = (row.center * count + center) / (count + 1);
+        row.height = (row.height * count + height) / (count + 1);
+      }
+      row.words.push({
+        text,
+        x0: box.x0,
+        x1: box.x1,
+        y0: box.y0,
+        y1: box.y1,
+        height,
+        center,
+        confidence: Number.isFinite(word.confidence) ? word.confidence : null,
+        manaToken,
+        typeSeparator
+      });
+    }
+    const segments = [];
+    for (const row of rows) {
+      row.words.sort((a, b) => a.x0 - b.x0);
+      const groups = [];
+      let group = [];
+      for (const word of row.words) {
+        const previous = group[group.length - 1];
+        const gap = previous ? word.x0 - previous.x1 : 0;
+        const split = previous && gap > Math.max(22, Math.max(previous.height, word.height) * 2.1);
+        if (split) {
+          groups.push(group);
+          group = [];
+        }
+        group.push(word);
+      }
+      if (group.length) groups.push(group);
+      for (const wordsInGroup of groups) {
+        if (wordsInGroup.every(word => word.manaToken || word.typeSeparator)) continue;
+        const text = wordsInGroup.map(word => word.text).join(" ").trim();
+        if (text.length < 3 || text.length > 80) continue;
+        const confidenceValues = wordsInGroup
+          .filter(word => !word.manaToken && !word.typeSeparator)
+          .map(word => word.confidence)
+          .filter(value => value !== null);
+        const confidence = confidenceValues.length
+          ? Math.round(confidenceValues.reduce((sum, value) => sum + value, 0) / confidenceValues.length * 10) / 10
+          : null;
+        const y0 = Math.min(...wordsInGroup.map(word => word.y0));
+        const y1 = Math.max(...wordsInGroup.map(word => word.y1));
+        segments.push({
+          text,
+          confidence,
+          x: Math.min(...wordsInGroup.map(word => word.x0)),
+          y: (y0 + y1) / 2,
+          height: y1 - y0,
+          width: Math.max(...wordsInGroup.map(word => word.x1)) - Math.min(...wordsInGroup.map(word => word.x0))
+        });
+      }
+    }
+    for (const segment of segments) {
+      const peers = segments.filter(other => {
+        const overlap = Math.min(segment.x + segment.width, other.x + other.width) -
+          Math.max(segment.x, other.x);
+        if (overlap < Math.min(segment.width, other.width) * 0.3) return false;
+        const verticalGap = Math.max(
+          0,
+          Math.abs(segment.y - other.y) - (segment.height + other.height) / 2
+        );
+        const scaleRatio = Math.min(segment.height, other.height) /
+          Math.max(segment.height, other.height);
+        if (scaleRatio >= 0.7) {
+          return verticalGap <= Math.max(36, Math.max(segment.height, other.height) * 2.5);
+        }
+        // Much smaller rows still provide footer context without allowing one card's
+        // title scale to suppress a title on another card.
+        return true;
+      });
+      const largestPeerHeight = Math.max(...peers.map(peer => peer.height));
+      const relativeHeight = segment.height / largestPeerHeight;
+      segment.isLikelyTitleRow = relativeHeight >= 0.82
+        ? true
+        : relativeHeight >= 0.7
+          ? null
+          : false;
+    }
+    return segments
+      .filter(segment => segment.text.split(/\s+/).length >= 2 || segment.text.length >= 3)
+      .sort((a, b) => a.y - b.y || a.x - b.x)
+      .slice(0, 80);
   }
 
   // Only the user-selected local File is read. A conversion library may be
@@ -472,10 +587,12 @@ window.spellbookMedia = (() => {
           for (let i = 3; i < smooth.length - 3; i++) {
             if (smooth[i] > mean * 2.2 && smooth[i] >= smooth[i - 1] && smooth[i] >= smooth[i + 1] && (!peaks.length || i - peaks[peaks.length - 1] >= 3)) peaks.push(i);
           }
-          if (peaks.length >= 3 && (!best || peaks.length > best.count)) best = { count: peaks.length };
+          if (peaks.length >= 4 && peaks.length <= 20 && (!best || peaks.length > best.count)) {
+            best = { count: peaks.length };
+          }
         }
         // A weak visual heuristic only; face-on cards and unclear edges stay unavailable.
-        resolve(best && best.count >= 4 ? { count: Math.max(2, Math.min(250, best.count)), confidence: "low" } : null);
+        resolve(best ? { count: best.count, confidence: "low" } : null);
       };
       image.onerror = () => resolve(null);
       image.src = dataUrl;
@@ -525,6 +642,7 @@ window.spellbookMedia = (() => {
           time: times[i],
           text: ocr.text,
           ocrConfidence: ocr.confidence,
+          segments: ocr.segments,
           stackCountEstimate: stack?.count ?? null,
           stackConfidence: stack?.confidence ?? "unavailable",
           sampleIndex: i
@@ -556,5 +674,5 @@ window.spellbookMedia = (() => {
   }
   window.addEventListener("pagehide", releaseVideo);
 
-  return { recognize, convertHeic, prepareVideo, captureFrame, scanVideo, cancelVideoScan, estimateStackEdges, releaseVideo };
+  return { recognize, recognizeDetailed, convertHeic, prepareVideo, captureFrame, scanVideo, cancelVideoScan, estimateStackEdges, releaseVideo };
 })();
