@@ -86,7 +86,7 @@ public sealed class DeckStoreTests
         TestChecks.AreEqual("spellbookStorage.download", js.LastCall);
         TestChecks.IsTrue(System.Text.RegularExpressions.Regex.IsMatch(
             TestChecks.IsType<string>(js.LastArguments[0]),
-            @"^\d{4}-\d{2}-\d{2}-local-decks-[A-Za-z0-9._-]+\.json$"));
+            @"^\d{4}-\d{2}-\d{2}-local-decks-[A-Za-z0-9._-]+-[0-9a-f]{32}\.json$"));
         var imported = TestChecks.Single(store.ParseImport(TestChecks.IsType<string>(js.LastArguments[1])));
         TestChecks.AreEqual(deck.Id, imported.Id);
         TestChecks.AreEqual(deck.Name, imported.Name);
@@ -96,12 +96,13 @@ public sealed class DeckStoreTests
     public void BackupFileNameUsesLocalDateSanitizedIdentityAndAppVersion()
     {
         var localDate = new DateTime(2026, 2, 3, 23, 59, 0, DateTimeKind.Local);
-        TestChecks.AreEqual("2026-02-03-local-decks-1.2.3.json",
-            DeckBackupFileName.Create(null, "1.2.3+build.45", localDate));
-        TestChecks.AreEqual("2026-02-03-Alice_7-unsafe-decks-1.2.3.json",
-            DeckBackupFileName.Create(" Alice_7/unsafe ", "1.2.3", localDate));
-        TestChecks.AreEqual("2026-02-03-eyJplayer-decks-1.2.3.json",
-            DeckBackupFileName.Create("eyJplayer", "1.2.3", localDate));
+        var uniqueId = Guid.Parse("0123456789abcdef0123456789abcdef");
+        TestChecks.AreEqual("2026-02-03-local-decks-1.2.3-0123456789abcdef0123456789abcdef.json",
+            DeckBackupFileName.Create(null, "1.2.3+build.45", localDate, uniqueId));
+        TestChecks.AreEqual("2026-02-03-Alice_7-unsafe-decks-1.2.3-0123456789abcdef0123456789abcdef.json",
+            DeckBackupFileName.Create(" Alice_7/unsafe ", "1.2.3", localDate, uniqueId));
+        TestChecks.AreEqual("2026-02-03-eyJplayer-decks-1.2.3-0123456789abcdef0123456789abcdef.json",
+            DeckBackupFileName.Create("eyJplayer", "1.2.3", localDate, uniqueId));
 
         var currentVersion = DeckBackupFileName.CurrentAppVersion();
         TestChecks.IsFalse(string.IsNullOrWhiteSpace(currentVersion));
@@ -117,8 +118,9 @@ public sealed class DeckStoreTests
     public void BackupFileNamePreservesDottedHandlesThatAreNotJwts(string handle, string expected)
     {
         var localDate = new DateTime(2026, 2, 3, 12, 0, 0, DateTimeKind.Local);
-        TestChecks.AreEqual($"2026-02-03-{expected}-decks-0.1.1.json",
-            DeckBackupFileName.Create(handle, "0.1.1", localDate));
+        var uniqueId = Guid.Parse("0123456789abcdef0123456789abcdef");
+        TestChecks.AreEqual($"2026-02-03-{expected}-decks-0.1.1-0123456789abcdef0123456789abcdef.json",
+            DeckBackupFileName.Create(handle, "0.1.1", localDate, uniqueId));
     }
 
     [TestMethod]
@@ -130,8 +132,23 @@ public sealed class DeckStoreTests
     public void BackupFileNameNeverIncludesEmailsOrTokens(string sensitiveValue)
     {
         var localDate = new DateTime(2026, 2, 3, 12, 0, 0, DateTimeKind.Local);
-        TestChecks.AreEqual("2026-02-03-local-decks-0.1.1.json",
-            DeckBackupFileName.Create(sensitiveValue, "0.1.1", localDate));
+        var uniqueId = Guid.Parse("0123456789abcdef0123456789abcdef");
+        TestChecks.AreEqual("2026-02-03-local-decks-0.1.1-0123456789abcdef0123456789abcdef.json",
+            DeckBackupFileName.Create(sensitiveValue, "0.1.1", localDate, uniqueId));
+    }
+
+    [TestMethod]
+    public void BackupFileNameDistinguishesOtherwiseIdenticalBackups()
+    {
+        var localDate = new DateTime(2026, 2, 3, 12, 0, 0, DateTimeKind.Local);
+        var first = DeckBackupFileName.Create(
+            "Alice", "1.2.3", localDate, Guid.Parse("0123456789abcdef0123456789abcdef"));
+        var second = DeckBackupFileName.Create(
+            "Alice", "1.2.3", localDate, Guid.Parse("fedcba9876543210fedcba9876543210"));
+
+        TestChecks.AreNotEqual(first, second);
+        StringAssert.EndsWith(first, "-0123456789abcdef0123456789abcdef.json");
+        StringAssert.EndsWith(second, "-fedcba9876543210fedcba9876543210.json");
     }
 
     [TestMethod]
@@ -184,7 +201,7 @@ public sealed class DeckStoreTests
         TestChecks.AreEqual("spellbookStorage.share", js.LastCall);
         TestChecks.IsTrue(System.Text.RegularExpressions.Regex.IsMatch(
             TestChecks.IsType<string>(js.LastArguments[0]),
-            @"^\d{4}-\d{2}-\d{2}-local-decks-[A-Za-z0-9._-]+\.json$"));
+            @"^\d{4}-\d{2}-\d{2}-local-decks-[A-Za-z0-9._-]+-[0-9a-f]{32}\.json$"));
         var shared = TestChecks.Single(store.ParseImport(TestChecks.IsType<string>(js.LastArguments[1])));
         TestChecks.AreEqual(deck.Name, shared.Name);
 
@@ -481,7 +498,7 @@ public sealed class DeckStoreTests
         TestChecks.AreEqual("spellbookStorage.download", runtime.LastCall);
         TestChecks.IsTrue(System.Text.RegularExpressions.Regex.IsMatch(
             TestChecks.IsType<string>(runtime.LastArguments[0]),
-            @"^\d{4}-\d{2}-\d{2}-local-decks-[A-Za-z0-9._-]+\.json$"));
+            @"^\d{4}-\d{2}-\d{2}-local-decks-[A-Za-z0-9._-]+-[0-9a-f]{32}\.json$"));
         TestChecks.AreEqual("corrupted backup", runtime.LastArguments[1]);
     }
 
@@ -498,8 +515,9 @@ public sealed class DeckStoreTests
     [DataRow("alice", "  ", "alice-decks-unknown")]
     public void BackupNameFallsBackForMissingOrUnusableIdentifiers(string? user, string? version, string expected)
     {
-        Assert.AreEqual("2026-02-03-" + expected + ".json",
-            DeckBackupFileName.Create(user, version, new DateTime(2026, 2, 3)));
+        var uniqueId = Guid.Parse("0123456789abcdef0123456789abcdef");
+        Assert.AreEqual("2026-02-03-" + expected + "-0123456789abcdef0123456789abcdef.json",
+            DeckBackupFileName.Create(user, version, new DateTime(2026, 2, 3), uniqueId));
     }
 
     [TestMethod]

@@ -27,7 +27,7 @@
     }
     else
     {
-        <p>Exports are named <code>yyyy-MM-dd-&lt;user&gt;-decks-&lt;appversion&gt;.json</code> using your local date, sanitized account handle when sign-in is available (<code>local</code> until then), and the deployed app version. Legacy <code>spellbook-decks.json</code> and other valid JSON backups continue to import.</p>
+        <p>Exports are named <code>yyyy-MM-dd-&lt;user&gt;-decks-&lt;appversion&gt;-&lt;uniqueid&gt;.json</code> using your local date, sanitized account handle when sign-in is available (<code>local</code> until then), the deployed app version, and a filesystem-safe unique identifier that prevents same-day files from sharing a name. Legacy <code>spellbook-decks.json</code> and other valid JSON backups continue to import.</p>
         <div class="toolbar">
             <button type="button" class="secondary" @onclick="Export">Export JSON backup</button>
             <button type="button" class="secondary" @onclick="Share">Share JSON backup</button>
