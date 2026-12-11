@@ -21,7 +21,8 @@ builder.Services.AddScoped<AccountSessionBoundary>(sp =>
         configuration: null,
         timeProvider: null,
         onPrivateStateCleared: null,
-        transactionStore: sp.GetRequiredService<IPkceAuthRequestStore>()));
+        transactionStore: sp.GetRequiredService<IPkceAuthRequestStore>(),
+        tokenClient: sp.GetRequiredService<OidcTokenClient>()));
 builder.Services.AddScoped<ILocalDeckBackingStore, DeckStoreLocalBackingStore>();
 builder.Services.AddScoped<IPrivateDeckRepository, HttpPrivateDeckRepository>();
 builder.Services.AddScoped<PrivateDeckSyncService>(sp =>

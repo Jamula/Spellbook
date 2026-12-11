@@ -170,7 +170,8 @@ export async function verifyAccessToken(token, options) {
   }
 
   // Reject header key-injection vectors and unapproved algorithms before touching JWKS.
-  if (header.jwk || header.jku || header.x5u || header.x5c || header.crit) {
+  const forbiddenHeaders = ['jwk', 'jku', 'x5u', 'x5c', 'crit'];
+  if (forbiddenHeaders.some(name => Object.prototype.hasOwnProperty.call(header, name))) {
     return { ok: false, status: 401, error: 'Unsupported token header' };
   }
   if (!ALLOWED_ALGORITHMS.has(header.alg) || typeof header.kid !== 'string' || !header.kid.trim()) {
