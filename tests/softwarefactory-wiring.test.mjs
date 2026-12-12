@@ -741,7 +741,6 @@ const splitFlowEntries = text => {
 
 const yamlFlowKey = `(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^']|'')*'|[^\\s,{}:]+)`;
 const yamlFlowScalar = `(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^']|'')*'|[^\\s,{}][^,{}]*?)`;
-const yamlBlockScalar = `(?:"[^"]*"|'[^']*'|[^\\s#][^#]*?\\S|[^\\s#])`;
 const yamlMappingLine = line => {
   const match = line.match(
     /^([ \t]*)(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^\s:#][^:]*?))[ \t]*:[ \t]*(.*?)[ \t]*$/
@@ -2310,7 +2309,7 @@ test('read-only evaluators never execute consumer PR code with write permissions
   assert.match(automode, /^permissions:\n  contents: read\n  pull-requests: read\n  checks: read$/m);
   assert.doesNotMatch(
     automode,
-    /ref:[ \t]*main(?:[ \t]+#.*)?$/
+    /ref:[ \t]*main(?:[ \t]+#.*)?$/m
   );
 
   for (const path of [...Object.values(workflowPaths), shadowReplayPath]) {
