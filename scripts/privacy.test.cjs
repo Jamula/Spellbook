@@ -209,6 +209,7 @@ test('explicit opt-in with valid GA4 ID dynamically injects gtag once, clears re
   assert.equal(env.dom.appended.length, 1);
   assert.equal(env.dom.appended[0].src, 'https://www.googletagmanager.com/gtag/js?id=G-ABC1234567');
   assert.equal(env.dom.appended[0].async, true);
+  assert.equal(env.dom.appended[0].referrerPolicy, 'no-referrer');
   assert.equal(env.dom.appended[0].getAttribute('data-spellbook-ga4'), 'G-ABC1234567');
 
   // Re-opting in or re-configuring same ID is idempotent and does not duplicate script tags.
@@ -322,6 +323,16 @@ test('one-click revocation immediately stops tracking, removes script, clears st
     ad_personalization: 'denied'
   }])));
   assert.equal(env.api.track('card_added'), true);
+
+  // A saved opt-in can outlive a deployment configuration. Revocation must still clear accessible
+  // GA cookies even when no loader is active in that deployment.
+  const inactive = browser({
+    storage: { 'spellbook.privacy.v2': JSON.stringify({ usage: true, recordings: false, decided: true }) },
+    withDom: true
+  });
+  assert.equal(inactive.dom.appended.length, 0);
+  assert.equal(inactive.api.revoke(), true);
+  assert.deepEqual(inactive.dom.cookies, [{ name: 'theme', value: 'blue-green', domain: null }]);
 });
 
 test('loader awaits onload before reporting active, cleans up on offline/ad-blocked onerror, allows retry, and cancels on mid-flight revocation', async () => {
