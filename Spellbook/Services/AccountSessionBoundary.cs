@@ -162,6 +162,7 @@ public sealed class AccountSessionBoundary
         AuthCallbackParameters callback,
         CancellationToken cancellationToken = default)
     {
+        var expectedAttemptGeneration = signInAttemptGeneration;
         PkceAuthRequest? currentPending;
         if (transactionStore is null)
         {
@@ -176,6 +177,17 @@ public sealed class AccountSessionBoundary
         else
         {
             currentPending = await transactionStore.TakeAsync(cancellationToken);
+        }
+
+        if (expectedAttemptGeneration != signInAttemptGeneration)
+        {
+            pendingRequest = null;
+            return new AuthCallbackResult(
+                false,
+                null,
+                "/",
+                "superseded_request",
+                "Sign-in was superseded before the callback could be verified. Start sign-in again.");
         }
 
         pendingRequest = null;
@@ -217,10 +229,16 @@ public sealed class AccountSessionBoundary
 
         var now = timeProvider.GetUtcNow();
         if (expiresAtUtc <= now)
+        {
+            QueueIssuedRefreshTokenRevocation(exchangeConfiguration, refreshToken);
             throw new InvalidOperationException("Cannot start an account session with an already expired token.");
+        }
 
         if (pendingPrivateCleanup && !TryClearPrivateState())
+        {
+            QueueIssuedRefreshTokenRevocation(exchangeConfiguration, refreshToken);
             throw new InvalidOperationException("Private account state could not be cleared; sign-in is blocked.");
+        }
 
         if (state.Identity is not null &&
             !string.Equals(state.Identity.AccountKey, identity.AccountKey, StringComparison.Ordinal))
@@ -229,6 +247,7 @@ public sealed class AccountSessionBoundary
             state = new AuthSessionState(AccountSessionStatus.Guest, null, null, GuestDefaultMessage);
             if (!TryClearPrivateState())
             {
+                QueueIssuedRefreshTokenRevocation(exchangeConfiguration, refreshToken);
                 NotifySessionChanged();
                 throw new InvalidOperationException("Private account state could not be cleared; sign-in is blocked.");
             }
@@ -454,6 +473,14 @@ public sealed class AccountSessionBoundary
         {
             QueueRefreshTokenRevocation(revocationConfiguration, rejectedRefreshToken);
         }
+    }
+
+    private void QueueIssuedRefreshTokenRevocation(
+        OidcClientConfiguration? revocationConfiguration,
+        string? refreshTokenToRevoke)
+    {
+        if (revocationConfiguration is not null && refreshTokenToRevoke is not null)
+            QueueRefreshTokenRevocation(revocationConfiguration, refreshTokenToRevoke);
     }
 
     private void FinishPendingCodeExchange(TaskCompletionSource completion)

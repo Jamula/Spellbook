@@ -181,7 +181,7 @@ public sealed class OidcTokenClientRefreshRotationTests
             new HttpClient(new StubHandler((_, _) =>
             {
                 Interlocked.Increment(ref revocationCount);
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+                return Task.FromResult(CreateEmptyResponse(HttpStatusCode.OK));
             })),
             new FixedTimeProvider(Now));
         var boundary = new AccountSessionBoundary(
@@ -222,7 +222,7 @@ public sealed class OidcTokenClientRefreshRotationTests
             new HttpClient(new StubHandler((_, _) =>
             {
                 Interlocked.Increment(ref revocationCount);
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+                return Task.FromResult(CreateEmptyResponse(HttpStatusCode.OK));
             })),
             new FixedTimeProvider(Now));
         var boundary = new AccountSessionBoundary(
@@ -253,6 +253,54 @@ public sealed class OidcTokenClientRefreshRotationTests
         TestChecks.AreEqual(AccountSessionStatus.Authenticated, boundary.GetSession().Status);
         TestChecks.AreEqual("replacement-access-token", boundary.GetAccessToken());
         TestChecks.AreEqual(0, revocationCount);
+    }
+
+    [TestMethod]
+    [DataRow("expired")]
+    [DataRow("cleanup-failure")]
+    public async Task CompletionRejectionRevokesIssuedRefreshGrant(string rejection)
+    {
+        var configuration = CreateRefreshConfiguration();
+        var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+        var revocationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? revocationForm = null;
+        var client = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (request, cancellationToken) =>
+            {
+                revocationForm = await request.Content!.ReadAsStringAsync(cancellationToken);
+                revocationStarted.TrySetResult();
+                return CreateEmptyResponse(HttpStatusCode.OK);
+            })),
+            new FixedTimeProvider(Now));
+        var failCleanup = false;
+        var boundary = new AccountSessionBoundary(
+            configuration,
+            new FixedTimeProvider(Now),
+            () =>
+            {
+                if (failCleanup)
+                    throw new InvalidOperationException("private cleanup unavailable");
+            },
+            tokenClient: client);
+
+        if (rejection == "cleanup-failure")
+        {
+            failCleanup = true;
+            await boundary.SignOutAsync();
+        }
+
+        var expiry = rejection == "expired" ? Now.AddMinutes(-1) : Now.AddMinutes(10);
+        TestChecks.Throws<InvalidOperationException>(() =>
+            boundary.CompleteSignIn(
+                identity,
+                expiry,
+                refreshToken: "issued-refresh-token",
+                exchangeConfiguration: configuration));
+
+        await revocationStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        TestChecks.Contains("token=issued-refresh-token", revocationForm!);
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        TestChecks.IsNull(boundary.GetAccessToken());
     }
 
     [TestMethod]
@@ -349,8 +397,8 @@ public sealed class OidcTokenClientRefreshRotationTests
         var request = boundary.BeginSignInAsync().AsTask().GetAwaiter().GetResult();
         var callback = boundary.ValidateCallbackAsync(
             new AuthCallbackParameters("code", request!.State)).AsTask().GetAwaiter().GetResult();
-        Assert.IsNotNull(callback.SignInAttemptGeneration);
-        return callback.SignInAttemptGeneration.Value;
+        return callback.SignInAttemptGeneration ??
+            throw new AssertFailedException("A successful callback must include a sign-in attempt generation.");
     }
 
     [TestMethod]
@@ -640,6 +688,9 @@ public sealed class OidcTokenClientRefreshRotationTests
         {
             Content = new StringContent(body, Encoding.UTF8, "application/json")
         };
+
+    private static HttpResponseMessage CreateEmptyResponse(HttpStatusCode statusCode) =>
+        new(statusCode);
 
     private sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider
     {

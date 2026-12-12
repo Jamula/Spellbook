@@ -1503,9 +1503,10 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
-    [DataRow(false, DisplayName = "Authentication disabled while TakeAsync is gated")]
-    [DataRow(true, DisplayName = "Provider changed while TakeAsync is gated")]
-    public async Task ValidateCallbackRaceRejectsCompletionWhenExchangeConfigurationChanges(bool replaceProvider)
+    [DataRow("disable", DisplayName = "Authentication disabled while TakeAsync is gated")]
+    [DataRow("replace", DisplayName = "Provider changed while TakeAsync is gated")]
+    [DataRow("sign-out", DisplayName = "Sign-out while TakeAsync is gated")]
+    public async Task ValidateCallbackRaceRejectsCompletionWhenSessionChanges(string transition)
     {
         var clock = new FixedTimeProvider(BaseTime);
         var exchangeConfiguration = CreateRefreshConfig();
@@ -1521,7 +1522,7 @@ public sealed class LiveAuthClientTests
             new AuthCallbackParameters("stale-code", request.State)).AsTask();
         await transactionStore.TakeStarted.WaitAsync(TimeSpan.FromSeconds(2));
 
-        if (replaceProvider)
+        if (transition == "replace")
         {
             var replacementConfiguration = OidcClientConfiguration.Create(
                 "https://replacement-tenant.example.test",
@@ -1535,24 +1536,20 @@ public sealed class LiveAuthClientTests
                 true,
                 replacementConfiguration));
         }
-        else
+        else if (transition == "disable")
         {
             boundary.ApplyRuntimeConfig(RuntimeAuthConfig.Disabled);
+        }
+        else
+        {
+            await boundary.SignOutAsync();
         }
 
         transactionStore.ReleaseTake();
         var validation = await validationTask;
-        TestChecks.IsTrue(validation.Succeeded);
-        Assert.IsNotNull(validation.SignInAttemptGeneration);
-
-        TestChecks.Throws<InvalidOperationException>(() =>
-            boundary.CompleteSignIn(
-                AccountIdentity.Create(Issuer, "auth0|alice", "Alice"),
-                BaseTime.AddMinutes(30),
-                validation.SignInAttemptGeneration,
-                "stale-access-token",
-                "stale-refresh-token",
-                exchangeConfiguration));
+        TestChecks.IsFalse(validation.Succeeded);
+        TestChecks.AreEqual("superseded_request", validation.ErrorCode);
+        TestChecks.IsNull(validation.SignInAttemptGeneration);
 
         TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
         TestChecks.IsNull(boundary.GetAccessToken());
