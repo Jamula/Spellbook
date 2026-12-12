@@ -29,7 +29,6 @@ self.addEventListener('fetch', event => {
 async function onInstall() {
   const cache = await caches.open(cacheName);
   await cache.addAll(offlineAssetUrls);
-  await self.skipWaiting();
 }
 
 async function onActivate() {
