@@ -61,6 +61,12 @@ public sealed class OidcTokenClient
         return new Uri($"{configuration.Authority}/oauth/token", UriKind.Absolute);
     }
 
+    public static Uri BuildRevocationEndpoint(OidcClientConfiguration configuration)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        return new Uri($"{configuration.Authority}/oauth/revoke", UriKind.Absolute);
+    }
+
     public async Task<TokenExchangeResult> ExchangeCodeAsync(
         OidcClientConfiguration configuration,
         AuthCallbackResult callback,
@@ -212,6 +218,47 @@ public sealed class OidcTokenClient
             return TokenExchangeResult.Failure(
                 "network_error",
                 "Could not reach the identity provider to refresh the account session. Sign in again to continue.");
+        }
+    }
+
+    public async Task<bool> RevokeRefreshTokenAsync(
+        OidcClientConfiguration configuration,
+        string refreshToken,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        if (string.IsNullOrWhiteSpace(refreshToken))
+            return false;
+
+        var formFields = new Dictionary<string, string>
+        {
+            ["client_id"] = configuration.ClientId,
+            ["token"] = refreshToken,
+            ["token_type_hint"] = "refresh_token"
+        };
+
+        try
+        {
+            using var request = new HttpRequestMessage(
+                HttpMethod.Post,
+                BuildRevocationEndpoint(configuration))
+            {
+                Content = new FormUrlEncodedContent(formFields)
+            };
+
+            using var response = await httpClient.SendAsync(
+                request,
+                HttpCompletionOption.ResponseHeadersRead,
+                cancellationToken);
+            return response.IsSuccessStatusCode;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException or InvalidOperationException)
+        {
+            return false;
         }
     }
 

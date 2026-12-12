@@ -25,6 +25,7 @@ public sealed class AccountSessionBoundary
     private bool pendingPrivateCleanup;
     private bool pendingTransactionCleanup;
     private long sessionGeneration;
+    private long? signOutInvalidationThroughGeneration;
 
     public AccountSessionBoundary(
         OidcClientConfiguration? configuration = null,
@@ -269,7 +270,14 @@ public sealed class AccountSessionBoundary
 
             ExpireIfDue();
             if (expectedGeneration != sessionGeneration)
+            {
+                if (signOutInvalidationThroughGeneration is { } invalidatedThrough &&
+                    expectedGeneration <= invalidatedThrough &&
+                    refreshed.Succeeded &&
+                    refreshed.RefreshToken is { } rotatedRefreshToken)
+                    QueueRefreshTokenRevocation(currentConfig, rotatedRefreshToken);
                 return false;
+            }
 
             if (current.ExpiresAtUtc is not { } expiresAtUtc ||
                 expiresAtUtc <= timeProvider.GetUtcNow())
@@ -313,11 +321,17 @@ public sealed class AccountSessionBoundary
         string? returnUrl = null,
         CancellationToken cancellationToken = default)
     {
+        var revocationConfiguration = configuration;
+        var refreshTokenToRevoke = refreshToken;
+
+        signOutInvalidationThroughGeneration = sessionGeneration;
         sessionGeneration++;
         pendingRequest = null;
         StopSessionTimers();
         state = new AuthSessionState(AccountSessionStatus.Guest, null, null, SignedOutMessage);
         TryClearPrivateState();
+        if (revocationConfiguration is { } && refreshTokenToRevoke is { })
+            QueueRefreshTokenRevocation(revocationConfiguration, refreshTokenToRevoke);
 
         if (transactionStore is not null)
         {
@@ -357,6 +371,25 @@ public sealed class AccountSessionBoundary
 
         NotifySessionChanged();
         return SafeReturnUrl.Normalize(returnUrl);
+    }
+
+    private void QueueRefreshTokenRevocation(
+        OidcClientConfiguration configuration,
+        string refreshToken)
+    {
+        if (tokenClient is null || string.IsNullOrWhiteSpace(refreshToken))
+            return;
+
+        _ = RevokeRefreshTokenAfterRefreshAsync(configuration, refreshToken);
+    }
+
+    private async Task RevokeRefreshTokenAfterRefreshAsync(
+        OidcClientConfiguration configuration,
+        string refreshToken)
+    {
+        await refreshGate.WaitAsync();
+        refreshGate.Release();
+        await tokenClient!.RevokeRefreshTokenAsync(configuration, refreshToken);
     }
 
     public AuthorizedOwner RequireAuthorizedOwner(string? expectedOwnerKey = null)

@@ -522,6 +522,114 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    [DataRow("sign-out", true)]
+    [DataRow("sign-out", false)]
+    [DataRow("provider-change", true)]
+    [DataRow("provider-change", false)]
+    [DataRow("account-replacement", true)]
+    [DataRow("account-replacement", false)]
+    public async Task LateRefreshResponseCannotCrossSessionTransitions(string transition, bool refreshSucceeds)
+    {
+        var config = CreateRefreshConfig();
+        var alice = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+        var bob = AccountIdentity.Create(Issuer, "auth0|bob", "Bob");
+        var clock = new FakeTimeProvider(BaseTime);
+        var requestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseResponse = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refreshForms = new List<string>();
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (request, cancellationToken) =>
+            {
+                refreshForms.Add(await request.Content!.ReadAsStringAsync(cancellationToken));
+                if (refreshForms.Count > 1)
+                {
+                    return CreateResponse(
+                        HttpStatusCode.OK,
+                        CreateRefreshTokenResponseJson(clock.GetUtcNow(), subject: "auth0|bob"));
+                }
+
+                requestStarted.TrySetResult();
+                return await releaseResponse.Task;
+            })),
+            clock);
+        var cleanupCalls = 0;
+        string? privateState = "alice-private-state";
+        var boundary = new AccountSessionBoundary(
+            config,
+            clock,
+            () =>
+            {
+                cleanupCalls++;
+                privateState = null;
+            },
+            tokenClient: tokenClient);
+        boundary.CompleteSignIn(
+            alice,
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-alice",
+            refreshToken: "refresh-token-alice");
+
+        var pendingRefresh = boundary.RefreshSessionAsync();
+        await requestStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        switch (transition)
+        {
+            case "sign-out":
+                await boundary.SignOutAsync();
+                break;
+            case "provider-change":
+                var replacementConfig = OidcClientConfiguration.Create(
+                    "https://replacement-auth.example",
+                    "replacement-client",
+                    "https://spellbook-ag4.pages.dev/authentication/login-callback",
+                    "https://spellbook-ag4.pages.dev/settings",
+                    "openid profile offline_access",
+                    audience: Audience);
+                boundary.ApplyRuntimeConfig(new RuntimeAuthConfig(true, true, replacementConfig));
+                break;
+            case "account-replacement":
+                boundary.CompleteSignIn(
+                    bob,
+                    BaseTime.AddMinutes(20),
+                    accessToken: "access-token-bob",
+                    refreshToken: "refresh-token-bob");
+                privateState = "bob-private-state";
+                break;
+            default:
+                throw new InvalidOperationException($"Unknown transition: {transition}");
+        }
+
+        releaseResponse.TrySetResult(refreshSucceeds
+            ? CreateResponse(
+                HttpStatusCode.OK,
+                CreateRefreshTokenResponseJson(clock.GetUtcNow(), refreshToken: "refresh-token-stale"))
+            : CreateResponse(HttpStatusCode.BadRequest, """{"error":"invalid_grant"}"""));
+
+        TestChecks.IsFalse(await pendingRefresh);
+        TestChecks.AreEqual(1, cleanupCalls);
+        if (transition == "account-replacement")
+        {
+            TestChecks.AreEqual(AccountSessionStatus.Authenticated, boundary.GetSession().Status);
+            TestChecks.AreEqual(bob.AccountKey, boundary.RequireAuthorizedOwner().AccountKey);
+            TestChecks.AreEqual("access-token-bob", boundary.GetAccessToken());
+            TestChecks.AreEqual("bob-private-state", privateState);
+
+            TestChecks.IsTrue(await boundary.RefreshSessionAsync());
+            TestChecks.Contains("refresh_token=refresh-token-bob", refreshForms[1]);
+            TestChecks.DoesNotContain("refresh_token=refresh-token-alice", refreshForms[1]);
+            TestChecks.AreEqual("bob-private-state", privateState);
+            TestChecks.AreEqual(1, cleanupCalls);
+        }
+        else
+        {
+            TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+            TestChecks.IsNull(boundary.GetAccessToken());
+            TestChecks.IsNull(privateState);
+            TestChecks.IsFalse(await boundary.RefreshSessionAsync());
+        }
+    }
+
+    [TestMethod]
     public async Task RefreshResponseCannotCrossDeadlineWhenExpiryTimerHasNotRun()
     {
         var config = CreateRefreshConfig();
