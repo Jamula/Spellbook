@@ -271,6 +271,8 @@ jobs:
         run: node --test tests/storage-backup.test.mjs
       - name: Test branded shortlinks contract
         run: node --test tests/shortlinks.test.mjs
+      - name: Verify SoftwareFactory wiring contract
+        run: node --test tests/softwarefactory-wiring.test.mjs
       - name: Test with Cobertura coverage
         id: tests
         run: >-
