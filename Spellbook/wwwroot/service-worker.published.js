@@ -52,10 +52,16 @@ async function onNavigate(request) {
   const cachedShell = await cache.match(shellUrl);
   if (cachedShell) {
     if (await isWorkerlessDeployment()) {
-      retired = true;
-      await self.registration.unregister();
       try {
-        return await fetch(request, { cache: 'no-store' });
+        const replacementShell = await fetch(request, { cache: 'no-store' });
+        if (!replacementShell.ok ||
+            !replacementShell.headers.get('content-type')?.toLowerCase().includes('text/html')) {
+          return cachedShell;
+        }
+        retired = true;
+        await caches.delete(cacheName);
+        await self.registration.unregister();
+        return replacementShell;
       } catch {
         return cachedShell;
       }

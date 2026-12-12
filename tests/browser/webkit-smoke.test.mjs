@@ -61,13 +61,14 @@ function hasExited(child) {
   return child.exitCode !== null || child.signalCode !== null;
 }
 
-function startStaticServer(port, workerless = false) {
+function startStaticServer(port, { workerless = false, failReplacementShell = false } = {}) {
   return spawn(process.execPath, ['tests/browser/serve-static.mjs'], {
     env: {
       ...process.env,
       PORT: String(port),
       SPELLBOOK_STATIC_ROOT: process.env.SPELLBOOK_STATIC_ROOT ?? 'publish/wwwroot',
-      SPELLBOOK_TEST_WORKERLESS: workerless ? '1' : '0'
+      SPELLBOOK_TEST_WORKERLESS: workerless ? '1' : '0',
+      SPELLBOOK_TEST_WORKERLESS_FAIL_REPLACEMENT: failReplacementShell ? '1' : '0'
     },
     stdio: 'ignore'
   });
@@ -154,18 +155,30 @@ test('iPhone WebKit loads the installed app shell offline and preserves local ed
     await stopServer(server);
     await page.reload({ waitUntil: 'commit', timeout: 30000 });
     await page.getByRole('heading', { name: 'Offline WebKit deck', level: 1 }).waitFor({ timeout: 30000 });
+    await context.setOffline(true);
     await page.getByRole('combobox', { name: 'Card name' }).fill('Offline WebKit card');
     await page.getByRole('button', { name: 'Add', exact: true }).click();
     await page.getByText('Offline WebKit card', { exact: true }).first().waitFor();
     assert.match(await page.evaluate(() => localStorage.getItem('spellbook.decks.v1')), /Offline WebKit card/);
 
-    server = startStaticServer(4181, true);
+    await context.setOffline(false);
+    server = startStaticServer(4181, { workerless: true, failReplacementShell: true });
+    await waitForServer(offlineOrigin, server);
+    await page.reload({ waitUntil: 'commit', timeout: 30000 });
+    await page.getByText('Offline WebKit card', { exact: true }).first().waitFor({ timeout: 30000 });
+    assert.equal(await page.evaluate(() => navigator.serviceWorker.getRegistrations().then(items => items.length)), 1);
+    assert.equal(await page.locator('meta[name="spellbook-test-deployment"]').count(), 0);
+    assert.notEqual(await page.evaluate(() => caches.keys().then(names => names.length)), 0);
+    await stopServer(server);
+
+    server = startStaticServer(4181, { workerless: true });
     await waitForServer(offlineOrigin, server);
     await page.reload({ waitUntil: 'commit', timeout: 30000 });
     await page.locator('meta[name="spellbook-test-deployment"][content="workerless"]')
       .waitFor({ state: 'attached', timeout: 30000 });
     await page.getByText('Offline WebKit card', { exact: true }).first().waitFor({ timeout: 30000 });
     assert.equal(await page.evaluate(() => navigator.serviceWorker.getRegistrations().then(items => items.length)), 0);
+    assert.equal(await page.evaluate(() => caches.keys().then(names => names.length)), 0);
     assert.match(
       await page.evaluate(() => fetch('/js/storage.js', { cache: 'no-store' }).then(response => response.text())),
       /spellbook-test-deployment: workerless/

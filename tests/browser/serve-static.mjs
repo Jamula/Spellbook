@@ -5,6 +5,8 @@ import { extname, resolve, sep } from 'node:path';
 const root = resolve(process.env.SPELLBOOK_STATIC_ROOT ?? 'publish/wwwroot');
 const port = Number(process.env.PORT ?? 4173);
 const workerless = process.env.SPELLBOOK_TEST_WORKERLESS === '1';
+const failReplacementShell = process.env.SPELLBOOK_TEST_WORKERLESS_FAIL_REPLACEMENT === '1';
+let workerlessProbeSeen = false;
 const types = new Map([
   ['.html', 'text/html; charset=utf-8'], ['.js', 'text/javascript; charset=utf-8'],
   ['.css', 'text/css; charset=utf-8'], ['.json', 'application/json; charset=utf-8'],
@@ -34,8 +36,15 @@ createServer(async (request, response) => {
     return;
   }
   if (workerless && pathname === '/service-worker.js') {
+    workerlessProbeSeen = true;
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     response.end(await readIndex());
+    return;
+  }
+  if (workerless && failReplacementShell && workerlessProbeSeen && !extname(relativePath)) {
+    workerlessProbeSeen = false;
+    response.writeHead(503, { 'content-type': 'text/html; charset=utf-8' });
+    response.end('<!doctype html><title>Temporary network failure</title>');
     return;
   }
   try {
