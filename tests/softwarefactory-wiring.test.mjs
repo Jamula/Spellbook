@@ -31,13 +31,32 @@ const workflowJobs = text => {
   const jobsText = text.split(/^jobs:\s*\n/m)[1];
   assert.ok(jobsText, 'Missing jobs section');
   const starts = [...jobsText.matchAll(
-    /^  (?:"([^"]+)"|'([^']+)'|([\w-]+)):[ \t]*(?:#.*)?$/gm
+    /^  (?:"([^"]+)"|'([^']+)'|([\w-]+))[ \t]*:[ \t]*(.*)$/gm
   )];
+  const directEntries = [...jobsText.matchAll(/^ {2}(?![ \t#])\S.*$/gm)];
+  assert.equal(
+    starts.length,
+    directEntries.length,
+    'Every job entry must use a supported two-space block job header'
+  );
   return starts.map((start, index) => {
+    assert.match(
+      start[4],
+      /^(?:#.*)?$/,
+      `Job "${start[1] ?? start[2] ?? start[3]}" must use a block job mapping`
+    );
     const id = start[1] ?? start[2] ?? start[3];
     const body = jobsText.slice(
       start.index + start[0].length,
       starts[index + 1]?.index ?? jobsText.length
+    );
+    const firstBodyLine = body.split('\n').find(line =>
+      line.trim() !== '' && !/^[ \t]*#/.test(line)
+    );
+    assert.match(
+      firstBodyLine ?? '',
+      /^    (?:"[^"]+"|'[^']+'|[\w-]+)[ \t]*:/,
+      `Job "${id}" must use a block job mapping`
     );
     return {
       id,
@@ -87,10 +106,14 @@ const workflowSteps = job => {
   return itemIndexes.map((start, index) => {
     const stepLines = lines.slice(start, itemIndexes[index + 1] ?? end);
     const body = `${stepLines.join('\n')}\n`;
+    const name = body.match(
+      new RegExp(
+        `^(?: {${sequenceIndent}}-[ \\t]+| {${sequenceIndent + 2}})(?:"name"|'name'|name):[ \\t]*(.+?)[ \\t]*(?:#.*)?$`,
+        'm'
+      )
+    )?.[1] ?? null;
     return {
-      name: stepLines[0].match(
-        new RegExp(`^ {${sequenceIndent}}- name:[ \\t]*(.+?)[ \\t]*(?:#.*)?$`)
-      )?.[1] ?? null,
+      name,
       body
     };
   });
@@ -225,19 +248,84 @@ const stepRun = step => {
   }, '');
 };
 
-const pwaMetadataChecks = [
-  /^[ \t]*assert[ \t]+manifest\["display"\]\s*==\s*["']standalone["']/m,
-  /^[ \t]*assert[ \t]+manifest\["start_url"\]\s*==\s*["']\/["']/m,
-  /^[ \t]*assert[ \t]+['"]apple-mobile-web-app-title['"]\s+in\s+index/m,
-  /^[ \t]*assert[ \t]+['"]rel="apple-touch-icon"['"]\s+in\s+index/m,
-  /^[ \t]*assert[ \t]+manifest\["icons"\]/m
-];
-
-const assertCommandContents = (run, patterns, label) => {
-  for (const pattern of patterns) {
-    assert.match(run, pattern, `${label} must retain its substantive validation`);
-  }
+const protectedMultilineScripts = {
+  webkitSmoke: `python3 -m http.server 4173 --bind 127.0.0.1 --directory release-site/site >/tmp/spellbook-http.log 2>&1 &
+set +e
+node --test tests/browser/webkit-smoke.test.mjs >webkit-smoke.log 2>&1
+status=$?
+cat webkit-smoke.log
+if [ "$status" -ne 0 ]; then
+  {
+    echo '### iPhone WebKit smoke failure'
+    echo '\`\`\`text'
+    cat webkit-smoke.log
+    echo '\`\`\`'
+  } >> "$GITHUB_STEP_SUMMARY"
+fi
+exit "$status"`,
+  pwaMetadata: `test -s release-site/site/manifest.webmanifest
+test -s release-site/site/icons/spellbook.svg
+test -s release-site/site/icons/spellbook-192.png
+test -s release-site/site/icons/spellbook-512.png
+python3 - <<'PY'
+import json
+from pathlib import Path
+manifest = json.loads(Path("release-site/site/manifest.webmanifest").read_text())
+assert manifest["display"] == "standalone"
+assert manifest["start_url"] == "/" and manifest["scope"] == "/"
+assert manifest["icons"] and all(
+    Path("release-site/site", icon["src"].lstrip("/")).is_file()
+    for icon in manifest["icons"]
+)
+index = Path("release-site/site/index.html").read_text()
+assert 'rel="manifest"' in index
+assert 'apple-mobile-web-app-title' in index
+assert 'rel="apple-touch-icon"' in index
+assert any(i['sizes'] == '192x192' for i in manifest['icons'])
+assert any(i['sizes'] == '512x512' for i in manifest['icons'])
+PY`,
+  releaseIntegrity: `set -euo pipefail
+(cd release-bundle && sha256sum --check SHA256SUMS)
+python3 .github/release-tools/release.py verify release-bundle/spellbook-site.zip "$COMMIT" --require-functions --destination release-site
+test -s release-site/site/index.html
+test -s release-site/site/release-manifest.json
+cmp -s release-site/release-manifest.json release-site/site/release-manifest.json
+test ! -e release-site/site/functions
+test -s release-site/functions/api/feedback.js
+test -s "release-site/functions/api/feedback-media/[key].js"
+test -s release-site/functions/api/auth/config.js
+test -s release-site/functions/api/decks/index.js
+test -s "release-site/functions/api/decks/[id].js"
+test -s release-site/functions/api/account/export.js
+test -s release-site/functions/api/account/data.js
+test -s release-site/functions/api/deck-import.js`,
+  wranglerBuild: `set -euo pipefail
+tmp_dir=$(mktemp -d)
+trap 'rm -rf "$tmp_dir"' EXIT
+(
+  cd release-site
+  ../.github/release-tools/node_modules/.bin/wrangler pages functions build functions \\
+    --build-output-directory site \\
+    --outdir "$tmp_dir/worker" \\
+    --output-routes-path "$tmp_dir/_routes.json"
+)
+test -s "$tmp_dir/_routes.json"
+cat "$tmp_dir/_routes.json"
+jq -e '.version == 1 and (.include | type == "array" and length > 0)' "$tmp_dir/_routes.json" >/dev/null`
 };
+
+const assertCompleteScript = (run, expected, label) => {
+  const actual = run.replace(/\n+$/, '');
+  assert.equal(
+    actual,
+    expected,
+    `${label} must execute the complete supported script without inert wrappers`
+  );
+};
+
+const shellExitOperands = run => [...run.matchAll(
+  /(?:^|[;&|}]|\bthen\b|\bdo\b)[ \t]*exit\b(?:[ \t]+([^;&|}\n]+?))?[ \t]*(?=[;&|}\n]|$)/gm
+)].map(match => match[1]?.trim() ?? '');
 
 const assertBlockingShellBehavior = (run, label, shell = null) => {
   if (shell !== null) {
@@ -263,8 +351,8 @@ const assertBlockingShellBehavior = (run, label, shell = null) => {
   );
   assert.doesNotMatch(
     run,
-    /(?:^|[;&|}]|\bthen\b|\bdo\b)[ \t]*exit\s+0\b/m,
-    `${label} cannot convert a failed command into success`
+    /(?:^|[;&|}]|\bthen\b|\bdo\b)[ \t]*exit\b(?:[ \t]+[^;&|}\n]+)?[ \t]*(?=[;&|}\n]|$)/m,
+    `${label} cannot convert a failed command into success or skip later validation with exit`
   );
   assert.doesNotMatch(
     run,
@@ -288,6 +376,16 @@ const assertNoStatusOverrideTraps = (run, label) => {
 };
 
 const assertWebKitStatusPropagation = (run, label) => {
+  const smokeCommandPattern =
+    'node[ \\t]+--test[ \\t]+[\'"]?tests\\/browser\\/webkit-smoke\\.test\\.mjs[\'"]?';
+  const smokeCommandMentions = [...run.matchAll(
+    new RegExp(smokeCommandPattern, 'gm')
+  )];
+  assert.equal(
+    smokeCommandMentions.length,
+    1,
+    `${label} must run the smoke test exactly once`
+  );
   const statusAssignments = [...run.matchAll(
     /(?:^|[;&|}]|\bthen\b|\bdo\b)[ \t]*status\s*=\s*([^;&|}\n]+?)[ \t]*(?=[;&|}\n]|$)/gm
   )]
@@ -315,13 +413,13 @@ const assertWebKitStatusPropagation = (run, label) => {
   );
   assert.match(
     run,
-    /^node\s+--test\s+['"]?tests\/browser\/webkit-smoke\.test\.mjs['"]?[^\n]*\n[ \t]*status\s*=\s*\$\?\s*$/m,
-    `${label} must capture the smoke status immediately`
+    new RegExp(
+      `^${smokeCommandPattern}(?:[ \\t]+>{1,2}[ \\t]*[\\w.-]+(?:[ \\t]+2>&1)?)?[ \\t]*\\n[ \\t]*status[ \\t]*=[ \\t]*\\$\\?[ \\t]*$`,
+      'm'
+    ),
+    `${label} must immediately capture the complete smoke invocation status`
   );
-  const exits = [...run.matchAll(
-    /(?:^|[;&|}]|\bthen\b|\bdo\b)[ \t]*exit[ \t]+([^;&|}\n]+?)[ \t]*(?=[;&|}\n]|$)/gm
-  )]
-    .map(match => match[1]);
+  const exits = shellExitOperands(run);
   assert.deepEqual(exits, ['"$status"'], `${label} must have only the final captured-status exit`);
   assertNoStatusOverrideTraps(run, label);
   assert.equal(
@@ -331,45 +429,220 @@ const assertWebKitStatusPropagation = (run, label) => {
   );
 };
 
-const assertNoWritePermissions = (workflow, path) => {
-  assert.doesNotMatch(
-    workflow,
-    /^[ \t]*permissions:[ \t]*\{[^\n}]*$/m,
-    `${path} must not grant permissions through an unsupported multiline flow mapping`
-  );
-  assert.doesNotMatch(
-    workflow,
-    /^[ \t]*permissions:[ \t]*(?:write-all|["']write-all["'])[ \t]*(?:#.*)?$/m,
-    `${path} must not grant write-all permissions`
-  );
-  for (const match of workflow.matchAll(
-    /^[ \t]*permissions:[ \t]*\{([^}\n]*)\}[ \t]*(?:#.*)?$/gm
-  )) {
-    assert.doesNotMatch(
-      match[1],
-      /(?:^|,)[ \t]*(?:"[\w-]+"|'[\w-]+'|[\w-]+)[ \t]*:[ \t]*(?:write|["']write["'])(?=[ \t]*(?:,|$))/,
+const yamlFlowMappingEnd = text => {
+  let quote = null;
+  let escaped = false;
+  let comment = false;
+  let depth = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index];
+    if (comment) {
+      if (character === '\n') comment = false;
+      continue;
+    }
+    if (quote === '"') {
+      if (escaped) escaped = false;
+      else if (character === '\\') escaped = true;
+      else if (character === '"') quote = null;
+      continue;
+    }
+    if (quote === "'") {
+      if (character === "'" && text[index + 1] === "'") index += 1;
+      else if (character === "'") quote = null;
+      continue;
+    }
+    if (character === '"' || character === "'") quote = character;
+    else if (character === '#' && (index === 0 || /[\s,]/.test(text[index - 1]))) {
+      comment = true;
+    } else if (character === '{') {
+      depth += 1;
+    } else if (character === '}' && --depth === 0) {
+      return index;
+    }
+  }
+  return null;
+};
+
+const stripYamlComments = text => {
+  let quote = null;
+  let escaped = false;
+  let comment = false;
+  let result = '';
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index];
+    if (comment) {
+      if (character === '\n') {
+        comment = false;
+        result += character;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      result += character;
+      if (escaped) escaped = false;
+      else if (character === '\\') escaped = true;
+      else if (character === '"') quote = null;
+      continue;
+    }
+    if (quote === "'") {
+      result += character;
+      if (character === "'" && text[index + 1] === "'") {
+        result += text[index + 1];
+        index += 1;
+      } else if (character === "'") {
+        quote = null;
+      }
+      continue;
+    }
+    if (character === '"' || character === "'") {
+      quote = character;
+      result += character;
+    } else if (
+      character === '#' &&
+      (index === 0 || /[\s,]/.test(text[index - 1]))
+    ) {
+      comment = true;
+    } else {
+      result += character;
+    }
+  }
+  return result;
+};
+
+const splitFlowEntries = text => {
+  const entries = [];
+  let quote = null;
+  let escaped = false;
+  let start = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index];
+    if (quote === '"') {
+      if (escaped) escaped = false;
+      else if (character === '\\') escaped = true;
+      else if (character === '"') quote = null;
+    } else if (quote === "'") {
+      if (character === "'" && text[index + 1] === "'") index += 1;
+      else if (character === "'") quote = null;
+    } else if (character === '"' || character === "'") {
+      quote = character;
+    } else if (character === ',') {
+      entries.push(text.slice(start, index).trim());
+      start = index + 1;
+    }
+  }
+  entries.push(text.slice(start).trim());
+  assert.equal(quote, null, 'Permission flow mapping must use balanced quotes');
+  return entries;
+};
+
+const yamlFlowKey = `(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^']|'')*'|[^\\s,{}:]+)`;
+const yamlFlowScalar = `(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^']|'')*'|[^\\s,{}][^,{}]*?)`;
+const yamlBlockScalar = `(?:"[^"]*"|'[^']*'|[^\\s#][^#]*?\\S|[^\\s#])`;
+const permissionWriteValue = value =>
+  /^(?:write|write-all|["'](?:write|write-all)["'])$/i.test(value.trim());
+
+const assertPermissionFlowReadOnly = (flow, path) => {
+  const body = stripYamlComments(flow.slice(1, -1));
+  for (const entry of splitFlowEntries(body).filter(Boolean)) {
+    const match = entry.match(
+      new RegExp(`^${yamlFlowKey}[ \\t]*:[ \\t]*(${yamlFlowScalar})[ \\t]*$`)
+    );
+    assert.ok(
+      match,
+      `${path} must not grant permissions through an unsupported flow mapping`
+    );
+    assert.equal(
+      permissionWriteValue(match[1]),
+      false,
       `${path} must not grant a flow-style write permission`
     );
   }
-  assert.doesNotMatch(
-    workflow,
-    /^[ \t]+(?:"[\w-]+"|'[\w-]+'|[\w-]+):[ \t]*(?:write|["']write["'])[ \t]*(?:#.*)?$/m,
-    `${path} must not grant a write permission`
-  );
+};
+
+const assertNoWritePermissions = (workflow, path) => {
+  const lines = workflow.split('\n');
+  for (let index = 0; index < lines.length; index += 1) {
+    const header = lines[index].match(
+      /^([ \t]*)(?:"permissions"|'permissions'|permissions)[ \t]*:[ \t]*(.*?)[ \t]*\r?$/
+    );
+    if (!header) continue;
+
+    const indent = header[1].length;
+    const value = header[2].trim();
+    if (value.startsWith('{')) {
+      let flow = value;
+      let end = yamlFlowMappingEnd(flow);
+      let endLine = index;
+      while (end === null && endLine + 1 < lines.length) {
+        endLine += 1;
+        flow += `\n${lines[endLine]}`;
+        end = yamlFlowMappingEnd(flow);
+      }
+      assert.notEqual(
+        end,
+        null,
+        `${path} must not grant permissions through an unsupported multiline flow mapping`
+      );
+      assert.match(
+        flow.slice(end + 1),
+        /^(?:[ \t]*#.*)?$/,
+        `${path} must not grant permissions through an unsupported flow mapping`
+      );
+      assertPermissionFlowReadOnly(flow.slice(0, end + 1), path);
+      index = endLine;
+      continue;
+    }
+
+    if (value !== '' && !value.startsWith('#')) {
+      assert.equal(
+        permissionWriteValue(value.replace(/[ \t]+#.*$/, '')),
+        false,
+        `${path} must not grant write-all permissions`
+      );
+      continue;
+    }
+
+    let childIndent = null;
+    for (let child = index + 1; child < lines.length; child += 1) {
+      const line = lines[child];
+      if (line.trim() === '' || /^[ \t]*#/.test(line)) continue;
+      const childLineIndent = line.search(/\S/);
+      if (childLineIndent <= indent) break;
+      childIndent ??= childLineIndent;
+      if (childLineIndent !== childIndent) {
+        assert.fail(`${path} must not use an unsupported nested permission mapping`);
+      }
+      const entry = line.match(
+        new RegExp(`^ {${childIndent}}${yamlFlowKey}[ \\t]*:[ \\t]*(${yamlBlockScalar})[ \\t]*(?:#.*)?$`)
+      );
+      assert.ok(entry, `${path} must use supported permission resource entries`);
+      assert.equal(
+        permissionWriteValue(entry[1]),
+        false,
+        `${path} must not grant a write permission`
+      );
+    }
+  }
 };
 
 const scalarValue = (body, key, indent) => {
   const yamlKey = `(?:"${key}"|'${key}'|${key})`;
+  const fieldPrefix = indent >= 2
+    ? `(?: {${indent}}| {${indent - 2}}-[ \\t]+)`
+    : ` {${indent}}`;
   const match = body.match(
-    new RegExp(`^ {${indent}}${yamlKey}[ \\t]*:[ \\t]*(?:"([^"]*)"|'([^']*)'|([^\\n#]*\\S))[ \\t]*(?:#.*)?$`, 'm')
+    new RegExp(`^${fieldPrefix}${yamlKey}[ \\t]*:[ \\t]*(?:"([^"]*)"|'([^']*)'|([^\\n#]*\\S))[ \\t]*(?:#.*)?$`, 'm')
   );
   return match?.[1] ?? match?.[2] ?? match?.[3]?.trim() ?? null;
 };
 
 const protectedScalarValue = (body, key, indent, label) => {
   const yamlKey = `(?:"${key}"|'${key}'|${key})`;
+  const fieldPrefix = indent >= 2
+    ? `(?: {${indent}}| {${indent - 2}}-[ \\t]+)`
+    : ` {${indent}}`;
   const fieldPresent = new RegExp(
-    `^ {${indent}}${yamlKey}[ \\t]*:`,
+    `^${fieldPrefix}${yamlKey}[ \\t]*:`,
     'm'
   ).test(body);
   const value = scalarValue(body, key, indent);
@@ -470,6 +743,30 @@ test('workflow parsing accepts quoted job IDs and indentless steps', () => {
   );
 });
 
+test('workflow parsing fails closed on unsupported flow-style jobs', () => {
+  for (const fixture of [
+    `jobs:
+  unsafe: {runs-on: ubuntu-latest, steps: [{uses: actions/checkout@v4}]}
+`,
+    `jobs:
+  "unsafe" : {
+    runs-on: ubuntu-latest,
+    permissions: {contents: write},
+    steps: [{uses: actions/checkout@v4}]
+  }
+`,
+    `jobs:
+  unsafe:
+    {runs-on: ubuntu-latest, steps: [{uses: actions/checkout@v4}]}
+`
+  ]) {
+    assert.throws(
+      () => workflowJobs(fixture),
+      /(?:block job mapping|supported two-space block job header)/
+    );
+  }
+});
+
 test('job headers with inline comments remain subject to checkout safety', () => {
   const workflow = `jobs:
   validate-policy: # proposed tree
@@ -487,7 +784,14 @@ test('job headers with inline comments remain subject to checkout safety', () =>
 });
 
 test('read-only permission guard rejects quoted job-level writes', () => {
-  assert.doesNotThrow(() => assertNoWritePermissions('permissions:\n  contents: read\n', 'fixture.yml'));
+  for (const fixture of [
+    'permissions:\n  contents: read\n',
+    '"permissions" : read-all\n',
+    'permissions : {contents : read, "pull-requests" : "read"}\n',
+    'permissions:\n  "contents" : "read"\n'
+  ]) {
+    assert.doesNotThrow(() => assertNoWritePermissions(fixture, 'fixture.yml'));
+  }
   assert.throws(
     () => assertNoWritePermissions('jobs:\n  validate:\n    permissions:\n      contents: "write"\n', 'fixture.yml'),
     /must not grant a write permission/
@@ -500,7 +804,15 @@ test('read-only permission guard rejects quoted job-level writes', () => {
     'permissions: {"contents": write}\n',
     'permissions: {\'contents\': "write"}\n',
     'permissions: {contents: write,\n  pull-requests: read}\n',
-    'jobs:\n  validate:\n    permissions:\n      "contents": write\n'
+    'permissions : {contents: "write-all"}\n',
+    '"permissions": write-all\n',
+    '"permissions" : "write-all"\n',
+    "'permissions' : {\"contents\" : write}\n",
+    'permissions : {\n  "contents" : "write",\n  pull-requests : read\n}\n',
+    'jobs:\n  validate:\n    permissions:\n      "contents": write\n',
+    'jobs:\n  validate:\n    "permissions" :\n      "contents" : "write"\n',
+    'permissions:\n  contents : write\n',
+    'permissions:\n  "pull-requests" : \'write-all\'\n'
   ]) {
     assert.throws(
       () => assertNoWritePermissions(fixture, 'fixture.yml'),
@@ -535,6 +847,15 @@ test('blocking shell assertions reject commands that mask failures', () => {
     () => assertBlockingShellBehavior(`${requiredCommand}; exit 0\necho done`, 'fixture step'),
     /convert a failed command into success/
   );
+  for (const operand of ['', ' 0', ' "$?"']) {
+    assert.throws(
+      () => assertBlockingShellBehavior(
+        `cp coverage.cobertura.xml coverage.cobertura.xml\nexit${operand}\ndotnet run --project CoverageChecker`,
+        'coverage fixture'
+      ),
+      /skip later validation with exit/
+    );
+  }
   assert.throws(
     () => assertBlockingShellBehavior(`${requiredCommand} || true; echo done`, 'fixture step'),
     /ignore command failures/
@@ -578,6 +899,15 @@ test('blocking shell assertions reject commands that mask failures', () => {
 node --test tests/browser/webkit-smoke.test.mjs
 status=$?
 exit "$status"`;
+  assert.doesNotThrow(() =>
+    assertWebKitStatusPropagation(
+      webKitRun.replace(
+        'node --test tests/browser/webkit-smoke.test.mjs',
+        'node --test tests/browser/webkit-smoke.test.mjs >webkit-smoke.log 2>&1'
+      ),
+      'WebKit fixture step'
+    )
+  );
   assert.throws(
     () => assertWebKitStatusPropagation(
       webKitRun.replace('exit "$status"', '  exit 0\nexit "$status"'),
@@ -591,6 +921,45 @@ exit "$status"`;
       'WebKit fixture step'
     ),
     /capture status exactly once/
+  );
+  for (const earlyExit of ['exit', 'exit "$?"']) {
+    assert.throws(
+      () => assertWebKitStatusPropagation(
+        webKitRun.replace(
+          'node --test tests/browser/webkit-smoke.test.mjs',
+          `${earlyExit}\nnode --test tests/browser/webkit-smoke.test.mjs`
+        ),
+        'WebKit fixture step'
+      ),
+      /only the final captured-status exit/
+    );
+  }
+  assert.throws(
+    () => assertWebKitStatusPropagation(
+      webKitRun.replace(
+        'node --test tests/browser/webkit-smoke.test.mjs',
+        'node --test tests/browser/webkit-smoke.test.mjs | cat'
+      ),
+      'WebKit fixture step'
+    ),
+    /complete smoke invocation status/
+  );
+  assert.throws(
+    () => assertWebKitStatusPropagation(
+      webKitRun.replace(
+        'status=$?',
+        'node --test tests/browser/webkit-smoke.test.mjs | cat\nstatus=$?'
+      ),
+      'WebKit fixture step'
+    ),
+    /run the smoke test exactly once/
+  );
+  assert.throws(
+    () => assertWebKitStatusPropagation(
+      webKitRun.replace('status=$?', 'cat webkit-smoke.log\nstatus=$?'),
+      'WebKit fixture step'
+    ),
+    /immediately capture the complete smoke invocation status/
   );
   for (const mutation of [
     'export status=0',
@@ -658,16 +1027,46 @@ test('step run extraction preserves blank lines and rejects folded scalars', () 
   );
 });
 
-test('PWA metadata assertions must be executable', () => {
-  const commented = `# assert manifest["display"] == "standalone"
-# assert manifest["start_url"] == "/"
-# assert 'apple-mobile-web-app-title' in index
-# assert 'rel="apple-touch-icon"' in index
-# assert manifest["icons"]
-`;
+test('protected multiline scripts reject command text hidden in inert wrappers', () => {
+  const uncalledShellFunction = `verify_release() {
+${protectedMultilineScripts.releaseIntegrity}
+}
+echo skipped`;
+  const discardedHeredoc = `cat >/dev/null <<'DISCARDED'
+${protectedMultilineScripts.releaseIntegrity}
+DISCARDED
+echo skipped`;
+  const pwaLines = protectedMultilineScripts.pwaMetadata.split('\n');
+  const pythonHeredoc = pwaLines.indexOf("python3 - <<'PY'");
+  const pythonBody = pwaLines.slice(pythonHeredoc + 1, -1);
+  const uncalledPythonFunction = `${pwaLines.slice(0, pythonHeredoc + 1).join('\n')}
+def verify_metadata():
+${pythonBody.map(line => `    ${line}`).join('\n')}
+PY`;
+
   assert.throws(
-    () => assertCommandContents(commented, pwaMetadataChecks, 'PWA fixture'),
-    /must retain its substantive validation/
+    () => assertCompleteScript(
+      uncalledShellFunction,
+      protectedMultilineScripts.releaseIntegrity,
+      'release fixture'
+    ),
+    /complete supported script without inert wrappers/
+  );
+  assert.throws(
+    () => assertCompleteScript(
+      discardedHeredoc,
+      protectedMultilineScripts.releaseIntegrity,
+      'release fixture'
+    ),
+    /complete supported script without inert wrappers/
+  );
+  assert.throws(
+    () => assertCompleteScript(
+      uncalledPythonFunction,
+      protectedMultilineScripts.pwaMetadata,
+      'PWA fixture'
+    ),
+    /complete supported script without inert wrappers/
   );
 });
 
@@ -730,6 +1129,46 @@ test('protected condition fields support quoted keys and reject multiline values
   );
   assert.throws(
     () => protectedScalarValue('        "if":\n          false\n', 'if', 8, 'fixture step'),
+    /must use a supported inline value/
+  );
+
+  const firstKeyStep = `      - if: false
+        name: Coverage gate
+        continue-on-error: true
+`;
+  assert.equal(
+    protectedScalarValue(firstKeyStep, 'if', 8, 'fixture step'),
+    'false'
+  );
+  assert.equal(
+    protectedScalarValue(
+      `      - continue-on-error: true
+        name: Coverage gate
+`,
+      'continue-on-error',
+      8,
+      'fixture step'
+    ),
+    'true'
+  );
+  assert.equal(
+    workflowSteps({
+      id: 'coverage',
+      body: `    steps:
+${firstKeyStep}`
+    })[0].name,
+    'Coverage gate'
+  );
+  assert.throws(
+    () => protectedScalarValue(
+      `      - "if":
+          false
+        name: Coverage gate
+`,
+      'if',
+      8,
+      'fixture step'
+    ),
     /must use a supported inline value/
   );
 });
@@ -863,7 +1302,7 @@ test('consumer workflow gates remain non-weakening', () => {
         {
           name: 'Run iPhone WebKit smoke against published static output',
           command: /^node\s+--test\s+['"]?tests\/browser\/webkit-smoke\.test\.mjs['"]?(?:\s+>+\s*[\w.-]+(?:\s+2>&1)?)?\s*$/m,
-          multiline: true,
+          script: protectedMultilineScripts.webkitSmoke,
           preservesStatus: true
         }
       ]
@@ -875,8 +1314,7 @@ test('consumer workflow gates remain non-weakening', () => {
         {
           name: 'Verify iPhone PWA metadata',
           command: /^python3\s+-\s*<<\s*['"]?PY['"]?\s*$/m,
-          multiline: true,
-          contents: pwaMetadataChecks
+          script: protectedMultilineScripts.pwaMetadata
         },
         {
           name: 'Verify local video readiness',
@@ -899,12 +1337,12 @@ test('consumer workflow gates remain non-weakening', () => {
         {
           name: 'Verify packaged release integrity and Pages Functions bundle',
           command: /^python3\s+['"]?\.github\/release-tools\/release\.py['"]?\s+verify\s+['"]?release-bundle\/spellbook-site\.zip['"]?\s+['"]?\$COMMIT['"]?\s+--require-functions\s+--destination\s+['"]?release-site['"]?\s*$/m,
-          multiline: true
+          script: protectedMultilineScripts.releaseIntegrity
         },
         {
           name: 'Verify Wrangler compiles packaged Pages Functions',
           command: /^[ \t]*['"]?\.?\.?\/\.github\/release-tools\/node_modules\/\.bin\/wrangler['"]?\s+pages\s+functions\s+build\s+functions\s+\\?\s*$/m,
-          multiline: true
+          script: protectedMultilineScripts.wranglerBuild
         }
       ]
     }
@@ -953,7 +1391,7 @@ test('consumer workflow gates remain non-weakening', () => {
       );
       const run = stepRun(step);
       assert.equal(
-        expectedStep.multiline || run.trim().split('\n').length === 1,
+        expectedStep.script !== undefined || run.trim().split('\n').length === 1,
         true,
         `${expected.id} step "${expectedStep.name}" must be one complete command unless explicitly multiline`
       );
@@ -962,11 +1400,13 @@ test('consumer workflow gates remain non-weakening', () => {
         expectedStep.command,
         `${expected.id} step "${expectedStep.name}" must execute its intended command`
       );
-      assertCommandContents(
-        run,
-        expectedStep.contents ?? [],
-        `${expected.id} step "${expectedStep.name}"`
-      );
+      if (expectedStep.script !== undefined) {
+        assertCompleteScript(
+          run,
+          expectedStep.script,
+          `${expected.id} step "${expectedStep.name}"`
+        );
+      }
       if (expectedStep.preservesStatus) {
         assertWebKitStatusPropagation(run, `${expected.id} step "${expectedStep.name}"`);
       } else {
