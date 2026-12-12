@@ -47,7 +47,13 @@ test('shortlinks/README.md documents active branded links, official fallback, an
   }
 
   assert.ok(readme.includes('2026-12-05'));
+  assert.ok(readme.includes('2026-12-11'));
   assert.match(readme, /\bretired\b/i);
+  assert.match(
+    readme,
+    /Only physical iPhone Safari acceptance of both branded URLs remains open in #17/,
+  );
+  assert.doesNotMatch(readme, /physical desktop and iPhone Safari/i);
 
   // Ensure the runnable curl verification block probes only active hosts, not retired Bitly URLs.
   const allowedBashHosts = new Set([

@@ -116,8 +116,8 @@ window.spellbookPrivacy = (() => {
   }
 
   function clearGaCookies() {
-    if (typeof document === 'undefined' || typeof document.cookie !== 'string') return;
     try {
+      if (typeof document === 'undefined' || typeof document.cookie !== 'string') return;
       const names = document.cookie
         .split(';')
         .map(part => part.split('=')[0].trim())
@@ -148,7 +148,7 @@ window.spellbookPrivacy = (() => {
     } catch { /* Ignore cookie restrictions in sandboxed environments. */ }
   }
 
-  function disableGa4() {
+  function disableGa4(clearCookies = false) {
     loadGeneration++;
     const wasLoaded = ga4Active || loadedId !== null || loadingId !== null;
     const idToDisable = loadedId || loadingId || measurementId;
@@ -158,30 +158,32 @@ window.spellbookPrivacy = (() => {
     if (idToDisable) {
       try { window[`ga-disable-${idToDisable}`] = true; } catch { /* Ignore immutable window properties. */ }
     }
-    if (!wasLoaded) return;
+    if (!wasLoaded && !clearCookies) return;
     previouslyDisabled = true;
-    try {
-      if (typeof window.gtag === 'function') {
-        window.gtag('consent', 'update', {
-          analytics_storage: 'denied',
-          ad_storage: 'denied',
-          ad_user_data: 'denied',
-          ad_personalization: 'denied'
-        });
-      }
-    } catch { /* Ignore vendor stub failures during revocation. */ }
-    try {
-      if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
-        for (const el of document.querySelectorAll('script[data-spellbook-ga4]')) {
-          if (typeof el.remove === 'function') el.remove();
-          else if (el.parentNode && typeof el.parentNode.removeChild === 'function') el.parentNode.removeChild(el);
+    if (wasLoaded) {
+      try {
+        if (typeof window.gtag === 'function') {
+          window.gtag('consent', 'update', {
+            analytics_storage: 'denied',
+            ad_storage: 'denied',
+            ad_user_data: 'denied',
+            ad_personalization: 'denied'
+          });
         }
-      }
-    } catch { /* Ignore DOM errors during cleanup. */ }
-    try {
-      if (Array.isArray(window.dataLayer)) window.dataLayer.length = 0;
-      window.gtag = undefined;
-    } catch { /* Ignore cleanup restrictions. */ }
+      } catch { /* Ignore vendor stub failures during revocation. */ }
+      try {
+        if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+          for (const el of document.querySelectorAll('script[data-spellbook-ga4]')) {
+            if (typeof el.remove === 'function') el.remove();
+            else if (el.parentNode && typeof el.parentNode.removeChild === 'function') el.parentNode.removeChild(el);
+          }
+        }
+      } catch { /* Ignore DOM errors during cleanup. */ }
+      try {
+        if (Array.isArray(window.dataLayer)) window.dataLayer.length = 0;
+        window.gtag = undefined;
+      } catch { /* Ignore cleanup restrictions. */ }
+    }
     clearGaCookies();
   }
 
@@ -255,6 +257,7 @@ window.spellbookPrivacy = (() => {
 
       const script = document.createElement('script');
       script.async = true;
+      script.referrerPolicy = 'no-referrer';
       script.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(targetId)}`;
       if (typeof script.setAttribute === 'function') {
         script.setAttribute('data-spellbook-ga4', targetId);
@@ -321,6 +324,11 @@ window.spellbookPrivacy = (() => {
   async function setConsent(usage, _recordings) {
     const opVersion = ++consentVersion;
     const allowUsage = usage === true;
+    let hadUsageConsent = choice.usage === true;
+    if (!allowUsage) {
+      syncFromStorage();
+      hadUsageConsent ||= choice.usage === true;
+    }
     if (allowUsage && !measurementId) {
       choice = { usage: false, recordings: false, decided: choice.decided };
       disableGa4();
@@ -342,7 +350,7 @@ window.spellbookPrivacy = (() => {
         }
         return enabled;
       }
-      disableGa4();
+      disableGa4(hadUsageConsent);
       return true;
     } catch {
       if (opVersion !== consentVersion) return false;
@@ -362,8 +370,11 @@ window.spellbookPrivacy = (() => {
 
   function revoke() {
     consentVersion++;
+    let hadUsageConsent = choice.usage === true;
+    syncFromStorage();
+    hadUsageConsent ||= choice.usage === true;
     choice = { usage: false, recordings: false, decided: true };
-    disableGa4();
+    disableGa4(hadUsageConsent);
     try {
       localStorage.setItem(key, JSON.stringify(choice));
       unsavedChoice = false;

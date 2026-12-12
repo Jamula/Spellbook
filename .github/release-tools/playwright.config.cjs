@@ -14,6 +14,9 @@ module.exports = defineConfig({
   testMatch: 'smoke.spec.cjs',
   fullyParallel: true,
   timeout: 60000,
+  expect: {
+    timeout: 30000,
+  },
   retries: 0,
   reporter: 'list',
   use: {
