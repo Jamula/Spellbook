@@ -3,6 +3,9 @@ self.importScripts('./service-worker-assets.js');
 const cacheNamePrefix = 'spellbook-offline-';
 const cacheName = `${cacheNamePrefix}${self.assetsManifest.version}`;
 const shellUrl = new URL('index.html', self.registration.scope).href;
+const workerUrl = new URL('service-worker.js', self.registration.scope).href;
+// Unregistering leaves the current client controlled until it closes, so retire network handling too.
+let retired = false;
 const offlineAssetPattern = /\.(?:blat|css|dat|dll|gif|html|ico|jpe?g|js|json|pdb|png|svg|ttf|wasm|webmanifest|woff2?)$/i;
 const offlineAssetUrls = self.assetsManifest.assets
   .filter(asset => !/^(?:service-worker(?:-assets)?\.js)$/i.test(asset.url) && offlineAssetPattern.test(asset.url))
@@ -14,6 +17,8 @@ const offlineAssetUrls = self.assetsManifest.assets
 self.addEventListener('install', event => event.waitUntil(onInstall()));
 self.addEventListener('activate', event => event.waitUntil(onActivate()));
 self.addEventListener('fetch', event => {
+  if (retired) return;
+
   const requestUrl = new URL(event.request.url);
   if (event.request.method !== 'GET' ||
       requestUrl.origin !== self.location.origin ||
@@ -45,7 +50,18 @@ async function onActivate() {
 async function onNavigate(request) {
   const cache = await caches.open(cacheName);
   const cachedShell = await cache.match(shellUrl);
-  if (cachedShell) return cachedShell;
+  if (cachedShell) {
+    if (await isWorkerlessDeployment()) {
+      retired = true;
+      await self.registration.unregister();
+      try {
+        return await fetch(request, { cache: 'no-store' });
+      } catch {
+        return cachedShell;
+      }
+    }
+    return cachedShell;
+  }
 
   try {
     return await fetch(request);
@@ -54,6 +70,20 @@ async function onNavigate(request) {
       status: 503,
       headers: { 'Content-Type': 'text/plain; charset=utf-8' }
     });
+  }
+}
+
+async function isWorkerlessDeployment() {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3000);
+  try {
+    const response = await fetch(workerUrl, { cache: 'no-store', signal: controller.signal });
+    const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+    return response.ok && !contentType.includes('javascript');
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
