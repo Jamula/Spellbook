@@ -21,6 +21,7 @@ public sealed class AccountSessionBoundary
     private string? accessToken;
     private string? refreshToken;
     private ITimer? expiryTimer;
+    private ITimer? refreshTimer;
     private bool pendingPrivateCleanup;
     private bool pendingTransactionCleanup;
     private long sessionGeneration;
@@ -70,7 +71,7 @@ public sealed class AccountSessionBoundary
             pendingRequest = null;
             if (transactionStore is not null)
                 pendingTransactionCleanup = true;
-            StopExpiryTimer();
+            StopSessionTimers();
             if (state.Status == AccountSessionStatus.Authenticated ||
                 accessToken is not null ||
                 refreshToken is not null)
@@ -208,7 +209,7 @@ public sealed class AccountSessionBoundary
         if (state.Identity is not null &&
             !string.Equals(state.Identity.AccountKey, identity.AccountKey, StringComparison.Ordinal))
         {
-            StopExpiryTimer();
+            StopSessionTimers();
             state = new AuthSessionState(AccountSessionStatus.Guest, null, null, GuestDefaultMessage);
             if (!TryClearPrivateState())
             {
@@ -258,6 +259,13 @@ public sealed class AccountSessionBoundary
             if (expectedGeneration != sessionGeneration)
                 return false;
 
+            if (current.ExpiresAtUtc is not { } expiresAtUtc ||
+                expiresAtUtc <= timeProvider.GetUtcNow())
+            {
+                ExpireIfDue();
+                return false;
+            }
+
             if (!refreshed.Succeeded ||
                 state.Status != AccountSessionStatus.Authenticated ||
                 state.Identity is null ||
@@ -295,7 +303,7 @@ public sealed class AccountSessionBoundary
     {
         sessionGeneration++;
         pendingRequest = null;
-        StopExpiryTimer();
+        StopSessionTimers();
         state = new AuthSessionState(AccountSessionStatus.Guest, null, null, SignedOutMessage);
         TryClearPrivateState();
 
@@ -358,7 +366,7 @@ public sealed class AccountSessionBoundary
 
     private void ScheduleSessionTimer(DateTimeOffset expiresAtUtc)
     {
-        StopExpiryTimer();
+        StopSessionTimers();
         var remaining = expiresAtUtc - timeProvider.GetUtcNow();
         if (remaining <= TimeSpan.Zero)
         {
@@ -366,23 +374,27 @@ public sealed class AccountSessionBoundary
             return;
         }
 
-        var delay = remaining;
+        expiryTimer = timeProvider.CreateTimer(
+            static boundary => ((AccountSessionBoundary)boundary!).ExpireIfDue(),
+            this,
+            remaining,
+            Timeout.InfiniteTimeSpan);
+
         if (tokenClient is not null &&
             configuration?.UsesRefreshTokens == true &&
             refreshToken is not null)
         {
             var leadTicks = Math.Min(TimeSpan.FromMinutes(1).Ticks, Math.Max(1, remaining.Ticks / 10));
-            delay = TimeSpan.FromTicks(Math.Max(0, remaining.Ticks - leadTicks));
+            var delay = TimeSpan.FromTicks(Math.Max(0, remaining.Ticks - leadTicks));
+            refreshTimer = timeProvider.CreateTimer(
+                static boundary => ((AccountSessionBoundary)boundary!).HandleRefreshTimer(),
+                this,
+                delay,
+                Timeout.InfiniteTimeSpan);
         }
-
-        expiryTimer = timeProvider.CreateTimer(
-            static boundary => ((AccountSessionBoundary)boundary!).HandleSessionTimer(),
-            this,
-            delay,
-            Timeout.InfiniteTimeSpan);
     }
 
-    private void HandleSessionTimer()
+    private void HandleRefreshTimer()
     {
         ExpireIfDue();
         if (state.Status != AccountSessionStatus.Authenticated)
@@ -395,7 +407,7 @@ public sealed class AccountSessionBoundary
     {
         sessionGeneration++;
         pendingRequest = null;
-        StopExpiryTimer();
+        StopSessionTimers();
         state = new AuthSessionState(AccountSessionStatus.Expired, null, null, ExpiredMessage);
         TryClearPrivateState();
         NotifySessionChanged();
@@ -409,7 +421,7 @@ public sealed class AccountSessionBoundary
 
         sessionGeneration++;
         pendingRequest = null;
-        StopExpiryTimer();
+        StopSessionTimers();
         state = new AuthSessionState(AccountSessionStatus.Expired, null, null, ExpiredMessage);
         TryClearPrivateState();
         NotifySessionChanged();
@@ -439,10 +451,12 @@ public sealed class AccountSessionBoundary
         }
     }
 
-    private void StopExpiryTimer()
+    private void StopSessionTimers()
     {
         expiryTimer?.Dispose();
         expiryTimer = null;
+        refreshTimer?.Dispose();
+        refreshTimer = null;
     }
 
     private void NotifySessionChanged()

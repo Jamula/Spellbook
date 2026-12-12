@@ -511,7 +511,46 @@ public sealed class LiveAuthClientTests
         var pendingRefresh = boundary.RefreshSessionAsync();
         await requestStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
         clock.Advance(TimeSpan.FromMinutes(11));
+        releaseResponse.TrySetResult(CreateResponse(
+            HttpStatusCode.OK,
+            CreateRefreshTokenResponseJson(clock.GetUtcNow())));
+
+        TestChecks.IsFalse(await pendingRefresh);
         TestChecks.AreEqual(AccountSessionStatus.Expired, boundary.GetSession().Status);
+        TestChecks.IsNull(boundary.GetAccessToken());
+        TestChecks.AreEqual(1, cleared);
+    }
+
+    [TestMethod]
+    public async Task RefreshResponseCannotCrossDeadlineWhenExpiryTimerHasNotRun()
+    {
+        var config = CreateRefreshConfig();
+        var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+        var clock = new FakeTimeProvider(BaseTime);
+        var requestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseResponse = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (_, _) =>
+            {
+                requestStarted.TrySetResult();
+                return await releaseResponse.Task;
+            })),
+            clock);
+        var cleared = 0;
+        var boundary = new AccountSessionBoundary(
+            config,
+            clock,
+            () => cleared++,
+            tokenClient: tokenClient);
+        boundary.CompleteSignIn(
+            identity,
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-1",
+            refreshToken: "refresh-token-1");
+
+        var pendingRefresh = boundary.RefreshSessionAsync();
+        await requestStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        clock.AdvanceWithoutFiringTimers(TimeSpan.FromMinutes(11));
         releaseResponse.TrySetResult(CreateResponse(
             HttpStatusCode.OK,
             CreateRefreshTokenResponseJson(clock.GetUtcNow())));
@@ -968,6 +1007,8 @@ public sealed class LiveAuthClientTests
             foreach (var timer in timers.ToArray())
                 timer.FireIfDue(currentUtc);
         }
+
+        public void AdvanceWithoutFiringTimers(TimeSpan delta) => currentUtc += delta;
 
         private sealed class FakeTimer(
             FakeTimeProvider provider,
