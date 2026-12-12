@@ -1371,7 +1371,10 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
-    public async Task LoginCallbackRevokesRefreshGrantWhenSignOutInvalidatesCodeExchange()
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task LoginCallbackRevokesRefreshGrantWhenCodeExchangeIsStaleOrRejected(
+        bool exchangeSucceeds)
     {
         using var ctx = new BunitContext();
         var clock = new FixedTimeProvider(BaseTime);
@@ -1405,6 +1408,7 @@ public sealed class LiveAuthClientTests
                     CreateValidTokenResponseJson(
                         request!.Nonce,
                         BaseTime,
+                        tokenType: exchangeSucceeds ? "Bearer" : null,
                         refreshToken: "refresh-token-from-invalidated-exchange"));
             }
 
@@ -1436,7 +1440,9 @@ public sealed class LiveAuthClientTests
         await signOutRevocationWait;
 
         TestChecks.IsTrue(waitedForPendingExchange);
-        TestChecks.Contains("session changed", page.Find("[role=alert]").TextContent);
+        TestChecks.Contains(
+            exchangeSucceeds ? "session changed" : "token type",
+            page.Find("[role=alert]").TextContent);
         TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
         TestChecks.AreEqual($"{Authority}/oauth/revoke", revocationUri?.AbsoluteUri);
         TestChecks.Contains(
@@ -1494,6 +1500,62 @@ public sealed class LiveAuthClientTests
         var staleStoredCallback = await storeBoundary.ValidateCallbackAsync(new AuthCallbackParameters("stale-code", persistedReq.State));
         TestChecks.IsFalse(staleStoredCallback.Succeeded);
         TestChecks.AreEqual("missing_request", staleStoredCallback.ErrorCode);
+    }
+
+    [TestMethod]
+    [DataRow(false, DisplayName = "Authentication disabled while TakeAsync is gated")]
+    [DataRow(true, DisplayName = "Provider changed while TakeAsync is gated")]
+    public async Task ValidateCallbackRaceRejectsCompletionWhenExchangeConfigurationChanges(bool replaceProvider)
+    {
+        var clock = new FixedTimeProvider(BaseTime);
+        var exchangeConfiguration = CreateRefreshConfig();
+        var transactionStore = new GatedTransactionStore();
+        var boundary = new AccountSessionBoundary(
+            exchangeConfiguration,
+            clock,
+            transactionStore: transactionStore);
+        var request = await boundary.BeginSignInAsync("/settings");
+        Assert.IsNotNull(request);
+
+        var validationTask = boundary.ValidateCallbackAsync(
+            new AuthCallbackParameters("stale-code", request.State)).AsTask();
+        await transactionStore.TakeStarted.WaitAsync(TimeSpan.FromSeconds(2));
+
+        if (replaceProvider)
+        {
+            var replacementConfiguration = OidcClientConfiguration.Create(
+                "https://replacement-tenant.example.test",
+                "replacement_client_id",
+                "https://spellbook-ag4.pages.dev/authentication/login-callback",
+                "https://spellbook-ag4.pages.dev/settings",
+                "openid profile offline_access",
+                audience: Audience);
+            boundary.ApplyRuntimeConfig(new RuntimeAuthConfig(
+                true,
+                true,
+                replacementConfiguration));
+        }
+        else
+        {
+            boundary.ApplyRuntimeConfig(RuntimeAuthConfig.Disabled);
+        }
+
+        transactionStore.ReleaseTake();
+        var validation = await validationTask;
+        TestChecks.IsTrue(validation.Succeeded);
+        Assert.IsNotNull(validation.SignInAttemptGeneration);
+
+        TestChecks.Throws<InvalidOperationException>(() =>
+            boundary.CompleteSignIn(
+                AccountIdentity.Create(Issuer, "auth0|alice", "Alice"),
+                BaseTime.AddMinutes(30),
+                validation.SignInAttemptGeneration,
+                "stale-access-token",
+                "stale-refresh-token",
+                exchangeConfiguration));
+
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        TestChecks.IsNull(boundary.GetAccessToken());
     }
 
     private sealed class ThrowingTransactionStore : IPkceAuthRequestStore
@@ -1560,6 +1622,49 @@ public sealed class LiveAuthClientTests
             stored = null;
             return ValueTask.CompletedTask;
         }
+    }
+
+    private sealed class GatedTransactionStore : IPkceAuthRequestStore
+    {
+        private readonly TaskCompletionSource takeStarted =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource releaseTake =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private PkceAuthRequest? stored;
+
+        public Task TakeStarted => takeStarted.Task;
+
+        public ValueTask SaveAsync(
+            PkceAuthRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            stored = request;
+            return ValueTask.CompletedTask;
+        }
+
+        public async ValueTask<PkceAuthRequest?> TakeAsync(
+            CancellationToken cancellationToken = default)
+        {
+            takeStarted.TrySetResult();
+            await releaseTake.Task.WaitAsync(cancellationToken);
+            var result = stored;
+            stored = null;
+            return result;
+        }
+
+        public ValueTask ClearAsync(CancellationToken cancellationToken = default)
+        {
+            stored = null;
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask RevokeAsync(CancellationToken cancellationToken = default)
+        {
+            stored = null;
+            return ValueTask.CompletedTask;
+        }
+
+        public void ReleaseTake() => releaseTake.TrySetResult();
     }
 
     private sealed class FixedTimeProvider(DateTimeOffset initialUtc) : TimeProvider

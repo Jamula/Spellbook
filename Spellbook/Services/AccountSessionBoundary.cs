@@ -29,7 +29,6 @@ public sealed class AccountSessionBoundary
     private bool pendingTransactionCleanup;
     private long sessionGeneration;
     private long signInAttemptGeneration;
-    private long? signOutInvalidationThroughGeneration;
 
     public AccountSessionBoundary(
         OidcClientConfiguration? configuration = null,
@@ -203,7 +202,13 @@ public sealed class AccountSessionBoundary
         ArgumentNullException.ThrowIfNull(identity);
         GetSession();
 
-        if (signInAttemptGeneration is { } expectedGeneration && expectedGeneration != this.signInAttemptGeneration)
+        var generationMismatch =
+            signInAttemptGeneration is { } expectedGeneration &&
+            expectedGeneration != this.signInAttemptGeneration;
+        var configurationMismatch =
+            exchangeConfiguration is not null &&
+            !Equals(exchangeConfiguration, configuration);
+        if (generationMismatch || configurationMismatch)
         {
             if (exchangeConfiguration is not null && refreshToken is not null)
                 QueueRefreshTokenRevocation(exchangeConfiguration, refreshToken);
@@ -296,11 +301,8 @@ public sealed class AccountSessionBoundary
             ExpireIfDue();
             if (expectedGeneration != sessionGeneration)
             {
-                if (signOutInvalidationThroughGeneration is { } invalidatedThrough &&
-                    expectedGeneration <= invalidatedThrough &&
-                    refreshed.Succeeded &&
-                    refreshed.RefreshToken is { } rotatedRefreshToken)
-                    QueueRefreshTokenRevocation(currentConfig, rotatedRefreshToken);
+                if (refreshed.RefreshToken is { } returnedRefreshToken)
+                    QueueRefreshTokenRevocation(currentConfig, returnedRefreshToken);
                 return false;
             }
 
@@ -321,6 +323,7 @@ public sealed class AccountSessionBoundary
                 refreshed.ExpiresAtUtc is null ||
                 !string.Equals(refreshed.Identity.AccountKey, current.Identity.AccountKey, StringComparison.Ordinal))
             {
+                RevokeRejectedTokenGrant(currentConfig, refreshed);
                 ExpireAfterRefreshFailure();
                 return false;
             }
@@ -349,7 +352,6 @@ public sealed class AccountSessionBoundary
         var revocationConfiguration = configuration;
         var refreshTokenToRevoke = refreshToken;
 
-        signOutInvalidationThroughGeneration = sessionGeneration;
         sessionGeneration++;
         signInAttemptGeneration++;
         pendingRequest = null;
@@ -441,6 +443,19 @@ public sealed class AccountSessionBoundary
         }
     }
 
+    public void RevokeRejectedTokenGrant(
+        OidcClientConfiguration revocationConfiguration,
+        TokenExchangeResult rejectedExchange)
+    {
+        ArgumentNullException.ThrowIfNull(revocationConfiguration);
+        ArgumentNullException.ThrowIfNull(rejectedExchange);
+        if (!rejectedExchange.Succeeded &&
+            rejectedExchange.RefreshToken is { } rejectedRefreshToken)
+        {
+            QueueRefreshTokenRevocation(revocationConfiguration, rejectedRefreshToken);
+        }
+    }
+
     private void FinishPendingCodeExchange(TaskCompletionSource completion)
     {
         lock (revocationSync)
@@ -470,7 +485,7 @@ public sealed class AccountSessionBoundary
         if (tokenClient is null || string.IsNullOrWhiteSpace(refreshTokenToRevoke))
             return;
 
-        var revocation = RevokeRefreshTokenAfterRefreshAsync(
+        var revocation = RevokeRefreshTokenWhenSafeAsync(
             revocationConfiguration,
             refreshTokenToRevoke);
         lock (revocationSync)
@@ -479,12 +494,30 @@ public sealed class AccountSessionBoundary
         }
     }
 
-    private async Task RevokeRefreshTokenAfterRefreshAsync(
+    private async Task RevokeRefreshTokenWhenSafeAsync(
         OidcClientConfiguration revocationConfiguration,
         string refreshTokenToRevoke)
     {
+        while (true)
+        {
+            Task[] pendingCodeExchanges;
+            lock (revocationSync)
+            {
+                pendingCodeExchanges = [.. pendingCodeExchangeTasks];
+            }
+
+            if (pendingCodeExchanges.Length == 0)
+                break;
+
+            await Task.WhenAll(pendingCodeExchanges);
+        }
+
         await refreshGate.WaitAsync();
+        var replacementSessionExists = state.Status == AccountSessionStatus.Authenticated;
         refreshGate.Release();
+        if (replacementSessionExists)
+            return;
+
         await tokenClient!.RevokeRefreshTokenAsync(revocationConfiguration, refreshTokenToRevoke);
     }
 

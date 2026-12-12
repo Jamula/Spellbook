@@ -57,7 +57,10 @@ public sealed class OidcTokenClientRefreshRotationTests
     }
 
     [TestMethod]
-    public async Task SignOutAsync_RevokesCapturedAndRotatedTokensWithoutBlockingOrResurrectingSession()
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task SignOutAsync_RevokesCapturedAndRotatedTokensWithoutBlockingOrResurrectingSession(
+        bool responseIsValid)
     {
         var configuration = CreateRefreshConfiguration();
         var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
@@ -110,19 +113,11 @@ public sealed class OidcTokenClientRefreshRotationTests
         TestChecks.IsNull(boundary.GetAccessToken());
         TestChecks.AreEqual(1, cleared);
 
-        releaseRefresh.TrySetResult(CreateResponse(JsonSerializer.Serialize(new
-        {
-            access_token = BuildJwt(new
-            {
-                iss = Issuer,
-                sub = identity.Subject,
-                aud = Audience,
-                exp = Now.AddMinutes(10).ToUnixTimeSeconds()
-            }),
-            refresh_token = "refresh-token-2",
-            token_type = "Bearer",
-            expires_in = 300
-        })));
+        releaseRefresh.TrySetResult(CreateResponse(
+            CreateRefreshResponseJson(
+                identity.Subject,
+                tokenType: responseIsValid ? "Bearer" : null,
+                refreshToken: "refresh-token-2")));
 
         TestChecks.IsFalse(await pendingRefresh);
         await firstRevocationFinished.Task.WaitAsync(TimeSpan.FromSeconds(2));
@@ -177,6 +172,90 @@ public sealed class OidcTokenClientRefreshRotationTests
     }
 
     [TestMethod]
+    public async Task SupersededExchangeDoesNotRevokeWhenReplacementSessionExists()
+    {
+        var configuration = CreateRefreshConfiguration();
+        var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+        var revocationCount = 0;
+        var client = new OidcTokenClient(
+            new HttpClient(new StubHandler((_, _) =>
+            {
+                Interlocked.Increment(ref revocationCount);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            })),
+            new FixedTimeProvider(Now));
+        var boundary = new AccountSessionBoundary(
+            configuration,
+            new FixedTimeProvider(Now),
+            tokenClient: client);
+        var staleAttempt = CreateValidatedAttempt(boundary);
+        CreateValidatedAttempt(boundary);
+        boundary.CompleteSignIn(
+            identity,
+            Now.AddMinutes(10),
+            accessToken: "replacement-access-token",
+            refreshToken: "replacement-refresh-token",
+            exchangeConfiguration: configuration);
+
+        TestChecks.Throws<InvalidOperationException>(() =>
+            boundary.CompleteSignIn(
+                identity,
+                Now.AddMinutes(10),
+                staleAttempt,
+                "stale-access-token",
+                "stale-refresh-token",
+                configuration));
+        await boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2));
+
+        TestChecks.AreEqual(AccountSessionStatus.Authenticated, boundary.GetSession().Status);
+        TestChecks.AreEqual("replacement-access-token", boundary.GetAccessToken());
+        TestChecks.AreEqual(0, revocationCount);
+    }
+
+    [TestMethod]
+    public async Task SupersededExchangeWaitsForReplacementExchangeBeforeRevoking()
+    {
+        var configuration = CreateRefreshConfiguration();
+        var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+        var revocationCount = 0;
+        var client = new OidcTokenClient(
+            new HttpClient(new StubHandler((_, _) =>
+            {
+                Interlocked.Increment(ref revocationCount);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            })),
+            new FixedTimeProvider(Now));
+        var boundary = new AccountSessionBoundary(
+            configuration,
+            new FixedTimeProvider(Now),
+            tokenClient: client);
+        var staleAttempt = CreateValidatedAttempt(boundary);
+        var replacementTracker = boundary.TrackPendingCodeExchange();
+        CreateValidatedAttempt(boundary);
+
+        TestChecks.Throws<InvalidOperationException>(() =>
+            boundary.CompleteSignIn(
+                identity,
+                Now.AddMinutes(10),
+                staleAttempt,
+                "stale-access-token",
+                "stale-refresh-token",
+                configuration));
+        boundary.CompleteSignIn(
+            identity,
+            Now.AddMinutes(10),
+            accessToken: "replacement-access-token",
+            refreshToken: "replacement-refresh-token",
+            exchangeConfiguration: configuration);
+        replacementTracker.Dispose();
+        await boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2));
+
+        TestChecks.AreEqual(AccountSessionStatus.Authenticated, boundary.GetSession().Status);
+        TestChecks.AreEqual("replacement-access-token", boundary.GetAccessToken());
+        TestChecks.AreEqual(0, revocationCount);
+    }
+
+    [TestMethod]
     public async Task RefreshTokenAsync_ProviderEchoesSubmittedRefreshToken_ReturnsFailure()
     {
         const string refreshToken = "refresh-token-to-rotate";
@@ -209,6 +288,53 @@ public sealed class OidcTokenClientRefreshRotationTests
         TestChecks.DoesNotContain(refreshToken, result.ToString());
     }
 
+    [TestMethod]
+    public async Task TokenClients_RetainRejectedIssuedRefreshTokensWithoutAccessTokens()
+    {
+        var configuration = CreateRefreshConfiguration();
+        var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+        var responses = new Queue<string>(
+        [
+            CreateAuthorizationCodeResponseJson(
+                "expected-nonce",
+                identity.Subject,
+                tokenType: null),
+            CreateRefreshResponseJson(identity.Subject, tokenType: null)
+        ]);
+        var client = new OidcTokenClient(
+            new HttpClient(new StubHandler((_, _) =>
+                Task.FromResult(CreateResponse(responses.Dequeue())))),
+            new FixedTimeProvider(Now));
+
+        var exchanged = await client.ExchangeCodeAsync(
+            configuration,
+            new AuthCallbackResult(
+                true,
+                "code",
+                "/",
+                null,
+                "",
+                "verifier",
+                "expected-nonce"));
+        var refreshed = await client.RefreshTokenAsync(
+            configuration,
+            "submitted-refresh-token",
+            identity);
+
+        foreach (var (result, expectedRefreshToken) in new[]
+                 {
+                     (exchanged, "initial-refresh-token"),
+                     (refreshed, "rotated-refresh-token")
+                 })
+        {
+            TestChecks.IsFalse(result.Succeeded);
+            TestChecks.AreEqual("invalid_token_type", result.ErrorCode);
+            TestChecks.IsNull(result.AccessToken);
+            TestChecks.AreEqual(expectedRefreshToken, result.RefreshToken);
+            TestChecks.DoesNotContain(expectedRefreshToken, result.ToString());
+        }
+    }
+
     private static OidcClientConfiguration CreateRefreshConfiguration() =>
         OidcClientConfiguration.Create(
             Authority,
@@ -217,6 +343,15 @@ public sealed class OidcTokenClientRefreshRotationTests
             "https://spellbook-ag4.pages.dev/settings",
             "openid profile offline_access",
             audience: Audience);
+
+    private static long CreateValidatedAttempt(AccountSessionBoundary boundary)
+    {
+        var request = boundary.BeginSignInAsync().AsTask().GetAwaiter().GetResult();
+        var callback = boundary.ValidateCallbackAsync(
+            new AuthCallbackParameters("code", request!.State)).AsTask().GetAwaiter().GetResult();
+        Assert.IsNotNull(callback.SignInAttemptGeneration);
+        return callback.SignInAttemptGeneration.Value;
+    }
 
     [TestMethod]
     public async Task RefreshTokenAsync_TransportFailureOrCallerCancellation_ReturnsExpectedOutcome()
@@ -380,6 +515,55 @@ public sealed class OidcTokenClientRefreshRotationTests
         }
     }
 
+    [TestMethod]
+    public void TokenParsers_RetainOnlyNewIssuedRefreshTokensOnFailure()
+    {
+        var configuration = CreateRefreshConfiguration();
+        var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+
+        var exchangeResult = OidcTokenClient.ParseAndValidateTokenResponse(
+            CreateAuthorizationCodeResponseJson(
+                "expected-nonce",
+                identity.Subject,
+                tokenType: null),
+            configuration,
+            "expected-nonce",
+            Now);
+        var refreshResult = OidcTokenClient.ParseAndValidateRefreshTokenResponse(
+            CreateRefreshResponseJson(identity.Subject, tokenType: null),
+            configuration,
+            identity,
+            Now,
+            "submitted-refresh-token");
+        var partialResult = OidcTokenClient.ParseAndValidateTokenResponse(
+            """{"refresh_token":"orphaned-refresh-token"}""",
+            configuration,
+            "expected-nonce",
+            Now);
+        var unchangedResult = OidcTokenClient.ParseAndValidateRefreshTokenResponse(
+            CreateRefreshResponseJson(
+                identity.Subject,
+                refreshToken: "submitted-refresh-token"),
+            configuration,
+            identity,
+            Now,
+            "submitted-refresh-token");
+
+        TestChecks.AreEqual("invalid_token_type", exchangeResult.ErrorCode);
+        TestChecks.AreEqual("initial-refresh-token", exchangeResult.RefreshToken);
+        TestChecks.AreEqual("invalid_token_type", refreshResult.ErrorCode);
+        TestChecks.AreEqual("rotated-refresh-token", refreshResult.RefreshToken);
+        TestChecks.AreEqual("missing_tokens", partialResult.ErrorCode);
+        TestChecks.AreEqual("orphaned-refresh-token", partialResult.RefreshToken);
+        TestChecks.AreEqual("invalid_response", unchangedResult.ErrorCode);
+        TestChecks.IsNull(unchangedResult.AccessToken);
+        TestChecks.IsNull(unchangedResult.RefreshToken);
+        TestChecks.IsNull(exchangeResult.AccessToken);
+        TestChecks.IsNull(refreshResult.AccessToken);
+        TestChecks.DoesNotContain(exchangeResult.RefreshToken!, exchangeResult.ToString());
+        TestChecks.DoesNotContain(refreshResult.RefreshToken!, refreshResult.ToString());
+    }
+
     private static OidcClientConfiguration CreateConfiguration(string? audience = Audience) =>
         OidcClientConfiguration.Create(
             Authority,
@@ -389,17 +573,21 @@ public sealed class OidcTokenClientRefreshRotationTests
             "openid profile offline_access",
             audience: audience);
 
-    private static string CreateAuthorizationCodeResponseJson(string nonce, string subject) =>
-        JsonSerializer.Serialize(new
+    private static string CreateAuthorizationCodeResponseJson(
+        string nonce,
+        string subject,
+        string? tokenType = "Bearer")
+    {
+        var body = new Dictionary<string, object?>
         {
-            access_token = BuildJwt(new
+            ["access_token"] = BuildJwt(new
             {
                 iss = Issuer,
                 sub = subject,
                 aud = Audience,
                 exp = Now.AddMinutes(10).ToUnixTimeSeconds()
             }),
-            id_token = BuildJwt(new
+            ["id_token"] = BuildJwt(new
             {
                 iss = Issuer,
                 sub = subject,
@@ -407,25 +595,36 @@ public sealed class OidcTokenClientRefreshRotationTests
                 nonce,
                 exp = Now.AddMinutes(10).ToUnixTimeSeconds()
             }),
-            refresh_token = "initial-refresh-token",
-            token_type = "Bearer",
-            expires_in = 300
-        });
+            ["refresh_token"] = "initial-refresh-token",
+            ["expires_in"] = 300
+        };
+        if (tokenType is not null)
+            body["token_type"] = tokenType;
+        return JsonSerializer.Serialize(body);
+    }
 
-    private static string CreateRefreshResponseJson(string subject) =>
-        JsonSerializer.Serialize(new
+    private static string CreateRefreshResponseJson(
+        string subject,
+        string? tokenType = "Bearer",
+        string? refreshToken = "rotated-refresh-token")
+    {
+        var body = new Dictionary<string, object?>
         {
-            access_token = BuildJwt(new
+            ["access_token"] = BuildJwt(new
             {
                 iss = Issuer,
                 sub = subject,
                 aud = Audience,
                 exp = Now.AddMinutes(10).ToUnixTimeSeconds()
             }),
-            refresh_token = "rotated-refresh-token",
-            token_type = "Bearer",
-            expires_in = 300
-        });
+            ["expires_in"] = 300
+        };
+        if (tokenType is not null)
+            body["token_type"] = tokenType;
+        if (refreshToken is not null)
+            body["refresh_token"] = refreshToken;
+        return JsonSerializer.Serialize(body);
+    }
 
     private static string BuildJwt(object payload)
     {

@@ -66,6 +66,7 @@ else
         var exchange = await tokenClient.ExchangeCodeAsync(exchangeConfiguration, validation);
         if (!exchange.Succeeded || exchange.Identity is null || exchange.ExpiresAtUtc is null)
         {
+            boundary.RevokeRejectedTokenGrant(exchangeConfiguration, exchange);
             errorMessage = exchange.ErrorMessage ?? "Sign-in could not be completed. Your local decks remain available in guest mode.";
             return;
         }
