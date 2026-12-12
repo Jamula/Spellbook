@@ -106,6 +106,15 @@ const workflowSteps = job => {
   return itemIndexes.map((start, index) => {
     const stepLines = lines.slice(start, itemIndexes[index + 1] ?? end);
     const body = `${stepLines.join('\n')}\n`;
+    const firstStepContent = [
+      stepLines[0].replace(new RegExp(`^ {${sequenceIndent}}-[ \\t]*`), ''),
+      ...stepLines.slice(1)
+    ].map(line => line.trim()).find(line => line !== '' && !line.startsWith('#'));
+    assert.doesNotMatch(
+      firstStepContent ?? '',
+      /^(?:\{|\[)/,
+      `Job "${job.id}" must use block-style steps, not a flow-style step mapping`
+    );
     const name = body.match(
       new RegExp(
         `^(?: {${sequenceIndent}}-[ \\t]+| {${sequenceIndent + 2}})(?:"name"|'name'|name):[ \\t]*(.+?)[ \\t]*(?:#.*)?$`,
@@ -125,12 +134,14 @@ const stepFieldIndent = step => {
   return itemIndent + 2;
 };
 
+const yamlBlockKey = key => `(?:"${key}"|'${key}'|${key})`;
+
 const isCheckoutStep = step =>
-  /^[ \t]*(?:-[ \t]+)?uses:[ \t]*(?:actions\/checkout@[^\s"'#]+|["']actions\/checkout@[^"'\s]+["'])[ \t]*(?:#.*)?$/mi.test(step);
+  /^[ \t]*(?:-[ \t]+)?(?:"uses"|'uses'|uses)[ \t]*:[ \t]*(?:actions\/checkout@[^\s"'#]+|["']actions\/checkout@[^"'\s]+["'])[ \t]*(?:#.*)?$/mi.test(step);
 
 const usesReference = (body, indent) => {
   const match = body.match(
-    new RegExp(`^ {${indent}}uses:\\s*(?:["']([^"'#]+)["']|([^\\s#]+))\\s*(?:#.*)?$`, 'm')
+    new RegExp(`^ {${indent}}${yamlBlockKey('uses')}[ \\t]*:[ \\t]*(?:["']([^"'#]+)["']|([^\\s#]+))[ \\t]*(?:#.*)?$`, 'm')
   );
   return match?.[1] ?? match?.[2] ?? null;
 };
@@ -140,7 +151,7 @@ const indentedBlock = (body, key, indent, allowScalarIndicator = false) => {
   const keySuffix = allowScalarIndicator
     ? '[ \\t]+[|>][^\\n]*'
     : '[ \\t]*(?:#.*)?';
-  const keyPattern = new RegExp(`^ {${indent}}${key}:${keySuffix}$`);
+  const keyPattern = new RegExp(`^ {${indent}}${yamlBlockKey(key)}[ \\t]*:${keySuffix}$`);
   const start = lines.findIndex(line => keyPattern.test(line));
   if (start < 0) return null;
   let end = start + 1;
@@ -164,9 +175,7 @@ const assertCheckoutCredentialsDisabled = (step, path) => {
     withBlock,
     `${path} checkout step "${step.name ?? 'unnamed'}" must define with inputs`
   );
-  const persistCredentials = withBlock.match(
-    new RegExp(`^ {${inputIndent}}persist-credentials:\\s*(true|false)\\s*(?:#.*)?$`, 'm')
-  )?.[1];
+  const persistCredentials = scalarValue(withBlock, 'persist-credentials', inputIndent);
   assert.equal(
     persistCredentials,
     'false',
@@ -223,10 +232,22 @@ configuration.active = configuration.policyActive &&
 
 const stepRun = step => {
   const fieldIndent = stepFieldIndent(step);
-  const inline = step.body.match(
+  const inlineMatch = step.body.match(
     new RegExp(`^ {${fieldIndent}}run:[ \\t]+(?![|>])(.+?)[ \\t]*$`, 'm')
-  )?.[1];
-  if (inline) {
+  );
+  if (inlineMatch) {
+    const followingLines = step.body
+      .slice(inlineMatch.index + inlineMatch[0].length)
+      .split('\n')
+      .slice(1);
+    for (const line of followingLines) {
+      if (line.trim() === '' || /^[ \t]*#/.test(line)) continue;
+      if (line.search(/\S/) <= fieldIndent) break;
+      assert.fail(
+        `Step "${step.name}" cannot use unsupported inline run scalar continuations`
+      );
+    }
+    const inline = inlineMatch[1];
     const quoted = inline.match(/^(['"])(.*)\1$/);
     return quoted?.[2] ?? inline;
   }
@@ -311,7 +332,9 @@ trap 'rm -rf "$tmp_dir"' EXIT
 )
 test -s "$tmp_dir/_routes.json"
 cat "$tmp_dir/_routes.json"
-jq -e '.version == 1 and (.include | type == "array" and length > 0)' "$tmp_dir/_routes.json" >/dev/null`
+jq -e '.version == 1 and (.include | type == "array" and length > 0)' "$tmp_dir/_routes.json" >/dev/null`,
+  coverageGate: `cp coverage/coverage.cobertura.xml coverage.cobertura.xml
+dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj --configuration Release -- coverage.cobertura.xml --require-branch`
 };
 
 const assertCompleteScript = (run, expected, label) => {
@@ -327,18 +350,47 @@ const shellExitOperands = run => [...run.matchAll(
   /(?:^|[;&|}]|\bthen\b|\bdo\b)[ \t]*exit\b(?:[ \t]+([^;&|}\n]+?))?[ \t]*(?=[;&|}\n]|$)/gm
 )].map(match => match[1]?.trim() ?? '');
 
-const assertBlockingShellBehavior = (run, label, shell = null) => {
-  if (shell !== null) {
-    const builtIn = /^(?:bash|sh)$/.test(shell);
-    const failFastOption =
-      /(?:^|\s)-[A-Za-z]*e[A-Za-z]*(?:\s|$)/.test(shell) ||
-      /(?:^|\s)--errexit(?:\s|$)/.test(shell) ||
-      /(?:^|\s)-o\s+errexit(?:\s|$)/.test(shell);
-    assert.ok(
-      builtIn || failFastOption,
-      `${label} shell must enable fail-fast behavior`
-    );
+const assertFailFastExecutionShell = (shell, label) => {
+  if (shell === null || shell === 'bash' || shell === 'sh') return;
+
+  const template = shell.match(/^(bash|sh)[ \t]+(.+?)[ \t]+\{0\}$/);
+  assert.ok(
+    template,
+    `${label} shell must enable fail-fast behavior with an executing script template`
+  );
+  const tokens = template[2].split(/[ \t]+/);
+  let failFast = false;
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token === '--noprofile' || token === '--norc' ||
+        token === '--nounset' || token === '--xtrace') {
+      continue;
+    }
+    if (token === '--errexit') {
+      failFast = true;
+      continue;
+    }
+    if (/^-[eux]+$/.test(token)) {
+      failFast ||= token.includes('e');
+      continue;
+    }
+    if (/^-[eux]*o$/.test(token)) {
+      failFast ||= token.includes('e');
+      const option = tokens[++index];
+      assert.ok(
+        ['pipefail', 'errexit'].includes(option),
+        `${label} shell uses an unsupported option`
+      );
+      failFast ||= option === 'errexit';
+      continue;
+    }
+    assert.fail(`${label} shell uses an unsupported option or non-executing mode`);
   }
+  assert.ok(failFast, `${label} shell must enable fail-fast behavior`);
+};
+
+const assertBlockingShellBehavior = (run, label, shell = null) => {
+  assertFailFastExecutionShell(shell, label);
   assert.doesNotMatch(
     run,
     /(?:^|[;&|])[ \t]*set\s+\+e\b/m,
@@ -538,8 +590,28 @@ const splitFlowEntries = text => {
 const yamlFlowKey = `(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^']|'')*'|[^\\s,{}:]+)`;
 const yamlFlowScalar = `(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^']|'')*'|[^\\s,{}][^,{}]*?)`;
 const yamlBlockScalar = `(?:"[^"]*"|'[^']*'|[^\\s#][^#]*?\\S|[^\\s#])`;
-const permissionWriteValue = value =>
-  /^(?:write|write-all|["'](?:write|write-all)["'])$/i.test(value.trim());
+const permissionScalarValue = value => {
+  const trimmed = value.trim();
+  const doubleQuoted = trimmed.match(/^"([^"\\]*)"$/);
+  if (doubleQuoted) return doubleQuoted[1];
+  const singleQuoted = trimmed.match(/^'([^']*)'$/);
+  if (singleQuoted) return singleQuoted[1];
+  if (/^[A-Za-z-]+$/.test(trimmed)) return trimmed;
+  return null;
+};
+
+const assertPermissionValue = (value, allowed, path, context) => {
+  const parsed = permissionScalarValue(value);
+  assert.notEqual(
+    parsed,
+    null,
+    `${path} must not grant ${context} permissions through an unsupported value`
+  );
+  assert.ok(
+    allowed.includes(parsed.toLowerCase()),
+    `${path} must not grant a write permission through ${context} permissions`
+  );
+};
 
 const assertPermissionFlowReadOnly = (flow, path) => {
   const body = stripYamlComments(flow.slice(1, -1));
@@ -551,10 +623,11 @@ const assertPermissionFlowReadOnly = (flow, path) => {
       match,
       `${path} must not grant permissions through an unsupported flow mapping`
     );
-    assert.equal(
-      permissionWriteValue(match[1]),
-      false,
-      `${path} must not grant a flow-style write permission`
+    assertPermissionValue(
+      match[1],
+      ['read', 'none'],
+      path,
+      'flow-style'
     );
   }
 };
@@ -594,10 +667,11 @@ const assertNoWritePermissions = (workflow, path) => {
     }
 
     if (value !== '' && !value.startsWith('#')) {
-      assert.equal(
-        permissionWriteValue(value.replace(/[ \t]+#.*$/, '')),
-        false,
-        `${path} must not grant write-all permissions`
+      assertPermissionValue(
+        value.replace(/[ \t]+#.*$/, ''),
+        ['read-all'],
+        path,
+        'workflow'
       );
       continue;
     }
@@ -616,10 +690,11 @@ const assertNoWritePermissions = (workflow, path) => {
         new RegExp(`^ {${childIndent}}${yamlFlowKey}[ \\t]*:[ \\t]*(${yamlBlockScalar})[ \\t]*(?:#.*)?$`)
       );
       assert.ok(entry, `${path} must use supported permission resource entries`);
-      assert.equal(
-        permissionWriteValue(entry[1]),
-        false,
-        `${path} must not grant a write permission`
+      assertPermissionValue(
+        entry[1],
+        ['read', 'none'],
+        path,
+        'resource'
       );
     }
   }
@@ -705,6 +780,54 @@ test('workflow parsing feeds unnamed checkout steps to the credential guard', ()
   );
 });
 
+test('checkout safety recognizes equivalent block keys and rejects flow steps', () => {
+  for (const usesKey of ['"uses" ', "'uses' ", 'uses ']) {
+    const job = {
+      id: 'validate',
+      body: `    steps:
+      - ${usesKey}: actions/checkout@0123456789abcdef
+        "with" :
+          "persist-credentials" : true
+`
+    };
+    const [step] = workflowSteps(job);
+    assert.equal(isCheckoutStep(step.body), true);
+    assert.throws(
+      () => assertCheckoutCredentialsDisabled(step, 'fixture.yml'),
+      /must disable with\.persist-credentials/
+    );
+  }
+
+  for (const unsafeStep of [
+    '- {uses: actions/checkout@0123456789abcdef}',
+    `- {
+          uses: actions/checkout@0123456789abcdef,
+          with: {persist-credentials: true}
+        }`,
+    `- uses: actions/checkout@0123456789abcdef
+        with: {persist-credentials: true}`
+  ]) {
+    const job = {
+      id: 'validate',
+      body: `    steps:
+      ${unsafeStep}
+`
+    };
+    if (unsafeStep.startsWith('- uses:')) {
+      const [step] = workflowSteps(job);
+      assert.throws(
+        () => assertCheckoutCredentialsDisabled(step, 'fixture.yml'),
+        /must define with inputs/
+      );
+    } else {
+      assert.throws(
+        () => workflowSteps(job),
+        /block-style steps/
+      );
+    }
+  }
+});
+
 test('workflow parsing accepts quoted job IDs and indentless steps', () => {
   for (const stepsKey of ['steps :', '"steps" :']) {
     const workflow = `jobs:
@@ -787,6 +910,7 @@ test('read-only permission guard rejects quoted job-level writes', () => {
   for (const fixture of [
     'permissions:\n  contents: read\n',
     '"permissions" : read-all\n',
+    'permissions: "read-all"\n',
     'permissions : {contents : read, "pull-requests" : "read"}\n',
     'permissions:\n  "contents" : "read"\n'
   ]) {
@@ -812,7 +936,19 @@ test('read-only permission guard rejects quoted job-level writes', () => {
     'jobs:\n  validate:\n    permissions:\n      "contents": write\n',
     'jobs:\n  validate:\n    "permissions" :\n      "contents" : "write"\n',
     'permissions:\n  contents : write\n',
-    'permissions:\n  "pull-requests" : \'write-all\'\n'
+    'permissions:\n  "pull-requests" : \'write-all\'\n',
+    'permissions: &grants\n  contents: read\n',
+    'permissions: &grants write-all\n',
+    'permissions: &grants read-all\n',
+    'permissions: >\n  write-all\n',
+    'permissions: |\n  write-all\n',
+    'permissions: "writ\\u0065-all"\n',
+    'permissions: \'write\\u002dall\'\n',
+    'permissions: {contents: "writ\\x65"}\n',
+    'permissions: {contents: *grant}\n',
+    'permissions:\n  contents: &grant write\n',
+    'permissions:\n  contents: >\n    write\n',
+    'jobs:\n  validate:\n    permissions: *grants\n'
   ]) {
     assert.throws(
       () => assertNoWritePermissions(fixture, 'fixture.yml'),
@@ -892,6 +1028,18 @@ test('blocking shell assertions reject commands that mask failures', () => {
   for (const shell of ['bash', 'sh', 'bash -eo pipefail {0}', 'bash -ex {0}', 'bash --norc -e {0}']) {
     assert.doesNotThrow(
       () => assertBlockingShellBehavior(`${requiredCommand}\necho done`, 'fixture step', shell)
+    );
+  }
+  for (const shell of [
+    'bash -en {0}',
+    'bash --noexec -e {0}',
+    'bash -c "exit 0" {0}',
+    'bash -e',
+    'echo bash -e {0}'
+  ]) {
+    assert.throws(
+      () => assertFailFastExecutionShell(shell, 'fixture step'),
+      /executing script template|unsupported option|must enable fail-fast/
     );
   }
 
@@ -1024,6 +1172,18 @@ test('step run extraction preserves blank lines and rejects folded scalars', () 
   assert.equal(
     stepRun(folded),
     'echo setup node --test tests/media-video.test.mjs\n'
+  );
+
+  const continuedInline = {
+    name: 'Continued inline',
+    body: `      - name: Continued inline
+        run: node --test tests/media-video.test.mjs
+          || true
+`
+  };
+  assert.throws(
+    () => stepRun(continuedInline),
+    /unsupported inline run scalar continuations/
   );
 });
 
@@ -1408,6 +1568,10 @@ test('consumer workflow gates remain non-weakening', () => {
         );
       }
       if (expectedStep.preservesStatus) {
+        assertFailFastExecutionShell(
+          effectiveStepShell(build, job, step),
+          `${expected.id} step "${expectedStep.name}"`
+        );
         assertWebKitStatusPropagation(run, `${expected.id} step "${expectedStep.name}"`);
       } else {
         assertBlockingShellBehavior(
@@ -1457,11 +1621,7 @@ test('consumer workflow gates remain non-weakening', () => {
     'Coverage gate failures must propagate'
   );
   const run = stepRun(coverageGate);
-  const finalCommand = run.trimEnd().split('\n').at(-1).trim();
-  assert.equal(
-    finalCommand,
-    'dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj --configuration Release -- coverage.cobertura.xml --require-branch'
-  );
+  assertCompleteScript(run, protectedMultilineScripts.coverageGate, 'coverage gate');
   assertBlockingShellBehavior(
     run,
     'coverage gate',
@@ -1521,6 +1681,40 @@ test('consumer workflow gates remain non-weakening', () => {
       effectiveStepShell(build, coverageJob, step)
     );
   }
+});
+
+test('required policy validation is emitted by automode and gates evaluation', () => {
+  const automodePath = workflowPaths['reusable-automode-enqueue.yml'];
+  const automode = read(automodePath);
+  const jobs = workflowJobs(automode);
+  const requiredCheck = policy.checks.find(check => check.name === 'validate-policy');
+  assert.ok(requiredCheck, 'Missing required validate-policy check');
+
+  const validatePolicy = jobs.find(job => job.id === 'validate-policy');
+  assert.ok(validatePolicy, `${automodePath} is missing the validate-policy job`);
+  assert.equal(
+    validatePolicy.name,
+    requiredCheck.name,
+    `${automodePath} must emit the required validate-policy check`
+  );
+
+  const validationStep = workflowSteps(validatePolicy).find(step =>
+    step.name === 'Validate the proposed policy and caller safety contracts'
+  );
+  assert.ok(validationStep, 'validate-policy is missing its substantive Node validation step');
+  assert.equal(
+    stepRun(validationStep).trim(),
+    'node --test tests/softwarefactory-wiring.test.mjs',
+    'validate-policy must run the complete wiring validator'
+  );
+
+  const evaluate = jobs.find(job => job.id === 'evaluate');
+  assert.ok(evaluate, `${automodePath} is missing the evaluate job`);
+  assert.deepEqual(
+    jobNeeds(evaluate),
+    ['validate-policy'],
+    'evaluate must depend on the required policy validation'
+  );
 });
 
 test('read-only evaluators never execute consumer PR code with write permissions', () => {
@@ -1665,6 +1859,7 @@ test('documented file-based stops pass the full wiring suite', {
       name: 'automode-disabled',
       mode: 'shadow',
       killSwitch: false,
+      commentedCallers: ['reusable-automode-enqueue.yml'],
       callers: {
         'reusable-automode-enqueue.yml': false,
         'reusable-board-pages.yml': true,
@@ -1714,9 +1909,15 @@ test('documented file-based stops pass the full wiring suite', {
       for (const [caller, path] of Object.entries(workflowPaths)) {
         const workflow = readFileSync(join(fixtureRoot, path), 'utf8').replace(/\r\n/g, '\n');
         const job = reusableCallerJob(workflow, caller);
-        const configuredBody = job.body.replace(
-          /^      enabled:[ \t]*(?:true|false)[ \t]*$/m,
-          `      enabled: ${variant.callers[caller]}`
+        const fixtureBody = variant.commentedCallers?.includes(caller)
+          ? job.body.replace(
+              /^      enabled:[ \t]*(?:true|false)[ \t]*$/m,
+              '$& # emergency stop'
+            )
+          : job.body;
+        const configuredBody = fixtureBody.replace(
+          /^      enabled:[ \t]*(?:true|false)([ \t]*(?:#.*)?)$/m,
+          `      enabled: ${variant.callers[caller]}$1`
         );
         assert.equal(
           jobWithValue({...job, body: configuredBody}, 'enabled'),
