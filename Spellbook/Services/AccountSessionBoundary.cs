@@ -251,11 +251,23 @@ public sealed class AccountSessionBoundary
             }
 
             var expectedGeneration = sessionGeneration;
-            var refreshed = await tokenClient.RefreshTokenAsync(
-                currentConfig,
-                currentRefreshToken,
-                current.Identity,
-                cancellationToken);
+            TokenExchangeResult refreshed;
+            try
+            {
+                refreshed = await tokenClient.RefreshTokenAsync(
+                    currentConfig,
+                    currentRefreshToken,
+                    current.Identity,
+                    cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                if (expectedGeneration == sessionGeneration)
+                    ExpireAfterRefreshFailure();
+                throw;
+            }
+
+            ExpireIfDue();
             if (expectedGeneration != sessionGeneration)
                 return false;
 

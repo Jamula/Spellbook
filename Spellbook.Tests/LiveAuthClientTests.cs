@@ -548,17 +548,143 @@ public sealed class LiveAuthClientTests
             accessToken: "access-token-1",
             refreshToken: "refresh-token-1");
 
+        clock.AdvanceWithoutFiringTimers(TimeSpan.FromMinutes(9));
+        var pendingRequest = await boundary.BeginSignInAsync();
+        Assert.IsNotNull(pendingRequest);
         var pendingRefresh = boundary.RefreshSessionAsync();
         await requestStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        clock.AdvanceWithoutFiringTimers(TimeSpan.FromMinutes(11));
+        clock.AdvanceWithoutFiringTimers(TimeSpan.FromMinutes(2));
+        var callback = await boundary.ValidateCallbackAsync(
+            new AuthCallbackParameters("late-refresh-code", pendingRequest.State));
+        TestChecks.IsTrue(callback.Succeeded);
         releaseResponse.TrySetResult(CreateResponse(
             HttpStatusCode.OK,
             CreateRefreshTokenResponseJson(clock.GetUtcNow())));
 
         TestChecks.IsFalse(await pendingRefresh);
+        TestChecks.AreEqual(1, cleared);
         TestChecks.AreEqual(AccountSessionStatus.Expired, boundary.GetSession().Status);
         TestChecks.IsNull(boundary.GetAccessToken());
         TestChecks.AreEqual(1, cleared);
+    }
+
+    [TestMethod]
+    public async Task AutoRefreshKeepsHardExpiryArmedWhileRequestIsPending()
+    {
+        var config = CreateRefreshConfig();
+        var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+        var clock = new FakeTimeProvider(BaseTime);
+        var requestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseResponse = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (_, _) =>
+            {
+                requestStarted.TrySetResult();
+                return await releaseResponse.Task;
+            })),
+            clock);
+        var cleared = 0;
+        var boundary = new AccountSessionBoundary(
+            config,
+            clock,
+            () => cleared++,
+            tokenClient: tokenClient);
+        boundary.CompleteSignIn(
+            identity,
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-1",
+            refreshToken: "refresh-token-1");
+
+        clock.Advance(TimeSpan.FromMinutes(9));
+        await requestStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        clock.Advance(TimeSpan.FromMinutes(1).Add(TimeSpan.FromSeconds(1)));
+
+        TestChecks.AreEqual(1, cleared);
+
+        releaseResponse.TrySetResult(CreateResponse(
+            HttpStatusCode.OK,
+            CreateRefreshTokenResponseJson(clock.GetUtcNow())));
+        TestChecks.IsFalse(await boundary.RefreshSessionAsync());
+        TestChecks.AreEqual(AccountSessionStatus.Expired, boundary.GetSession().Status);
+        TestChecks.IsNull(boundary.GetAccessToken());
+        TestChecks.AreEqual(1, cleared);
+    }
+
+    [TestMethod]
+    public async Task RefreshCancellationExpiresOnlyTheOriginatingSessionGeneration()
+    {
+        var config = CreateRefreshConfig();
+        var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+
+        var currentClock = new FakeTimeProvider(BaseTime);
+        var currentRequestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var currentTokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (_, cancellationToken) =>
+            {
+                currentRequestStarted.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                throw new InvalidOperationException("Unreachable");
+            })),
+            currentClock);
+        var currentCleared = 0;
+        var currentBoundary = new AccountSessionBoundary(
+            config,
+            currentClock,
+            () => currentCleared++,
+            tokenClient: currentTokenClient);
+        currentBoundary.CompleteSignIn(
+            identity,
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-current",
+            refreshToken: "refresh-token-current");
+        using var currentCancellation = new CancellationTokenSource();
+
+        var currentRefresh = currentBoundary.RefreshSessionAsync(currentCancellation.Token);
+        await currentRequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        currentCancellation.Cancel();
+
+        await TestChecks.ThrowsAsync<OperationCanceledException>(() => currentRefresh);
+        TestChecks.AreEqual(1, currentCleared);
+        TestChecks.AreEqual(AccountSessionStatus.Expired, currentBoundary.GetSession().Status);
+        TestChecks.IsNull(currentBoundary.GetAccessToken());
+
+        var replacementClock = new FakeTimeProvider(BaseTime);
+        var staleRequestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var staleTokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (_, cancellationToken) =>
+            {
+                staleRequestStarted.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                throw new InvalidOperationException("Unreachable");
+            })),
+            replacementClock);
+        var replacementCleared = 0;
+        var replacementBoundary = new AccountSessionBoundary(
+            config,
+            replacementClock,
+            () => replacementCleared++,
+            tokenClient: staleTokenClient);
+        replacementBoundary.CompleteSignIn(
+            identity,
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-old",
+            refreshToken: "refresh-token-old");
+        using var staleCancellation = new CancellationTokenSource();
+
+        var staleRefresh = replacementBoundary.RefreshSessionAsync(staleCancellation.Token);
+        await staleRequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        replacementBoundary.CompleteSignIn(
+            identity,
+            BaseTime.AddMinutes(20),
+            accessToken: "access-token-replacement",
+            refreshToken: "refresh-token-replacement");
+        staleCancellation.Cancel();
+
+        await TestChecks.ThrowsAsync<OperationCanceledException>(() => staleRefresh);
+        TestChecks.AreEqual(0, replacementCleared);
+        TestChecks.AreEqual(AccountSessionStatus.Authenticated, replacementBoundary.GetSession().Status);
+        TestChecks.AreEqual("access-token-replacement", replacementBoundary.GetAccessToken());
+        TestChecks.AreEqual(identity.AccountKey, replacementBoundary.RequireAuthorizedOwner().AccountKey);
     }
 
     [TestMethod]

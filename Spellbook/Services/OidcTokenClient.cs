@@ -200,7 +200,8 @@ public sealed class OidcTokenClient
                 body,
                 configuration,
                 expectedIdentity,
-                timeProvider.GetUtcNow());
+                timeProvider.GetUtcNow(),
+                refreshToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -330,7 +331,8 @@ public sealed class OidcTokenClient
         string json,
         OidcClientConfiguration configuration,
         AccountIdentity expectedIdentity,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        string? submittedRefreshToken = null)
     {
         ArgumentNullException.ThrowIfNull(configuration);
         ArgumentNullException.ThrowIfNull(expectedIdentity);
@@ -348,6 +350,14 @@ public sealed class OidcTokenClient
             var rotatedRefreshToken = ReadRequiredString(root, "refresh_token");
             if (accessToken is null || rotatedRefreshToken is null)
                 return TokenExchangeResult.Failure("missing_tokens", "The identity provider refresh response was missing required tokens.");
+
+            if (submittedRefreshToken is not null &&
+                FixedTimeEquals(submittedRefreshToken, rotatedRefreshToken))
+            {
+                return TokenExchangeResult.Failure(
+                    "invalid_response",
+                    "The identity provider did not rotate the submitted refresh token.");
+            }
 
             if (!HasBearerTokenType(root))
                 return TokenExchangeResult.Failure("invalid_token_type", "Unsupported or missing token type returned by the identity provider.");
