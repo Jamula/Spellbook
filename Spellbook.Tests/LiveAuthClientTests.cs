@@ -482,6 +482,86 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    [DataRow("begin")]
+    [DataRow("validate")]
+    public async Task SignInProgressDoesNotDiscardRotatedTokenFromInFlightRefresh(string signInTransition)
+    {
+        var config = CreateRefreshConfig();
+        var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+        var clock = new FakeTimeProvider(BaseTime);
+        var requestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseResponse = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refreshForms = new List<string>();
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (request, cancellationToken) =>
+            {
+                refreshForms.Add(await request.Content!.ReadAsStringAsync(cancellationToken));
+                if (refreshForms.Count == 1)
+                {
+                    requestStarted.TrySetResult();
+                    return await releaseResponse.Task;
+                }
+
+                return CreateResponse(
+                    HttpStatusCode.OK,
+                    CreateRefreshTokenResponseJson(clock.GetUtcNow(), refreshToken: "refresh-token-3"));
+            })),
+            clock);
+        var boundary = new AccountSessionBoundary(config, clock, tokenClient: tokenClient);
+        boundary.CompleteSignIn(
+            identity,
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-1",
+            refreshToken: "refresh-token-1");
+
+        PkceAuthRequest? signInRequest = null;
+        AuthCallbackResult? callback = null;
+        if (signInTransition == "validate")
+        {
+            signInRequest = await boundary.BeginSignInAsync();
+            Assert.IsNotNull(signInRequest);
+        }
+
+        var pendingRefresh = boundary.RefreshSessionAsync();
+        await requestStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        if (signInTransition == "begin")
+        {
+            signInRequest = await boundary.BeginSignInAsync();
+            Assert.IsNotNull(signInRequest);
+        }
+        else
+        {
+            callback = await boundary.ValidateCallbackAsync(
+                new AuthCallbackParameters("code-1", signInRequest!.State));
+            TestChecks.IsTrue(callback.Succeeded);
+        }
+
+        releaseResponse.TrySetResult(CreateResponse(
+            HttpStatusCode.OK,
+            CreateRefreshTokenResponseJson(clock.GetUtcNow())));
+
+        TestChecks.IsTrue(await pendingRefresh);
+        TestChecks.AreEqual(AccountSessionStatus.Authenticated, boundary.GetSession().Status);
+
+        TestChecks.IsTrue(await boundary.RefreshSessionAsync());
+        TestChecks.AreEqual(2, refreshForms.Count);
+        TestChecks.Contains("refresh_token=refresh-token-2", refreshForms[1]);
+        TestChecks.DoesNotContain("refresh_token=refresh-token-1", refreshForms[1]);
+
+        callback ??= await boundary.ValidateCallbackAsync(
+            new AuthCallbackParameters("code-1", signInRequest!.State));
+        TestChecks.IsTrue(callback.Succeeded);
+        boundary.CompleteSignIn(
+            identity,
+            BaseTime.AddMinutes(20),
+            callback.SignInAttemptGeneration,
+            accessToken: "access-token-after-sign-in",
+            refreshToken: "refresh-token-after-sign-in");
+        TestChecks.AreEqual("access-token-after-sign-in", boundary.GetAccessToken());
+    }
+
+    [TestMethod]
     public async Task LateRefreshResponseCannotResurrectAnExpiredSession()
     {
         var config = CreateRefreshConfig();
@@ -991,6 +1071,106 @@ public sealed class LiveAuthClientTests
         blockedControls.Find("button").Click();
         TestChecks.Contains("session storage is unavailable", blockedControls.Find("[role=alert]").TextContent);
         TestChecks.AreEqual(uriBefore, nav.Uri);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task AccountControlsSignOutCoordinatesDelayedRefreshRevocationsWithNavigation(
+        bool refreshCompletesWithinBound)
+    {
+        using var context = new BunitContext();
+        var clock = new FakeTimeProvider(BaseTime);
+        var refreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRefresh = new TaskCompletionSource<HttpResponseMessage>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var revocationForms = new List<string>();
+        var revocationsFinished = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (request, cancellationToken) =>
+            {
+                if (request.RequestUri!.AbsoluteUri == $"{Authority}/oauth/token")
+                {
+                    refreshStarted.TrySetResult();
+                    return await releaseRefresh.Task;
+                }
+
+                if (request.RequestUri.AbsoluteUri == $"{Authority}/oauth/revoke")
+                {
+                    var form = await request.Content!.ReadAsStringAsync(cancellationToken);
+                    lock (revocationForms)
+                    {
+                        revocationForms.Add(form);
+                        if (revocationForms.Count == 2)
+                            revocationsFinished.TrySetResult();
+                    }
+
+                    return CreateResponse(HttpStatusCode.OK);
+                }
+
+                return CreateResponse(HttpStatusCode.NotFound);
+            })),
+            clock);
+        var cleared = 0;
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            clock,
+            () => cleared++,
+            tokenClient: tokenClient);
+        boundary.CompleteSignIn(
+            AccountIdentity.Create(Issuer, "auth0|alice", "Alice"),
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-1",
+            refreshToken: "refresh-token-1");
+        var controls = context.Render<AccountControls>(p => p.Add(x => x.Session, boundary));
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var uriBeforeSignOut = navigation.Uri;
+
+        var pendingRefresh = boundary.RefreshSessionAsync();
+        await refreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        var signOutNavigation = controls.Find("button").ClickAsync();
+        controls.WaitForAssertion(() =>
+            TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status));
+
+        TestChecks.IsNull(boundary.GetAccessToken());
+        TestChecks.AreEqual(1, cleared);
+        TestChecks.AreEqual(uriBeforeSignOut, navigation.Uri);
+        TestChecks.Empty(revocationForms);
+
+        if (refreshCompletesWithinBound)
+        {
+            releaseRefresh.TrySetResult(CreateResponse(
+                HttpStatusCode.OK,
+                CreateRefreshTokenResponseJson(
+                    clock.GetUtcNow(),
+                    refreshToken: "refresh-token-2")));
+            TestChecks.IsFalse(await pendingRefresh);
+            await signOutNavigation.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        else
+        {
+            clock.Advance(TimeSpan.FromSeconds(2));
+            await signOutNavigation.WaitAsync(TimeSpan.FromSeconds(2));
+            TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
+
+            releaseRefresh.TrySetResult(CreateResponse(
+                HttpStatusCode.OK,
+                CreateRefreshTokenResponseJson(
+                    clock.GetUtcNow(),
+                    refreshToken: "refresh-token-2")));
+            TestChecks.IsFalse(await pendingRefresh);
+        }
+
+        await revocationsFinished.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        TestChecks.IsNull(boundary.GetAccessToken());
+        TestChecks.AreEqual(1, cleared);
+        TestChecks.IsTrue(revocationForms.Any(form =>
+            form.Contains("token=refresh-token-1", StringComparison.Ordinal)));
+        TestChecks.IsTrue(revocationForms.Any(form =>
+            form.Contains("token=refresh-token-2", StringComparison.Ordinal)));
     }
 
     [TestMethod]

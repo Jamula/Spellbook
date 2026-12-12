@@ -15,6 +15,8 @@ public sealed class AccountSessionBoundary
     private readonly IPkceAuthRequestStore? transactionStore;
     private readonly OidcTokenClient? tokenClient;
     private readonly SemaphoreSlim refreshGate = new(1, 1);
+    private readonly object revocationSync = new();
+    private readonly List<Task> signOutRevocationTasks = [];
 
     private AuthSessionState state = new(AccountSessionStatus.Guest, null, null, GuestDefaultMessage);
     private PkceAuthRequest? pendingRequest;
@@ -25,6 +27,7 @@ public sealed class AccountSessionBoundary
     private bool pendingPrivateCleanup;
     private bool pendingTransactionCleanup;
     private long sessionGeneration;
+    private long signInAttemptGeneration;
     private long? signOutInvalidationThroughGeneration;
 
     public AccountSessionBoundary(
@@ -69,6 +72,7 @@ public sealed class AccountSessionBoundary
         if (replacingEstablishedOrDisabling)
         {
             sessionGeneration++;
+            signInAttemptGeneration++;
             pendingRequest = null;
             if (transactionStore is not null)
                 pendingTransactionCleanup = true;
@@ -143,7 +147,7 @@ public sealed class AccountSessionBoundary
             returnUrl,
             timeProvider.GetUtcNow());
 
-        sessionGeneration++;
+        signInAttemptGeneration++;
         if (transactionStore is not null)
         {
             await transactionStore.SaveAsync(request, cancellationToken);
@@ -183,7 +187,7 @@ public sealed class AccountSessionBoundary
             return result;
         }
 
-        var attemptGeneration = ++sessionGeneration;
+        var attemptGeneration = ++signInAttemptGeneration;
         return result with { SignInAttemptGeneration = attemptGeneration };
     }
 
@@ -197,7 +201,7 @@ public sealed class AccountSessionBoundary
         ArgumentNullException.ThrowIfNull(identity);
         GetSession();
 
-        if (signInAttemptGeneration is { } expectedGeneration && expectedGeneration != sessionGeneration)
+        if (signInAttemptGeneration is { } expectedGeneration && expectedGeneration != this.signInAttemptGeneration)
             throw new InvalidOperationException("Sign-in attempt was superseded or invalidated before completion.");
 
         var now = timeProvider.GetUtcNow();
@@ -220,6 +224,7 @@ public sealed class AccountSessionBoundary
         }
 
         sessionGeneration++;
+        this.signInAttemptGeneration++;
         pendingRequest = null;
         this.accessToken = string.IsNullOrWhiteSpace(accessToken) ? null : accessToken.Trim();
         this.refreshToken = string.IsNullOrWhiteSpace(refreshToken) ? null : refreshToken;
@@ -326,6 +331,7 @@ public sealed class AccountSessionBoundary
 
         signOutInvalidationThroughGeneration = sessionGeneration;
         sessionGeneration++;
+        signInAttemptGeneration++;
         pendingRequest = null;
         StopSessionTimers();
         state = new AuthSessionState(AccountSessionStatus.Guest, null, null, SignedOutMessage);
@@ -373,6 +379,39 @@ public sealed class AccountSessionBoundary
         return SafeReturnUrl.Normalize(returnUrl);
     }
 
+    public async Task WaitForSignOutRevocationAsync(
+        TimeSpan maximumWait,
+        CancellationToken cancellationToken = default)
+    {
+        if (maximumWait <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(maximumWait), "The maximum wait must be positive.");
+
+        if (tokenClient is null)
+            return;
+
+        using var timeout = new CancellationTokenSource(maximumWait, timeProvider);
+        using var linkedCancellation =
+            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
+        try
+        {
+            await refreshGate.WaitAsync(linkedCancellation.Token);
+            refreshGate.Release();
+
+            Task[] revocations;
+            lock (revocationSync)
+            {
+                signOutRevocationTasks.RemoveAll(static task => task.IsCompleted);
+                revocations = [.. signOutRevocationTasks];
+            }
+
+            if (revocations.Length > 0)
+                await Task.WhenAll(revocations).WaitAsync(linkedCancellation.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+        }
+    }
+
     private void QueueRefreshTokenRevocation(
         OidcClientConfiguration revocationConfiguration,
         string refreshTokenToRevoke)
@@ -380,7 +419,13 @@ public sealed class AccountSessionBoundary
         if (tokenClient is null || string.IsNullOrWhiteSpace(refreshTokenToRevoke))
             return;
 
-        _ = RevokeRefreshTokenAfterRefreshAsync(revocationConfiguration, refreshTokenToRevoke);
+        var revocation = RevokeRefreshTokenAfterRefreshAsync(
+            revocationConfiguration,
+            refreshTokenToRevoke);
+        lock (revocationSync)
+        {
+            signOutRevocationTasks.Add(revocation);
+        }
     }
 
     private async Task RevokeRefreshTokenAfterRefreshAsync(
@@ -451,7 +496,6 @@ public sealed class AccountSessionBoundary
     private void ExpireAfterRefreshFailure()
     {
         sessionGeneration++;
-        pendingRequest = null;
         StopSessionTimers();
         state = new AuthSessionState(AccountSessionStatus.Expired, null, null, ExpiredMessage);
         TryClearPrivateState();
@@ -465,7 +509,6 @@ public sealed class AccountSessionBoundary
             return;
 
         sessionGeneration++;
-        pendingRequest = null;
         StopSessionTimers();
         state = new AuthSessionState(AccountSessionStatus.Expired, null, null, ExpiredMessage);
         TryClearPrivateState();

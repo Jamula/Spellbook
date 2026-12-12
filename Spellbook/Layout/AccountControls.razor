@@ -41,6 +41,8 @@
 </details>
 
 @code {
+    private static readonly TimeSpan SignOutRevocationWait = TimeSpan.FromSeconds(1);
+
     [Parameter] public AccountSessionBoundary? Session { get; set; }
     [Parameter] public EventCallback<PkceAuthRequest> OnSignInRequested { get; set; }
     [Parameter] public EventCallback<string> OnSignedOut { get; set; }
@@ -104,6 +106,7 @@
         signInError = null;
         var logoutUri = Boundary.BuildLogoutUri();
         var returnPath = await Boundary.SignOutAsync("/settings");
+        await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
         if (OnSignedOut.HasDelegate)
             await OnSignedOut.InvokeAsync(returnPath);
         else if (logoutUri is not null)
