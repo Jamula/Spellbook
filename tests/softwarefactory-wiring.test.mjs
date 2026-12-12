@@ -191,8 +191,8 @@ const workflowSteps = job => {
     ].map(line => line.trim()).find(line => line !== '' && !line.startsWith('#'));
     assert.doesNotMatch(
       firstStepContent ?? '',
-      /^(?:\{|\[)/,
-      `Job "${job.id}" must use block-style steps, not a flow-style step mapping`
+      /^(?:\{|\[|&|\*|!)/,
+      `Job "${job.id}" must use plain block-style steps`
     );
     const name = body.match(
       new RegExp(
@@ -742,6 +742,22 @@ const splitFlowEntries = text => {
 const yamlFlowKey = `(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^']|'')*'|[^\\s,{}:]+)`;
 const yamlFlowScalar = `(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^']|'')*'|[^\\s,{}][^,{}]*?)`;
 const yamlBlockScalar = `(?:"[^"]*"|'[^']*'|[^\\s#][^#]*?\\S|[^\\s#])`;
+const yamlMappingLine = line => {
+  const match = line.match(
+    /^([ \t]*)(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^\s:#][^:]*?))[ \t]*:[ \t]*(.*?)[ \t]*$/
+  );
+  if (!match) return null;
+  const rawKey = match[2] === undefined
+    ? match[3] === undefined ? match[4].trim() : `'${match[3].replace(/'/g, "''")}'`
+    : `"${match[2]}"`;
+  const key = inlineYamlScalar(rawKey);
+  assert.notEqual(key, null, 'YAML mapping key must use a supported scalar');
+  return {
+    indent: match[1].length,
+    key,
+    value: match[5]
+  };
+};
 const permissionScalarValue = value => {
   const trimmed = value.trim();
   const doubleQuoted = trimmed.match(/^"([^"\\]*)"$/);
@@ -787,13 +803,11 @@ const assertPermissionFlowReadOnly = (flow, path) => {
 const assertNoWritePermissions = (workflow, path) => {
   const lines = workflow.split('\n');
   for (let index = 0; index < lines.length; index += 1) {
-    const header = lines[index].match(
-      /^([ \t]*)(?:"permissions"|'permissions'|permissions)[ \t]*:[ \t]*(.*?)[ \t]*\r?$/
-    );
-    if (!header) continue;
+    const header = yamlMappingLine(lines[index].replace(/\r$/, ''));
+    if (!header || header.key !== 'permissions') continue;
 
-    const indent = header[1].length;
-    const value = header[2].trim();
+    const indent = header.indent;
+    const value = header.value.trim();
     if (value.startsWith('{')) {
       let flow = value;
       let end = yamlFlowMappingEnd(flow);
@@ -838,12 +852,13 @@ const assertNoWritePermissions = (workflow, path) => {
       if (childLineIndent !== childIndent) {
         assert.fail(`${path} must not use an unsupported nested permission mapping`);
       }
-      const entry = line.match(
-        new RegExp(`^ {${childIndent}}${yamlFlowKey}[ \\t]*:[ \\t]*(${yamlBlockScalar})[ \\t]*(?:#.*)?$`)
+      const entry = yamlMappingLine(line);
+      assert.ok(
+        entry && entry.indent === childIndent,
+        `${path} must use supported permission resource entries`
       );
-      assert.ok(entry, `${path} must use supported permission resource entries`);
       assertPermissionValue(
-        entry[1],
+        entry.value.replace(/[ \t]+#.*$/, ''),
         ['read', 'none'],
         path,
         'resource'
@@ -875,6 +890,19 @@ const protectedScalarValue = (body, key, indent, label) => {
   const value = scalarValue(body, key, indent);
   if (fieldPresent) {
     assert.notEqual(value, null, `${label} ${key} must use a supported inline value`);
+    const lines = body.split('\n');
+    const fieldLine = lines.findIndex(line =>
+      new RegExp(`^${fieldPrefix}${yamlKey}[ \\t]*:`).test(line)
+    );
+    for (let index = fieldLine + 1; index < lines.length; index += 1) {
+      const line = lines[index];
+      if (line.trim() === '' || /^[ \t]*#/.test(line)) continue;
+      assert.ok(
+        line.search(/\S/) <= indent,
+        `${label} ${key} cannot use an unsupported scalar continuation`
+      );
+      break;
+    }
   }
   return value;
 };
@@ -973,6 +1001,9 @@ test('checkout safety recognizes equivalent block keys and rejects flow steps', 
   }
 
   for (const unsafeStep of [
+    '- &checkout {uses: actions/checkout@0123456789abcdef, with: {persist-credentials: true}}',
+    '- *checkout',
+    '- !checkout actions/checkout@0123456789abcdef',
     '- {uses: actions/checkout@0123456789abcdef}',
     `- {
           uses: actions/checkout@0123456789abcdef,
@@ -996,7 +1027,7 @@ test('checkout safety recognizes equivalent block keys and rejects flow steps', 
     } else {
       assert.throws(
         () => workflowSteps(job),
-        /block-style steps/
+        /plain block-style steps/
       );
     }
   }
@@ -1223,6 +1254,7 @@ test('read-only permission guard rejects quoted job-level writes', () => {
     'permissions: \'write\\u002dall\'\n',
     'permissions: {contents: "writ\\x65"}\n',
     'permissions: {contents: *grant}\n',
+    '"\\u0070ermissions":\n  contents: write\n',
     'permissions:\n  contents: &grant write\n',
     'permissions:\n  contents: >\n    write\n',
     'jobs:\n  validate:\n    permissions: *grants\n'
@@ -1680,6 +1712,17 @@ jobs:
 `),
     /must use a supported block mapping/
   );
+
+  assert.throws(
+    parseFixture(`jobs:
+  build:
+    steps:
+      - run: dotnet build
+        shell: bash
+          -n {0}
+`),
+    /shell must use a supported inline value|scalar continuation/
+  );
 });
 
 test('protected condition fields support quoted keys and reject multiline values', () => {
@@ -2034,6 +2077,11 @@ test('consumer workflow gates remain non-weakening', () => {
 
   const coverageExecutionSteps = [
     {
+      name: 'Verify SoftwareFactory wiring contract',
+      command: /^node --test tests\/softwarefactory-wiring\.test\.mjs$/,
+      condition: null
+    },
+    {
       name: 'Test with Cobertura coverage',
       command: /^dotnet test --project Spellbook\.Tests\/Spellbook\.Tests\.csproj --configuration Release --no-restore --results-directory coverage --coverage --coverage-output-format cobertura --coverage-output coverage\.cobertura\.xml --coverage-settings coverage\.runsettings --report-trx --report-trx-filename tests\.trx$/,
       condition: null
@@ -2148,6 +2196,11 @@ test('required policy validation is emitted by automode and gates evaluation', (
     'node --test tests/softwarefactory-wiring.test.mjs',
     'validate-policy must run the complete wiring validator'
   );
+  assertBlockingShellBehavior(
+    stepRun(validationStep),
+    'validate-policy Node validation step',
+    effectiveStepShell(automode, validatePolicy, validationStep)
+  );
 
   const evaluate = jobs.find(job => job.id === 'evaluate');
   assert.ok(evaluate, `${automodePath} is missing the evaluate job`);
@@ -2175,6 +2228,37 @@ test('required policy validation is emitted by automode and gates evaluation', (
     scalarValue(checkoutInputs, 'ref', checkoutFieldIndent + 2),
     factoryPin,
     'validate-policy must check out the same immutable SoftwareFactory ref as evaluate'
+  );
+  const consumerCheckout = validationSteps.find(step =>
+    step.name === 'Check out the proposed consumer tree'
+  );
+  assert.ok(consumerCheckout, 'validate-policy must check out the proposed consumer tree');
+  const consumerFieldIndent = stepFieldIndent(consumerCheckout);
+  const consumerInputs = indentedBlock(
+    consumerCheckout.body,
+    'with',
+    consumerFieldIndent
+  );
+  assert.ok(consumerInputs, 'The consumer checkout must define explicit inputs');
+  assert.equal(
+    protectedScalarValue(
+      consumerInputs,
+      'ref',
+      consumerFieldIndent + 2,
+      'Consumer checkout'
+    ),
+    '${{ github.sha }}',
+    'The consumer checkout must target the proposed commit'
+  );
+  assert.equal(
+    protectedScalarValue(
+      consumerInputs,
+      'path',
+      consumerFieldIndent + 2,
+      'Consumer checkout'
+    ),
+    'consumer',
+    'The consumer checkout must use the expected workspace path'
   );
   const factoryPath = scalarValue(checkoutInputs, 'path', checkoutFieldIndent + 2);
   assert.equal(
@@ -2210,13 +2294,24 @@ test('read-only evaluators never execute consumer PR code with write permissions
   ]) {
     const workflow = read(path);
     assert.doesNotMatch(workflow, /pull_request_target/);
+    const permissionHeaders = workflow.split('\n')
+      .map(yamlMappingLine)
+      .filter(entry => entry !== null && entry.indent === 0 && entry.key === 'permissions');
+    assert.equal(
+      permissionHeaders.length,
+      1,
+      `${path} must declare explicit workflow-level permissions`
+    );
     assertNoWritePermissions(workflow, path);
   }
 
   const automodePath = '.github/workflows/softwarefactory-automode.yml';
   const automode = read(automodePath);
   assert.match(automode, /^permissions:\n  contents: read\n  pull-requests: read\n  checks: read$/m);
-  assert.match(automode, /ref: \$\{\{ github\.sha \}\}/);
+  assert.doesNotMatch(
+    automode,
+    /ref:[ \t]*main(?:[ \t]+#.*)?$/
+  );
 
   for (const path of [...Object.values(workflowPaths), shadowReplayPath]) {
     const workflow = read(path);

@@ -9,11 +9,16 @@ decisions.
 
 The reusable automode and telemetry workflows consume default-branch policy and
 repository metadata under read-only `GITHUB_TOKEN` permissions. A policy at
-`mode: "disabled"` or with `killSwitch: true`, a false caller `enabled` input,
-or `FACTORY_KILL_SWITCH=true` stops those pinned workflows. The caller's
-`validate-policy` job executes the proposed tree's Node wiring test, but its
-token remains read-only. Other workflows are outside this guarantee: for
-example, `build.yml` executes pull-request tests with `code-quality: write`.
+`mode: "disabled"` or with `killSwitch: true`, or the shared
+`vars.FACTORY_KILL_SWITCH=true`, disables factory evaluation across those
+reusable workflows. Each caller's `enabled` input stops only that caller; it
+does not stop peer callers. The pinned implementations still validate policy
+and emit an explicitly disabled receipt when disabled, so rollback should be
+verified by receipt status rather than treating every disabled workflow as
+unstarted. The caller's `validate-policy` job executes the proposed tree's
+Node wiring test, but its token remains read-only. Other workflows are
+outside this guarantee: for example, `build.yml` executes pull-request tests
+with `code-quality: write`.
 
 The synthetic shadow replay is pinned separately, does not consume the
 consumer policy, and does not observe the automode/telemetry stop inputs or
