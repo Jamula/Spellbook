@@ -876,6 +876,85 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    [DataRow("cancellation")]
+    [DataRow("response")]
+    public async Task QueuedRefreshCannotUseSessionReplacementWhileWaitingForGate(string completion)
+    {
+        var config = CreateRefreshConfig();
+        var alice = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+        var bob = AccountIdentity.Create(Issuer, "auth0|bob", "Bob");
+        var clock = new FakeTimeProvider(BaseTime);
+        var firstRequestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstResponse = new TaskCompletionSource<HttpResponseMessage>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var queuedRequestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseQueuedResponse = new TaskCompletionSource<HttpResponseMessage>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var refreshForms = new List<string>();
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (request, cancellationToken) =>
+            {
+                refreshForms.Add(await request.Content!.ReadAsStringAsync(cancellationToken));
+                if (refreshForms.Count == 1)
+                {
+                    firstRequestStarted.TrySetResult();
+                    return await releaseFirstResponse.Task.WaitAsync(cancellationToken);
+                }
+
+                queuedRequestStarted.TrySetResult();
+                return await releaseQueuedResponse.Task.WaitAsync(cancellationToken);
+            })),
+            clock);
+        var cleared = 0;
+        var boundary = new AccountSessionBoundary(
+            config,
+            clock,
+            () => cleared++,
+            tokenClient: tokenClient);
+        boundary.CompleteSignIn(
+            alice,
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-alice",
+            refreshToken: "refresh-token-alice");
+
+        var firstRefresh = boundary.RefreshSessionAsync();
+        await firstRequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        using var queuedCancellation = new CancellationTokenSource();
+        var queuedRefresh = boundary.RefreshSessionAsync(queuedCancellation.Token);
+
+        boundary.CompleteSignIn(
+            bob,
+            BaseTime.AddMinutes(20),
+            accessToken: "access-token-bob",
+            refreshToken: "refresh-token-bob");
+        releaseFirstResponse.TrySetResult(CreateResponse(
+            HttpStatusCode.OK,
+            CreateRefreshTokenResponseJson(clock.GetUtcNow(), refreshToken: "refresh-token-alice-rotated")));
+        TestChecks.IsFalse(await firstRefresh);
+
+        _ = await Task.WhenAny(queuedRefresh, queuedRequestStarted.Task)
+            .WaitAsync(TimeSpan.FromSeconds(2));
+        if (completion == "cancellation")
+            queuedCancellation.Cancel();
+        else
+            releaseQueuedResponse.TrySetResult(CreateResponse(
+                HttpStatusCode.OK,
+                CreateRefreshTokenResponseJson(
+                    clock.GetUtcNow(),
+                    subject: "auth0|bob",
+                    refreshToken: "refresh-token-bob-rotated")));
+
+        TestChecks.IsFalse(await queuedRefresh);
+        TestChecks.AreEqual(1, refreshForms.Count);
+        TestChecks.Contains("refresh_token=refresh-token-alice", refreshForms[0]);
+        TestChecks.DoesNotContain("refresh_token=refresh-token-bob", refreshForms[0]);
+        TestChecks.AreEqual(AccountSessionStatus.Authenticated, boundary.GetSession().Status);
+        TestChecks.AreEqual(bob.AccountKey, boundary.RequireAuthorizedOwner().AccountKey);
+        TestChecks.AreEqual("access-token-bob", boundary.GetAccessToken());
+        TestChecks.AreEqual(1, cleared);
+    }
+
+    [TestMethod]
     public void OidcTokenClientRejectsMalformedMismatchedAndExpiredTokenResponses()
     {
         var config = CreateConfig();
@@ -1123,7 +1202,10 @@ public sealed class LiveAuthClientTests
             BaseTime.AddMinutes(10),
             accessToken: "access-token-1",
             refreshToken: "refresh-token-1");
-        var controls = context.Render<AccountControls>(p => p.Add(x => x.Session, boundary));
+        var signInRequests = 0;
+        var controls = context.Render<AccountControls>(p => p
+            .Add(x => x.Session, boundary)
+            .Add(x => x.OnSignInRequested, _ => signInRequests++));
         var navigation = context.Services.GetRequiredService<NavigationManager>();
         var uriBeforeSignOut = navigation.Uri;
 
@@ -1137,6 +1219,16 @@ public sealed class LiveAuthClientTests
         TestChecks.AreEqual(1, cleared);
         TestChecks.AreEqual(uriBeforeSignOut, navigation.Uri);
         TestChecks.Empty(revocationForms);
+        controls.WaitForAssertion(() =>
+            TestChecks.IsTrue(controls.Find("button").HasAttribute("disabled")));
+
+        var startSignIn = typeof(AccountControls).GetMethod(
+            "StartSignIn",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.IsNotNull(startSignIn);
+        await ((Task)startSignIn.Invoke(controls.Instance, null)!).WaitAsync(TimeSpan.FromSeconds(2));
+        TestChecks.AreEqual(0, signInRequests);
+        TestChecks.AreEqual(uriBeforeSignOut, navigation.Uri);
 
         if (refreshCompletesWithinBound)
         {
@@ -1164,6 +1256,8 @@ public sealed class LiveAuthClientTests
 
         await revocationsFinished.Task.WaitAsync(TimeSpan.FromSeconds(2));
         TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
+        controls.WaitForAssertion(() =>
+            TestChecks.IsFalse(controls.Find("button").HasAttribute("disabled")));
         TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
         TestChecks.IsNull(boundary.GetAccessToken());
         TestChecks.AreEqual(1, cleared);
@@ -1274,6 +1368,82 @@ public sealed class LiveAuthClientTests
             TestChecks.Contains("session changed", supersededPage.Find("[role=alert]").TextContent);
             TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
         }
+    }
+
+    [TestMethod]
+    public async Task LoginCallbackRevokesRefreshGrantWhenSignOutInvalidatesCodeExchange()
+    {
+        using var ctx = new BunitContext();
+        var clock = new FixedTimeProvider(BaseTime);
+        var txStore = new MemoryTransactionStore();
+        var exchangeConfiguration = CreateRefreshConfig();
+        var replacementConfiguration = OidcClientConfiguration.Create(
+            "https://replacement-tenant.example.test",
+            "replacement_client_id",
+            "https://spellbook-ag4.pages.dev/authentication/login-callback",
+            "https://spellbook-ag4.pages.dev/settings",
+            "openid profile offline_access",
+            audience: Audience);
+        AccountSessionBoundary? boundary = null;
+        Uri? revocationUri = null;
+        string? revocationForm = null;
+        PkceAuthRequest? request = null;
+        Task? signOutRevocationWait = null;
+        var waitedForPendingExchange = false;
+
+        var httpClient = new HttpClient(new StubHandler(async (httpRequest, cancellationToken) =>
+        {
+            if (httpRequest.RequestUri!.AbsoluteUri == $"{Authority}/oauth/token")
+            {
+                await boundary!.SignOutAsync();
+                boundary.ApplyRuntimeConfig(new RuntimeAuthConfig(true, true, replacementConfiguration));
+                signOutRevocationWait = boundary.WaitForSignOutRevocationAsync(
+                    TimeSpan.FromSeconds(2));
+                waitedForPendingExchange = !signOutRevocationWait.IsCompleted;
+                return CreateResponse(
+                    HttpStatusCode.OK,
+                    CreateValidTokenResponseJson(
+                        request!.Nonce,
+                        BaseTime,
+                        refreshToken: "refresh-token-from-invalidated-exchange"));
+            }
+
+            if (httpRequest.RequestUri.AbsoluteUri == $"{Authority}/oauth/revoke")
+            {
+                revocationUri = httpRequest.RequestUri;
+                revocationForm = await httpRequest.Content!.ReadAsStringAsync(cancellationToken);
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        })) { BaseAddress = AppOrigin };
+        var tokenClient = new OidcTokenClient(httpClient, clock);
+        boundary = new AccountSessionBoundary(
+            exchangeConfiguration,
+            clock,
+            transactionStore: txStore,
+            tokenClient: tokenClient);
+        request = await boundary.BeginSignInAsync("/settings");
+
+        ctx.Services.AddSingleton(boundary);
+        ctx.Services.AddSingleton(tokenClient);
+        var nav = ctx.Services.GetRequiredService<NavigationManager>();
+        nav.NavigateTo(
+            $"https://spellbook-ag4.pages.dev/authentication/login-callback?code=c&state={Uri.EscapeDataString(request!.State)}");
+
+        var page = ctx.Render<LoginCallback>();
+        Assert.IsNotNull(signOutRevocationWait);
+        await signOutRevocationWait;
+
+        TestChecks.IsTrue(waitedForPendingExchange);
+        TestChecks.Contains("session changed", page.Find("[role=alert]").TextContent);
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        TestChecks.AreEqual($"{Authority}/oauth/revoke", revocationUri?.AbsoluteUri);
+        TestChecks.Contains(
+            "token=refresh-token-from-invalidated-exchange",
+            revocationForm ?? string.Empty);
+        TestChecks.DoesNotContain("refresh-token-from-invalidated-exchange", page.Markup);
+        TestChecks.AreEqual(replacementConfiguration, boundary.Configuration);
     }
 
     [TestMethod]

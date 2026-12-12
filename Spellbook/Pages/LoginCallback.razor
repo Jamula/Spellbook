@@ -43,6 +43,7 @@ else
             return;
         }
 
+        var exchangeConfiguration = boundary.Configuration;
         var parameters = ParseCallbackParameters(Navigation.Uri);
         AuthCallbackResult validation;
         try
@@ -61,7 +62,8 @@ else
             return;
         }
 
-        var exchange = await tokenClient.ExchangeCodeAsync(boundary.Configuration, validation);
+        using var pendingCodeExchange = boundary.TrackPendingCodeExchange();
+        var exchange = await tokenClient.ExchangeCodeAsync(exchangeConfiguration, validation);
         if (!exchange.Succeeded || exchange.Identity is null || exchange.ExpiresAtUtc is null)
         {
             errorMessage = exchange.ErrorMessage ?? "Sign-in could not be completed. Your local decks remain available in guest mode.";
@@ -75,7 +77,8 @@ else
                 exchange.ExpiresAtUtc.Value,
                 validation.SignInAttemptGeneration,
                 exchange.AccessToken,
-                exchange.RefreshToken);
+                exchange.RefreshToken,
+                exchangeConfiguration);
         }
         catch (InvalidOperationException)
         {

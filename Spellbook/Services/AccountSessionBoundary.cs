@@ -17,6 +17,7 @@ public sealed class AccountSessionBoundary
     private readonly SemaphoreSlim refreshGate = new(1, 1);
     private readonly object revocationSync = new();
     private readonly List<Task> signOutRevocationTasks = [];
+    private readonly List<Task> pendingCodeExchangeTasks = [];
 
     private AuthSessionState state = new(AccountSessionStatus.Guest, null, null, GuestDefaultMessage);
     private PkceAuthRequest? pendingRequest;
@@ -196,13 +197,18 @@ public sealed class AccountSessionBoundary
         DateTimeOffset expiresAtUtc,
         long? signInAttemptGeneration = null,
         string? accessToken = null,
-        string? refreshToken = null)
+        string? refreshToken = null,
+        OidcClientConfiguration? exchangeConfiguration = null)
     {
         ArgumentNullException.ThrowIfNull(identity);
         GetSession();
 
         if (signInAttemptGeneration is { } expectedGeneration && expectedGeneration != this.signInAttemptGeneration)
+        {
+            if (exchangeConfiguration is not null && refreshToken is not null)
+                QueueRefreshTokenRevocation(exchangeConfiguration, refreshToken);
             throw new InvalidOperationException("Sign-in attempt was superseded or invalidated before completion.");
+        }
 
         var now = timeProvider.GetUtcNow();
         if (expiresAtUtc <= now)
@@ -238,11 +244,26 @@ public sealed class AccountSessionBoundary
         return state;
     }
 
+    public IDisposable TrackPendingCodeExchange()
+    {
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (revocationSync)
+        {
+            pendingCodeExchangeTasks.Add(completion.Task);
+        }
+
+        return new PendingCodeExchangeTracker(this, completion);
+    }
+
     public async Task<bool> RefreshSessionAsync(CancellationToken cancellationToken = default)
     {
+        var expectedGeneration = sessionGeneration;
         await refreshGate.WaitAsync(cancellationToken);
         try
         {
+            if (expectedGeneration != sessionGeneration)
+                return false;
+
             var current = GetSession();
             var currentConfig = configuration;
             var currentRefreshToken = refreshToken;
@@ -256,7 +277,6 @@ public sealed class AccountSessionBoundary
                 return false;
             }
 
-            var expectedGeneration = sessionGeneration;
             TokenExchangeResult refreshed;
             try
             {
@@ -397,19 +417,49 @@ public sealed class AccountSessionBoundary
             await refreshGate.WaitAsync(linkedCancellation.Token);
             refreshGate.Release();
 
+            Task[] pendingCodeExchanges;
+            lock (revocationSync)
+            {
+                pendingCodeExchanges = [.. pendingCodeExchangeTasks];
+            }
+
+            if (pendingCodeExchanges.Length > 0)
+                await Task.WhenAll(pendingCodeExchanges).WaitAsync(linkedCancellation.Token);
+
             Task[] revocations;
             lock (revocationSync)
             {
                 signOutRevocationTasks.RemoveAll(static task => task.IsCompleted);
                 revocations = [.. signOutRevocationTasks];
             }
-
             if (revocations.Length > 0)
                 await Task.WhenAll(revocations).WaitAsync(linkedCancellation.Token);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             return;
+        }
+    }
+
+    private void FinishPendingCodeExchange(TaskCompletionSource completion)
+    {
+        lock (revocationSync)
+        {
+            pendingCodeExchangeTasks.Remove(completion.Task);
+            completion.TrySetResult();
+        }
+    }
+
+    private sealed class PendingCodeExchangeTracker(
+        AccountSessionBoundary boundary,
+        TaskCompletionSource completion) : IDisposable
+    {
+        private int disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) == 0)
+                boundary.FinishPendingCodeExchange(completion);
         }
     }
 

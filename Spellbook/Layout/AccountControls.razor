@@ -14,7 +14,7 @@
     else if (CurrentSession.Status == AccountSessionStatus.Expired)
     {
         <p role="alert">Your account session expired. Local guest decks remain available in this browser.</p>
-        <button type="button" disabled="@(!Boundary.IsSignInConfigured)" @onclick="StartSignIn">
+        <button type="button" disabled="@(!Boundary.IsSignInConfigured || signOutInProgress)" @onclick="StartSignIn">
             @(Boundary.IsSignInConfigured ? "Sign in again" : "Sign in (unavailable)")
         </button>
     }
@@ -29,7 +29,7 @@
         {
             <p>Optional account sign-in uses managed OIDC Authorization Code + PKCE (no client secrets, no custom password store) and is disabled until an identity provider is approved and configured.</p>
         }
-        <button type="button" disabled="@(!Boundary.IsSignInConfigured)" @onclick="StartSignIn">
+        <button type="button" disabled="@(!Boundary.IsSignInConfigured || signOutInProgress)" @onclick="StartSignIn">
             @(Boundary.IsSignInConfigured ? "Sign in" : "Sign in (unavailable)")
         </button>
     }
@@ -49,6 +49,7 @@
 
     private AccountSessionBoundary? fallbackBoundary;
     private AccountSessionBoundary? subscribedBoundary;
+    private bool signOutInProgress;
     private string? signInError;
     private AccountSessionBoundary Boundary =>
         Session
@@ -80,6 +81,9 @@
 
     private async Task StartSignIn()
     {
+        if (signOutInProgress)
+            return;
+
         signInError = null;
         PkceAuthRequest? request;
         try
@@ -103,16 +107,27 @@
 
     private async Task SignOut()
     {
-        signInError = null;
-        var logoutUri = Boundary.BuildLogoutUri();
-        var returnPath = await Boundary.SignOutAsync("/settings");
-        await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
-        if (OnSignedOut.HasDelegate)
-            await OnSignedOut.InvokeAsync(returnPath);
-        else if (logoutUri is not null)
-            Navigation.NavigateTo(logoutUri.AbsoluteUri, forceLoad: true);
-        else
-            Navigation.NavigateTo(returnPath);
+        if (signOutInProgress)
+            return;
+
+        signOutInProgress = true;
+        try
+        {
+            signInError = null;
+            var logoutUri = Boundary.BuildLogoutUri();
+            var returnPath = await Boundary.SignOutAsync("/settings");
+            await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
+            if (OnSignedOut.HasDelegate)
+                await OnSignedOut.InvokeAsync(returnPath);
+            else if (logoutUri is not null)
+                Navigation.NavigateTo(logoutUri.AbsoluteUri, forceLoad: true);
+            else
+                Navigation.NavigateTo(returnPath);
+        }
+        finally
+        {
+            signOutInProgress = false;
+        }
     }
 
     private void OnSessionChanged() => _ = InvokeAsync(StateHasChanged);
