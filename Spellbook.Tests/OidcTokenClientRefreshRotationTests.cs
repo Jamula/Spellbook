@@ -42,9 +42,10 @@ public sealed class OidcTokenClientRefreshRotationTests
         TestChecks.AreEqual("", capturedUri.Fragment);
         TestChecks.IsFalse(await client.RevokeRefreshTokenAsync(configuration, "  "));
 
+        using var rejectedResponse = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
         var rejectedClient = new OidcTokenClient(
             new HttpClient(new StubHandler((_, _) =>
-                Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)))),
+                Task.FromResult(rejectedResponse))),
             new FixedTimeProvider(Now));
         TestChecks.IsFalse(await rejectedClient.RevokeRefreshTokenAsync(configuration, refreshToken));
 
@@ -167,7 +168,12 @@ public sealed class OidcTokenClientRefreshRotationTests
 
         TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
         TestChecks.IsNull(boundary.GetAccessToken());
-        releaseRevocation.TrySetResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        var revocationDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var revocationResponse = new DisposalSignalingResponse(
+            HttpStatusCode.ServiceUnavailable,
+            revocationDisposed);
+        releaseRevocation.TrySetResult(revocationResponse);
+        await revocationDisposed.Task.WaitAsync(TimeSpan.FromSeconds(2));
     }
 
     [TestMethod]
@@ -260,13 +266,14 @@ public sealed class OidcTokenClientRefreshRotationTests
             new HttpClient(new StubHandler((_, _) => Task.FromResult(
                 CreateResponse(new string('a', OidcTokenClient.MaxTokenResponseBytes + 1))))),
             new FixedTimeProvider(Now));
+        using var unknownLengthResponse = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new UnboundedLengthStream(
+                new byte[OidcTokenClient.MaxTokenResponseBytes + 16]))
+        };
         var unknownLengthClient = new OidcTokenClient(
             new HttpClient(new StubHandler((_, _) => Task.FromResult(
-                new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StreamContent(new UnboundedLengthStream(
-                        new byte[OidcTokenClient.MaxTokenResponseBytes + 16]))
-                }))),
+                unknownLengthResponse))),
             new FixedTimeProvider(Now));
 
         var knownLengthResult =
@@ -479,5 +486,17 @@ public sealed class OidcTokenClientRefreshRotationTests
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class DisposalSignalingResponse(
+        HttpStatusCode statusCode,
+        TaskCompletionSource disposed) : HttpResponseMessage(statusCode)
+    {
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (disposing)
+                disposed.TrySetResult();
+        }
     }
 }

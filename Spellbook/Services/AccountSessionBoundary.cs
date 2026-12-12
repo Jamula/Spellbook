@@ -374,22 +374,22 @@ public sealed class AccountSessionBoundary
     }
 
     private void QueueRefreshTokenRevocation(
-        OidcClientConfiguration configuration,
-        string refreshToken)
+        OidcClientConfiguration revocationConfiguration,
+        string refreshTokenToRevoke)
     {
-        if (tokenClient is null || string.IsNullOrWhiteSpace(refreshToken))
+        if (tokenClient is null || string.IsNullOrWhiteSpace(refreshTokenToRevoke))
             return;
 
-        _ = RevokeRefreshTokenAfterRefreshAsync(configuration, refreshToken);
+        _ = RevokeRefreshTokenAfterRefreshAsync(revocationConfiguration, refreshTokenToRevoke);
     }
 
     private async Task RevokeRefreshTokenAfterRefreshAsync(
-        OidcClientConfiguration configuration,
-        string refreshToken)
+        OidcClientConfiguration revocationConfiguration,
+        string refreshTokenToRevoke)
     {
         await refreshGate.WaitAsync();
         refreshGate.Release();
-        await tokenClient!.RevokeRefreshTokenAsync(configuration, refreshToken);
+        await tokenClient!.RevokeRefreshTokenAsync(revocationConfiguration, refreshTokenToRevoke);
     }
 
     public AuthorizedOwner RequireAuthorizedOwner(string? expectedOwnerKey = null)
