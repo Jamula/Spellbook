@@ -32,7 +32,9 @@ async function openAppReady(page) {
 
 async function waitForServer(url, child) {
   for (let attempt = 0; attempt < 100; attempt++) {
-    if (child.exitCode !== null) throw new Error(`Static server exited with code ${child.exitCode}.`);
+    if (hasExited(child)) {
+      throw new Error(`Static server exited with code ${child.exitCode ?? 'unknown'} and signal ${child.signalCode ?? 'none'}.`);
+    }
     try {
       if ((await fetch(url)).ok) return;
     } catch {
@@ -44,11 +46,15 @@ async function waitForServer(url, child) {
 }
 
 async function stopServer(child) {
-  if (child.exitCode !== null) return;
+  if (hasExited(child)) return;
   await new Promise(resolve => {
     child.once('exit', resolve);
     child.kill();
   });
+}
+
+function hasExited(child) {
+  return child.exitCode !== null || child.signalCode !== null;
 }
 
 function startStaticServer(port) {
@@ -141,7 +147,7 @@ test('iPhone WebKit loads the installed app shell offline and preserves local ed
     await page.getByText('Offline WebKit card', { exact: true }).first().waitFor();
     assert.match(await page.evaluate(() => localStorage.getItem('spellbook.decks.v1')), /Offline WebKit card/);
   } finally {
-    if (server.exitCode !== null) {
+    if (hasExited(server)) {
       server = startStaticServer(4181);
       await waitForServer(offlineOrigin, server);
     }

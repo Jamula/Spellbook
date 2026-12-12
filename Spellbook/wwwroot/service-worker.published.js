@@ -41,11 +41,14 @@ async function onActivate() {
 }
 
 async function onNavigate(request) {
+  const cache = await caches.open(cacheName);
+  const cachedShell = await cache.match(shellUrl);
+  if (cachedShell) return cachedShell;
+
   try {
     return await fetch(request);
   } catch {
-    const cache = await caches.open(cacheName);
-    return await cache.match(shellUrl) ?? new Response('Spellbook is unavailable offline.', {
+    return new Response('Spellbook is unavailable offline.', {
       status: 503,
       headers: { 'Content-Type': 'text/plain; charset=utf-8' }
     });
