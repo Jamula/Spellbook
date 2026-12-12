@@ -785,7 +785,10 @@ test('iPhone WebKit Settings JSON backup/restore round-trips dated export, legac
       page.waitForEvent('download'),
       exportButton.click()
     ]);
-    assert.equal(download.suggestedFilename(), `${localDate}-local-decks-${version}.json`);
+    const suggestedFilename = download.suggestedFilename();
+    const expectedPrefix = `${localDate}-local-decks-${version}-`;
+    assert.ok(suggestedFilename.startsWith(expectedPrefix));
+    assert.match(suggestedFilename.slice(expectedPrefix.length), /^[0-9a-f]{32}\.json$/);
     const downloadPath = await download.path();
     const { readFileSync } = await import('node:fs');
     const exportedJson = readFileSync(downloadPath, 'utf8');
@@ -885,7 +888,7 @@ test('iPhone WebKit Settings preserves decks on negative inputs and storage erro
       page.waitForEvent('download'),
       shareButton.click()
     ]);
-    assert.match(fallbackDownload.suggestedFilename(), /^\d{4}-\d{2}-\d{2}-local-decks-\d+\.\d+\.\d+\.json$/);
+    assert.match(fallbackDownload.suggestedFilename(), /^\d{4}-\d{2}-\d{2}-local-decks-\d+\.\d+\.\d+-[0-9a-f]{32}\.json$/);
 
     await page.evaluate(() => {
       window.__sharedFiles = [];
@@ -933,7 +936,7 @@ test('iPhone WebKit Settings preserves decks on negative inputs and storage erro
       sharedDecks: JSON.parse(window.__sharedPayloads[0]).map(d => d.name)
     }));
     assert.equal(sharedNames.length, 2);
-    assert.match(sharedNames[0], /^\d{4}-\d{2}-\d{2}-local-decks-\d+\.\d+\.\d+\.json$/);
+    assert.match(sharedNames[0], /^\d{4}-\d{2}-\d{2}-local-decks-\d+\.\d+\.\d+-[0-9a-f]{32}\.json$/);
     assert.deepEqual(sharedDecks, ['Existing Deck', 'Other Tab Deck']);
 
     // Damaged storage: editor redirects to Settings without duplicated recovery controls;
@@ -953,7 +956,7 @@ test('iPhone WebKit Settings preserves decks on negative inputs and storage erro
       page.waitForEvent('download'),
       page.getByRole('button', { name: 'Download raw saved data' }).click()
     ]);
-    assert.match(rawDownload.suggestedFilename(), /^\d{4}-\d{2}-\d{2}-local-decks-\d+\.\d+\.\d+\.json$/);
+    assert.match(rawDownload.suggestedFilename(), /^\d{4}-\d{2}-\d{2}-local-decks-\d+\.\d+\.\d+-[0-9a-f]{32}\.json$/);
     await page.getByRole('checkbox', { name: /I understand restoring a backup/ }).check();
     assert.equal(await restoreInput.isDisabled(), false);
     await restoreInput.setInputFiles({
