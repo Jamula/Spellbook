@@ -6,6 +6,7 @@ const shellUrl = new URL('index.html', self.registration.scope).href;
 const workerUrl = new URL('service-worker.js', self.registration.scope).href;
 // Unregistering leaves the current client controlled until it closes, so retire network handling too.
 let retired = false;
+let retirementPromise = null;
 const offlineAssetPattern = /\.(?:blat|css|dat|dll|gif|html|ico|jpe?g|js|json|pdb|png|svg|ttf|wasm|webmanifest|woff2?)$/i;
 const offlineAssetUrls = self.assetsManifest.assets
   .filter(asset => !/^(?:service-worker(?:-assets)?\.js)$/i.test(asset.url) && offlineAssetPattern.test(asset.url))
@@ -51,22 +52,17 @@ async function onNavigate(request) {
   const cache = await caches.open(cacheName);
   const cachedShell = await cache.match(shellUrl);
   if (cachedShell) {
-    if (await isWorkerlessDeployment()) {
-      try {
-        const replacementShell = await fetch(request, { cache: 'no-store' });
-        if (!replacementShell.ok ||
-            !replacementShell.headers.get('content-type')?.toLowerCase().includes('text/html')) {
-          return cachedShell;
-        }
-        retired = true;
-        await caches.delete(cacheName);
-        await self.registration.unregister();
-        return replacementShell;
-      } catch {
-        return cachedShell;
-      }
+    retirementPromise ??= retireWorkerlessDeployment(request);
+    const replacementShell = await retirementPromise;
+    if (!replacementShell) {
+      retirementPromise = null;
+      return cachedShell;
     }
-    return cachedShell;
+    return new Response(replacementShell.body, {
+      status: replacementShell.status,
+      statusText: replacementShell.statusText,
+      headers: { 'Content-Type': replacementShell.contentType }
+    });
   }
 
   try {
@@ -76,6 +72,29 @@ async function onNavigate(request) {
       status: 503,
       headers: { 'Content-Type': 'text/plain; charset=utf-8' }
     });
+  }
+}
+
+async function retireWorkerlessDeployment(request) {
+  if (!await isWorkerlessDeployment()) return null;
+
+  try {
+    const response = await fetch(request, { cache: 'no-store' });
+    const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+    if (!response.ok || !contentType.includes('text/html')) return null;
+
+    const body = await response.text();
+    retired = true;
+    await caches.delete(cacheName);
+    await self.registration.unregister();
+    return {
+      body,
+      contentType,
+      status: response.status,
+      statusText: response.statusText
+    };
+  } catch {
+    return null;
   }
 }
 

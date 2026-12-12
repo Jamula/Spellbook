@@ -74,6 +74,32 @@ function startStaticServer(port, { workerless = false, failReplacementShell = fa
   });
 }
 
+function navigateFrame(page, path) {
+  return page.evaluate(pathname => new Promise((resolve, reject) => {
+    const frame = document.createElement('iframe');
+    const timeout = setTimeout(() => {
+      frame.remove();
+      reject(new Error(`Frame navigation timed out for ${pathname}`));
+    }, 30000);
+    frame.hidden = true;
+    frame.addEventListener('load', () => {
+      clearTimeout(timeout);
+      const deployment = frame.contentDocument
+        ?.querySelector('meta[name="spellbook-test-deployment"]')
+        ?.getAttribute('content') ?? null;
+      frame.remove();
+      resolve(deployment);
+    }, { once: true });
+    frame.addEventListener('error', () => {
+      clearTimeout(timeout);
+      frame.remove();
+      reject(new Error(`Frame navigation failed for ${pathname}`));
+    }, { once: true });
+    frame.src = pathname;
+    document.body.append(frame);
+  }), path);
+}
+
 
 test('mobile WebKit loads Spellbook with PWA metadata and local icon', async () => {
   const context = await createTestContext({ ...devices['iPhone 13'], baseURL: origin });
@@ -164,8 +190,7 @@ test('iPhone WebKit loads the installed app shell offline and preserves local ed
     await context.setOffline(false);
     server = startStaticServer(4181, { workerless: true, failReplacementShell: true });
     await waitForServer(offlineOrigin, server);
-    await page.reload({ waitUntil: 'commit', timeout: 30000 });
-    await page.getByText('Offline WebKit card', { exact: true }).first().waitFor({ timeout: 30000 });
+    assert.equal(await navigateFrame(page, '/rollback-failure'), null);
     assert.equal(await page.evaluate(() => navigator.serviceWorker.getRegistrations().then(items => items.length)), 1);
     assert.equal(await page.locator('meta[name="spellbook-test-deployment"]').count(), 0);
     assert.notEqual(await page.evaluate(() => caches.keys().then(names => names.length)), 0);
@@ -173,10 +198,13 @@ test('iPhone WebKit loads the installed app shell offline and preserves local ed
 
     server = startStaticServer(4181, { workerless: true });
     await waitForServer(offlineOrigin, server);
-    await page.reload({ waitUntil: 'commit', timeout: 30000 });
-    await page.locator('meta[name="spellbook-test-deployment"][content="workerless"]')
-      .waitFor({ state: 'attached', timeout: 30000 });
-    await page.getByText('Offline WebKit card', { exact: true }).first().waitFor({ timeout: 30000 });
+    assert.deepEqual(
+      await Promise.all([
+        navigateFrame(page, '/rollback-success-one'),
+        navigateFrame(page, '/rollback-success-two')
+      ]),
+      ['workerless', 'workerless']
+    );
     assert.equal(await page.evaluate(() => navigator.serviceWorker.getRegistrations().then(items => items.length)), 0);
     assert.equal(await page.evaluate(() => caches.keys().then(names => names.length)), 0);
     assert.match(
