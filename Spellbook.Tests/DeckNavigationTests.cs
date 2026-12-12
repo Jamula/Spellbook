@@ -216,7 +216,7 @@ public sealed class DeckNavigationTests
         page.Find("button").Click();
         TestChecks.IsTrue(System.Text.RegularExpressions.Regex.IsMatch(
             TestChecks.IsType<string>(context.JSInterop.Invocations["spellbookStorage.download"].Last().Arguments[0]),
-            @"^\d{4}-\d{2}-\d{2}-local-decks-[A-Za-z0-9._-]+\.json$"));
+            @"^\d{4}-\d{2}-\d{2}-local-decks-[A-Za-z0-9._-]+-[0-9a-f]{32}\.json$"));
         var restore = page.FindComponents<InputFile>().Single();
         TestChecks.AreEqual("json-backup-restore", restore.Find("input").GetAttribute("id"));
         TestChecks.AreEqual("json-backup-restore", page.Find("label[for='json-backup-restore']").GetAttribute("for"));
@@ -258,7 +258,7 @@ public sealed class DeckNavigationTests
         var download = TestChecks.Single(context.JSInterop.Invocations["spellbookStorage.download"]);
         TestChecks.IsTrue(System.Text.RegularExpressions.Regex.IsMatch(
             TestChecks.IsType<string>(download.Arguments[0]),
-            @"^\d{4}-\d{2}-\d{2}-local-decks-[A-Za-z0-9._-]+\.json$"));
+            @"^\d{4}-\d{2}-\d{2}-local-decks-[A-Za-z0-9._-]+-[0-9a-f]{32}\.json$"));
         TestChecks.AreEqual("Alpha", JsonSerializer.Deserialize<List<Deck>>(
             TestChecks.IsType<string>(download.Arguments[1]), new JsonSerializerOptions(JsonSerializerDefaults.Web))![0].Name);
 

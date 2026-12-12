@@ -74,7 +74,7 @@ Evaluated on 2026-12-05 against official provider documentation for compatibilit
 | Data Item | Collected When | Purpose | Storage / Retention |
 | --- | --- | --- | --- |
 | Verified `iss` + `sub` (hashed to canonical `ownerId`) | Only after user explicitly signs in | Per-user ownership & isolation across devices | Server-side per-user record (once #30 is enabled); never logged in plaintext |
-| Optional display handle (if user opts in / provider supplies) | Only after sign-in | Shown in Settings UI & sanitized backup filename (`YYYY-MM-DD-<handle>-decks-<ver>.json`) | In-memory client session; never used as authorization key |
+| Optional display handle (if user opts in / provider supplies) | Only after sign-in | Shown in Settings UI & sanitized backup filename (`yyyy-MM-dd-<handle>-decks-<ver>-<32-hex-id>.json`) | In-memory client session; never used as authorization key |
 | Local decks & card details | Local guest use (no account required) | Core deck builder | Browser `localStorage` only; never uploaded automatically |
 | Card photos / videos | Local scanner use | On-device OCR / frame inspection | Never uploaded to auth or storage servers |
 | Tokens (`access_token`, `id_token`) and PKCE `code_verifier` | During active authenticated session or redirect transaction | Session authentication | Tokens remain in memory or a same-origin `HttpOnly; Secure` cookie if BFF chosen; verifier is short-lived in tab-scoped `sessionStorage`; **never** in `localStorage`, URLs, logs, telemetry, or issue templates |

@@ -6,12 +6,15 @@ namespace Spellbook.Services;
 
 public static class DeckBackupFileName
 {
-    public static string Create(string? userIdentifier, string? appVersion, DateTime localDate)
+    public static string Create(string? userIdentifier, string? appVersion, DateTime localDate) =>
+        Create(userIdentifier, appVersion, localDate, Guid.NewGuid());
+
+    public static string Create(string? userIdentifier, string? appVersion, DateTime localDate, Guid uniqueId)
     {
         var user = SanitizeUser(userIdentifier);
         var baseVersion = appVersion?.Split('+')[0];
         var version = Sanitize(baseVersion, "unknown");
-        return $"{localDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}-{user}-decks-{version}.json";
+        return $"{localDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}-{user}-decks-{version}-{uniqueId:N}.json";
     }
 
     public static string CurrentAppVersion()
