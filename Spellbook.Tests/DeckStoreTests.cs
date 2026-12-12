@@ -152,6 +152,22 @@ public sealed class DeckStoreTests
     }
 
     [TestMethod]
+    public void BackupFileNameProductionOverloadGeneratesDistinctNames()
+    {
+        var localDate = new DateTime(2026, 2, 3, 12, 0, 0, DateTimeKind.Local);
+        var first = DeckBackupFileName.Create("Alice", "1.2.3", localDate);
+        var second = DeckBackupFileName.Create("Alice", "1.2.3", localDate);
+
+        TestChecks.AreNotEqual(first, second);
+        TestChecks.IsTrue(System.Text.RegularExpressions.Regex.IsMatch(
+            first,
+            @"^2026-02-03-Alice-decks-1\.2\.3-[0-9a-f]{32}\.json$"));
+        TestChecks.IsTrue(System.Text.RegularExpressions.Regex.IsMatch(
+            second,
+            @"^2026-02-03-Alice-decks-1\.2\.3-[0-9a-f]{32}\.json$"));
+    }
+
+    [TestMethod]
     public void ImportAcceptsLegacySpellbookDecksJsonSchemaWithoutOptionalFields()
     {
         var store = new DeckStore(new StorageRuntime());
