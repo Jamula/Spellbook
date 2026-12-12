@@ -1,5 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { webkit, devices } from 'playwright';
 import { buildUnplayableHevcMov } from '../helpers/playable-mov.mjs';
@@ -9,7 +10,11 @@ const appOrigin = new URL(origin).origin;
 const sampleCardImagePng = readFileSync('Spellbook/wwwroot/icons/spellbook-192.png');
 const sampleIosMovBytes = readFileSync('tests/fixtures/synthetic-ios-sample.mov');
 const browser = await webkit.launch({ headless: true });
-after(async () => browser.close());
+const cleanupServers = [];
+after(async () => {
+  await browser.close();
+  await Promise.all(cleanupServers.map(stopServer));
+});
 
 async function openAppReady(page) {
   await page.goto('/', { waitUntil: 'domcontentloaded' });
@@ -23,6 +28,38 @@ async function openAppReady(page) {
     await page.reload({ waitUntil: 'domcontentloaded' });
     await create.waitFor({ timeout: 20000 });
   }
+}
+
+async function waitForServer(url, child) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (child.exitCode !== null) throw new Error(`Static server exited with code ${child.exitCode}.`);
+    try {
+      if ((await fetch(url)).ok) return;
+    } catch {
+      // The child may still be binding its loopback port.
+    }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  throw new Error(`Static server did not become ready at ${url}.`);
+}
+
+async function stopServer(child) {
+  if (child.exitCode !== null) return;
+  await new Promise(resolve => {
+    child.once('exit', resolve);
+    child.kill();
+  });
+}
+
+function startStaticServer(port) {
+  return spawn(process.execPath, ['tests/browser/serve-static.mjs'], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+      SPELLBOOK_STATIC_ROOT: process.env.SPELLBOOK_STATIC_ROOT ?? 'publish/wwwroot'
+    },
+    stdio: 'ignore'
+  });
 }
 
 
@@ -61,6 +98,55 @@ test('mobile WebKit loads Spellbook with PWA metadata and local icon', async () 
     assert.equal(await page.locator('link[rel="apple-touch-icon"]').getAttribute('href'), 'icons/spellbook-192.png');
   } finally {
     await context.close();
+  }
+});
+
+test('iPhone WebKit loads the installed app shell offline and preserves local edits', async () => {
+  const offlineOrigin = 'http://127.0.0.1:4181';
+  let server = startStaticServer(4181);
+  let context;
+  try {
+    await waitForServer(offlineOrigin, server);
+    context = await browser.newContext({ ...devices['iPhone 13'], baseURL: offlineOrigin });
+    const page = await context.newPage();
+    await page.goto('/', { waitUntil: 'domcontentloaded' });
+    await page.getByRole('button', { name: 'Create deck' }).waitFor({ timeout: 30000 });
+    const workerUrl = await page.evaluate(async () => {
+      const registration = await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise((_, reject) => setTimeout(
+          () => reject(new Error('Service worker did not become ready.')), 60000))
+      ]);
+      if (!navigator.serviceWorker.controller) {
+        await Promise.race([
+          new Promise(resolve => navigator.serviceWorker.addEventListener(
+            'controllerchange', resolve, { once: true })),
+          new Promise((_, reject) => setTimeout(
+            () => reject(new Error('Service worker did not control the page.')), 30000))
+        ]);
+      }
+      return registration.active?.scriptURL;
+    });
+    assert.equal(new URL(workerUrl).pathname, '/service-worker.js');
+
+    await page.getByRole('textbox', { name: 'New deck name' }).fill('Offline WebKit deck');
+    await page.getByRole('button', { name: 'Create deck' }).click();
+    await page.getByRole('heading', { name: 'Offline WebKit deck', level: 1 }).waitFor();
+
+    await stopServer(server);
+    await page.reload({ waitUntil: 'commit', timeout: 30000 });
+    await page.getByRole('heading', { name: 'Offline WebKit deck', level: 1 }).waitFor({ timeout: 30000 });
+    await page.getByRole('combobox', { name: 'Card name' }).fill('Offline WebKit card');
+    await page.getByRole('button', { name: 'Add', exact: true }).click();
+    await page.getByText('Offline WebKit card', { exact: true }).first().waitFor();
+    assert.match(await page.evaluate(() => localStorage.getItem('spellbook.decks.v1')), /Offline WebKit card/);
+  } finally {
+    if (server.exitCode !== null) {
+      server = startStaticServer(4181);
+      await waitForServer(offlineOrigin, server);
+    }
+    await context?.close();
+    cleanupServers.push(server);
   }
 });
 
