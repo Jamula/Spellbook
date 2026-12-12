@@ -27,6 +27,76 @@ const workflowPaths = {
 };
 const shadowReplayPath = '.github/workflows/softwarefactory-shadow-replay.yml';
 
+const stripInlineYamlComment = value => {
+  let quote = null;
+  let escaped = false;
+  for (let index = 0; index < value.length; index += 1) {
+    const character = value[index];
+    if (quote === '"') {
+      if (escaped) escaped = false;
+      else if (character === '\\') escaped = true;
+      else if (character === '"') quote = null;
+      continue;
+    }
+    if (quote === "'") {
+      if (character === "'" && value[index + 1] === "'") index += 1;
+      else if (character === "'") quote = null;
+      continue;
+    }
+    if (character === '"' || character === "'") quote = character;
+    else if (
+      character === '#' &&
+      (index === 0 || /[ \t]/.test(value[index - 1]))
+    ) {
+      return value.slice(0, index).trimEnd();
+    }
+  }
+  return value.trimEnd();
+};
+
+const inlineYamlScalar = value => {
+  const text = stripInlineYamlComment(value).trim();
+  if (!text || text.includes('\n') || text.includes('\r')) return null;
+  if (text.startsWith('"')) {
+    let escaped = false;
+    for (let index = 1; index < text.length; index += 1) {
+      const character = text[index];
+      if (escaped) escaped = false;
+      else if (character === '\\') escaped = true;
+      else if (character === '"') {
+        if (index !== text.length - 1) return null;
+        try {
+          return JSON.parse(text.slice(0, index + 1));
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+  if (text.startsWith("'")) {
+    let decoded = '';
+    for (let index = 1; index < text.length; index += 1) {
+      const character = text[index];
+      if (character !== "'") {
+        decoded += character;
+        continue;
+      }
+      if (text[index + 1] === "'") {
+        decoded += "'";
+        index += 1;
+        continue;
+      }
+      if (index === text.length - 1) return decoded;
+      return null;
+    }
+    return null;
+  }
+  if (/^[|>{}\[\]*&!]/.test(text)) return null;
+  if (/(?:^|[ \t]):(?:[ \t]|$)/.test(text)) return null;
+  return text;
+};
+
 const workflowJobs = text => {
   const jobsText = text.split(/^jobs:\s*\n/m)[1];
   assert.ok(jobsText, 'Missing jobs section');
@@ -58,9 +128,18 @@ const workflowJobs = text => {
       /^    (?:"[^"]+"|'[^']+'|[\w-]+)[ \t]*:/,
       `Job "${id}" must use a block job mapping`
     );
+    const nameMatch = body.match(
+      /^ {4}(?:"name"|'name'|name)[ \t]*:[ \t]*(.*?)[ \t]*$/m
+    );
+    const name = nameMatch === null ? id : inlineYamlScalar(nameMatch[1]);
+    assert.notEqual(
+      name,
+      null,
+      `Job "${id}" name must use a supported inline value`
+    );
     return {
       id,
-      name: body.match(/^    name:\s*(.+?)\s*$/m)?.[1] ?? id,
+      name,
       body
     };
   });
@@ -136,14 +215,49 @@ const stepFieldIndent = step => {
 
 const yamlBlockKey = key => `(?:"${key}"|'${key}'|${key})`;
 
-const isCheckoutStep = step =>
-  /^[ \t]*(?:-[ \t]+)?(?:"uses"|'uses'|uses)[ \t]*:[ \t]*(?:actions\/checkout@[^\s"'#]+|["']actions\/checkout@[^"'\s]+["'])[ \t]*(?:#.*)?$/mi.test(step);
+const isCheckoutStep = step => {
+  const itemIndent = step.match(/^([ ]*)-[ \t]+/)?.[1].length;
+  if (itemIndent === undefined) return false;
+  const firstItemUses = new RegExp(
+    `^ {${itemIndent}}-[ \\t]+${yamlBlockKey('uses')}[ \\t]*:`,
+    'm'
+  ).test(step);
+  const subsequentIndents = step.split('\n').slice(1)
+    .filter(line => line.trim() !== '' && !/^[ \t]*#/.test(line))
+    .map(line => line.search(/\S/))
+    .filter(indent => indent > itemIndent);
+  const fieldIndent = firstItemUses
+    ? itemIndent + 2
+    : Math.min(...subsequentIndents);
+  if (!Number.isFinite(fieldIndent)) return false;
+  const reference = protectedScalarValue(
+    step,
+    'uses',
+    fieldIndent,
+    'Step'
+  );
+  if (reference === null) return false;
+  assert.match(
+    reference,
+    /^[^\s#]+$/,
+    'Step uses field must use a supported inline reference'
+  );
+  return /^actions\/checkout@[^\s#]+$/i.test(reference);
+};
 
 const usesReference = (body, indent) => {
   const match = body.match(
-    new RegExp(`^ {${indent}}${yamlBlockKey('uses')}[ \\t]*:[ \\t]*(?:["']([^"'#]+)["']|([^\\s#]+))[ \\t]*(?:#.*)?$`, 'm')
+    new RegExp(`^ {${indent}}${yamlBlockKey('uses')}[ \\t]*:[ \\t]*(.*?)[ \\t]*$`, 'm')
   );
-  return match?.[1] ?? match?.[2] ?? null;
+  if (!match) return null;
+  const reference = inlineYamlScalar(match[1]);
+  assert.notEqual(reference, null, 'Job uses field must use a supported inline reference');
+  assert.match(
+    reference,
+    /^[^\s#]+$/,
+    'Job uses field must use a supported inline reference'
+  );
+  return reference;
 };
 
 const indentedBlock = (body, key, indent, allowScalarIndicator = false) => {
@@ -164,6 +278,26 @@ const indentedBlock = (body, key, indent, allowScalarIndicator = false) => {
     break;
   }
   return lines.slice(start + 1, end).join('\n');
+};
+
+const protectedBlockValue = (body, key, indent, label) => {
+  const fieldPresent = new RegExp(
+    `^ {${indent}}${yamlBlockKey(key)}[ \\t]*:`,
+    'm'
+  ).test(body);
+  if (!fieldPresent) return null;
+  const block = indentedBlock(body, key, indent);
+  assert.notEqual(
+    block,
+    null,
+    `${label} ${key} must use a supported block mapping`
+  );
+  assert.notEqual(
+    block.trim(),
+    '',
+    `${label} ${key} must contain a supported block mapping`
+  );
+  return block;
 };
 
 const assertCheckoutCredentialsDisabled = (step, path) => {
@@ -193,14 +327,32 @@ const jobWithValue = (job, key) => {
 };
 
 const jobNeeds = job => {
-  const match = job.body.match(/^    needs:\s*(.+?)\s*$/m)?.[1];
+  const match = job.body.match(
+    /^ {4}(?:"needs"|'needs'|needs)[ \t]*:[ \t]*(.*?)[ \t]*$/m
+  );
   if (!match) return [];
-  if (match.startsWith('[') && match.endsWith(']')) {
-    return match.slice(1, -1).split(',').map(value =>
-      value.trim().replace(/^['"]|['"]$/g, '')
-    ).filter(Boolean);
+  const value = stripInlineYamlComment(match[1]).trim();
+  if (!value.startsWith('[')) {
+    const scalar = inlineYamlScalar(value);
+    assert.notEqual(
+      scalar,
+      null,
+      `Job "${job.id}" needs must use a supported inline value`
+    );
+    return [scalar];
   }
-  return [match.replace(/^['"]|['"]$/g, '')];
+  assert.match(
+    value,
+    /^\[[\s\S]*\]$/,
+    `Job "${job.id}" needs must use a supported inline sequence`
+  );
+  const needs = splitFlowEntries(value.slice(1, -1))
+    .map(inlineYamlScalar);
+  assert.ok(
+    needs.length > 0 && needs.every(need => need !== null && need !== ''),
+    `Job "${job.id}" needs must use a supported inline sequence`
+  );
+  return needs;
 };
 
 const reusableCallerJob = (text, workflow) => {
@@ -706,9 +858,9 @@ const scalarValue = (body, key, indent) => {
     ? `(?: {${indent}}| {${indent - 2}}-[ \\t]+)`
     : ` {${indent}}`;
   const match = body.match(
-    new RegExp(`^${fieldPrefix}${yamlKey}[ \\t]*:[ \\t]*(?:"([^"]*)"|'([^']*)'|([^\\n#]*\\S))[ \\t]*(?:#.*)?$`, 'm')
+    new RegExp(`^${fieldPrefix}${yamlKey}[ \\t]*:[ \\t]*(.*?)[ \\t]*$`, 'm')
   );
-  return match?.[1] ?? match?.[2] ?? match?.[3]?.trim() ?? null;
+  return match === null ? null : inlineYamlScalar(match[1]);
 };
 
 const protectedScalarValue = (body, key, indent, label) => {
@@ -728,15 +880,37 @@ const protectedScalarValue = (body, key, indent, label) => {
 };
 
 const effectiveStepShell = (workflow, job, step) => {
-  const stepShell = scalarValue(step.body, 'shell', stepFieldIndent(step));
-  if (stepShell !== null) return stepShell;
-  const jobDefaults = indentedBlock(job.body, 'defaults', 4);
-  const jobRun = jobDefaults === null ? null : indentedBlock(jobDefaults, 'run', 6);
-  const jobShell = jobRun === null ? null : scalarValue(jobRun, 'shell', 8);
-  if (jobShell !== null) return jobShell;
-  const workflowDefaults = indentedBlock(workflow, 'defaults', 0);
-  const workflowRun = workflowDefaults === null ? null : indentedBlock(workflowDefaults, 'run', 2);
-  return workflowRun === null ? null : scalarValue(workflowRun, 'shell', 4);
+  const stepShell = protectedScalarValue(
+    step.body,
+    'shell',
+    stepFieldIndent(step),
+    `Job "${job.id}" step "${step.name ?? 'unnamed'}"`
+  );
+  const jobDefaults = protectedBlockValue(job.body, 'defaults', 4, `Job "${job.id}"`);
+  const jobRun = jobDefaults === null
+    ? null
+    : protectedBlockValue(jobDefaults, 'run', 6, `Job "${job.id}" defaults`);
+  const jobShell = jobRun === null
+    ? null
+    : protectedScalarValue(jobRun, 'shell', 8, `Job "${job.id}" defaults.run`);
+  const workflowDefaults = protectedBlockValue(
+    workflow,
+    'defaults',
+    0,
+    'Workflow'
+  );
+  const workflowRun = workflowDefaults === null
+    ? null
+    : protectedBlockValue(workflowDefaults, 'run', 2, 'Workflow defaults');
+  const workflowShell = workflowRun === null
+    ? null
+    : protectedScalarValue(
+        workflowRun,
+        'shell',
+        4,
+        'Workflow defaults.run'
+      );
+  return stepShell ?? jobShell ?? workflowShell;
 };
 
 test('checkout detection handles named and unnamed steps', () => {
@@ -828,6 +1002,41 @@ test('checkout safety recognizes equivalent block keys and rejects flow steps', 
   }
 });
 
+test('checkout safety rejects unsupported block or next-line uses scalars', () => {
+  for (const usesValue of ['>', '|-', '\n          actions/checkout@0123456789abcdef']) {
+    const job = {
+      id: 'validate',
+      body: `    steps:
+      - "uses" : ${usesValue}
+        with:
+          persist-credentials: false
+`
+    };
+    const [step] = workflowSteps(job);
+    assert.throws(
+      () => isCheckoutStep(step.body),
+      /Step uses must use a supported inline/
+    );
+  }
+
+  const unsafeJob = {
+    id: 'validate',
+    body: `    steps:
+      - uses: >
+          actions/checkout@0123456789abcdef
+        with:
+          persist-credentials: true
+`
+  };
+  assert.throws(
+    () => assertCheckoutCredentialsDisabled(
+      workflowSteps(unsafeJob)[0],
+      'unsafe.yml'
+    ),
+    /Step uses must use a supported inline/
+  );
+});
+
 test('workflow parsing accepts quoted job IDs and indentless steps', () => {
   for (const stepsKey of ['steps :', '"steps" :']) {
     const workflow = `jobs:
@@ -866,6 +1075,40 @@ test('workflow parsing accepts quoted job IDs and indentless steps', () => {
   );
 });
 
+test('workflow parsing supports quoted job name keys and decodes inline values', () => {
+  const workflow = String.raw`jobs:
+  "policy job":
+    "name" : "Policy\u0020validation" # check name
+    steps:
+      - run: echo ok
+  fallback:
+    'name' : 'Release ''candidate'''
+    steps:
+      - run: echo ok
+  plain:
+    name : Plain job name
+    steps:
+      - run: echo ok
+`;
+  const jobs = workflowJobs(workflow);
+  assert.deepEqual(
+    jobs.map(job => job.name),
+    ['Policy validation', "Release 'candidate'", 'Plain job name']
+  );
+
+  for (const name of [
+    '"name" : >-',
+    "'name':\n      unsupported",
+    'name: {display: unsafe}',
+    'name: [unsafe]'
+  ]) {
+    assert.throws(
+      () => workflowJobs(`jobs:\n  unsafe:\n    ${name}\n    steps:\n      - run: echo ok\n`),
+      /name must use a supported inline value/
+    );
+  }
+});
+
 test('workflow parsing fails closed on unsupported flow-style jobs', () => {
   for (const fixture of [
     `jobs:
@@ -886,6 +1129,40 @@ test('workflow parsing fails closed on unsupported flow-style jobs', () => {
     assert.throws(
       () => workflowJobs(fixture),
       /(?:block job mapping|supported two-space block job header)/
+    );
+  }
+});
+
+test('needs parsing supports equivalent keys and rejects unsupported values', () => {
+  const workflow = `jobs:
+  "deploy job":
+    "needs" : ["build job", 'release "candidate"']
+    steps:
+      - run: echo deploy
+  release:
+    'needs' : "build\\u0020job"
+    steps:
+      - run: echo release
+`;
+  const jobs = workflowJobs(workflow);
+  assert.deepEqual(jobNeeds(jobs[0]), ['build job', 'release "candidate"']);
+  assert.deepEqual(jobNeeds(jobs[1]), ['build job']);
+
+  for (const needs of [
+    '"needs" :',
+    "'needs': >-\n      build",
+    'needs: |',
+    'needs: {job: build}',
+    'needs: *build',
+    'needs: [build, ]',
+    'needs: [build, {job: release}]'
+  ]) {
+    const job = workflowJobs(
+      `jobs:\n  unsafe:\n    ${needs}\n    steps:\n      - run: echo ok\n`
+    )[0];
+    assert.throws(
+      () => jobNeeds(job),
+      /needs must use a supported inline (?:value|sequence)/
     );
   }
 });
@@ -1275,6 +1552,133 @@ jobs:
   assert.equal(
     effectiveStepShell(stepShell, jobWithStepShell, overriddenStep),
     'bash -ex {0}'
+  );
+});
+
+test('effective shell rejects unsupported defaults and scalar shell forms', () => {
+  const parseFixture = workflow => {
+    const job = workflowJobs(workflow)[0];
+    return () => effectiveStepShell(workflow, job, workflowSteps(job)[0]);
+  };
+  const supported = `defaults:
+  "run" :
+    "shell" : "bash -e \u007b0\u007d"
+jobs:
+  build:
+    "defaults" :
+      "run" :
+        "shell" : 'bash -eo pipefail {0}'
+    steps:
+      - name: Build
+        run: dotnet build
+`;
+  assert.equal(
+    parseFixture(supported)(),
+    'bash -eo pipefail {0}'
+  );
+
+  for (const workflow of [
+    `defaults: {run: {shell: bash -e {0}}}
+jobs:
+  build:
+    steps:
+      - run: dotnet build
+`,
+    `defaults:
+  run: {shell: bash -e {0}}
+jobs:
+  build:
+    steps:
+      - run: dotnet build
+`,
+    `jobs:
+  build:
+    defaults: {run: {shell: bash -e {0}}}
+    steps:
+      - run: dotnet build
+`,
+    `jobs:
+  build:
+    defaults:
+      run: {shell: bash -e {0}}
+    steps:
+      - run: dotnet build
+`
+  ]) {
+    assert.throws(
+      parseFixture(workflow),
+      /must use a supported block mapping/
+    );
+  }
+
+  for (const shellField of [
+    'shell:\n          bash -e {0}',
+    'shell: >-\n          bash -e {0}',
+    'shell: [bash, -e, "{0}"]',
+    'shell: {command: bash -e {0}}'
+  ]) {
+    assert.throws(
+      parseFixture(`jobs:
+  build:
+    steps:
+      - ${shellField}
+        run: dotnet build
+`),
+      /shell must use a supported inline value/
+    );
+  }
+
+  for (const workflow of [
+    `defaults:
+  run:
+    shell:
+      bash -e {0}
+jobs:
+  build:
+    steps:
+      - run: dotnet build
+`,
+    `defaults:
+  run:
+    shell: [bash, -e, "{0}"]
+jobs:
+  build:
+    steps:
+      - run: dotnet build
+`,
+    `jobs:
+  build:
+    defaults:
+      run:
+        shell: >-
+          bash -e {0}
+    steps:
+      - run: dotnet build
+`,
+    `jobs:
+  build:
+    defaults:
+      run:
+        shell: {command: bash -e {0}}
+    steps:
+      - run: dotnet build
+`
+  ]) {
+    assert.throws(
+      parseFixture(workflow),
+      /shell must use a supported inline value/
+    );
+  }
+
+  assert.throws(
+    parseFixture(`jobs:
+  build:
+    defaults: {run: {shell: bash -e {0}}}
+    steps:
+      - shell: bash -e {0}
+        run: dotnet build
+`),
+    /must use a supported block mapping/
   );
 });
 
@@ -1697,11 +2101,48 @@ test('required policy validation is emitted by automode and gates evaluation', (
     requiredCheck.name,
     `${automodePath} must emit the required validate-policy check`
   );
+  assert.equal(
+    protectedScalarValue(validatePolicy.body, 'if', 4, 'validate-policy job'),
+    null,
+    'validate-policy cannot be conditionally skipped'
+  );
+  assert.equal(
+    protectedScalarValue(
+      validatePolicy.body,
+      'continue-on-error',
+      4,
+      'validate-policy job'
+    ),
+    null,
+    'validate-policy failures must propagate'
+  );
 
-  const validationStep = workflowSteps(validatePolicy).find(step =>
+  const validationSteps = workflowSteps(validatePolicy);
+  const validationStep = validationSteps.find(step =>
     step.name === 'Validate the proposed policy and caller safety contracts'
   );
   assert.ok(validationStep, 'validate-policy is missing its substantive Node validation step');
+  const validationFieldIndent = stepFieldIndent(validationStep);
+  assert.equal(
+    protectedScalarValue(
+      validationStep.body,
+      'if',
+      validationFieldIndent,
+      'validate-policy validation step'
+    ),
+    null,
+    'The validate-policy Node validation step cannot be conditionally skipped'
+  );
+  assert.equal(
+    protectedScalarValue(
+      validationStep.body,
+      'continue-on-error',
+      validationFieldIndent,
+      'validate-policy validation step'
+    ),
+    null,
+    'The validate-policy Node validation failures must propagate'
+  );
   assert.equal(
     stepRun(validationStep).trim(),
     'node --test tests/softwarefactory-wiring.test.mjs',
@@ -1714,6 +2155,50 @@ test('required policy validation is emitted by automode and gates evaluation', (
     jobNeeds(evaluate),
     ['validate-policy'],
     'evaluate must depend on the required policy validation'
+  );
+
+  const factoryPin = jobWithValue(evaluate, 'factory_ref');
+  assert.ok(factoryPin, 'evaluate must define its pinned factory_ref');
+  const factoryCheckout = validationSteps.find(step => {
+    if (!isCheckoutStep(step.body)) return false;
+    const withBlock = indentedBlock(step.body, 'with', stepFieldIndent(step));
+    return withBlock !== null &&
+      scalarValue(withBlock, 'repository', stepFieldIndent(step) + 2) === 'Jamula/SoftwareFactory';
+  });
+  assert.ok(
+    factoryCheckout,
+    'validate-policy must check out the pinned SoftwareFactory parser'
+  );
+  const checkoutFieldIndent = stepFieldIndent(factoryCheckout);
+  const checkoutInputs = indentedBlock(factoryCheckout.body, 'with', checkoutFieldIndent);
+  assert.equal(
+    scalarValue(checkoutInputs, 'ref', checkoutFieldIndent + 2),
+    factoryPin,
+    'validate-policy must check out the same immutable SoftwareFactory ref as evaluate'
+  );
+  const factoryPath = scalarValue(checkoutInputs, 'path', checkoutFieldIndent + 2);
+  assert.equal(
+    factoryPath,
+    'softwarefactory',
+    'The SoftwareFactory checkout must use the expected workspace path'
+  );
+  const validationEnvironment = indentedBlock(
+    validationStep.body,
+    'env',
+    validationFieldIndent
+  );
+  assert.ok(
+    validationEnvironment,
+    'The validate-policy Node validation step must bind the SoftwareFactory checkout'
+  );
+  assert.equal(
+    scalarValue(
+      validationEnvironment,
+      'SOFTWAREFACTORY_DIR',
+      validationFieldIndent + 2
+    ),
+    `\${{ github.workspace }}/${factoryPath}`,
+    'SOFTWAREFACTORY_DIR must point at the pinned SoftwareFactory checkout'
   );
 });
 
