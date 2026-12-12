@@ -105,6 +105,9 @@ public sealed record OidcClientConfiguration
     public string Scope { get; }
     public string? Audience { get; }
 
+    public bool UsesRefreshTokens =>
+        Scope.Split(' ', StringSplitOptions.RemoveEmptyEntries).Contains("offline_access", StringComparer.Ordinal);
+
     private OidcClientConfiguration(
         string authority,
         Uri authorizationEndpoint,

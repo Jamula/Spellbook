@@ -13,13 +13,15 @@ public sealed record TokenExchangeResult(
     string? AccessToken = null,
     DateTimeOffset? ExpiresAtUtc = null,
     string? ErrorCode = null,
-    string? ErrorMessage = null)
+    string? ErrorMessage = null,
+    string? RefreshToken = null)
 {
     public static TokenExchangeResult Ok(
         AccountIdentity identity,
         string accessToken,
-        DateTimeOffset expiresAtUtc) =>
-        new(true, identity, accessToken, expiresAtUtc);
+        DateTimeOffset expiresAtUtc,
+        string? refreshToken = null) =>
+        new(true, identity, accessToken, expiresAtUtc, RefreshToken: refreshToken);
 
     public static TokenExchangeResult Failure(string errorCode, string errorMessage) =>
         new(false, ErrorCode: errorCode, ErrorMessage: errorMessage);
@@ -66,6 +68,13 @@ public sealed class OidcTokenClient
     {
         ArgumentNullException.ThrowIfNull(configuration);
         ArgumentNullException.ThrowIfNull(callback);
+
+        if (configuration.Audience is null)
+        {
+            return TokenExchangeResult.Failure(
+                "invalid_configuration",
+                "The identity provider is not configured with the Spellbook API audience.");
+        }
 
         if (!callback.Succeeded ||
             string.IsNullOrWhiteSpace(callback.Code) ||
@@ -137,6 +146,74 @@ public sealed class OidcTokenClient
         }
     }
 
+    public async Task<TokenExchangeResult> RefreshTokenAsync(
+        OidcClientConfiguration configuration,
+        string refreshToken,
+        AccountIdentity expectedIdentity,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        ArgumentNullException.ThrowIfNull(expectedIdentity);
+
+        if (configuration.Audience is null)
+        {
+            return TokenExchangeResult.Failure(
+                "invalid_configuration",
+                "The identity provider is not configured with the Spellbook API audience.");
+        }
+
+        if (string.IsNullOrWhiteSpace(refreshToken))
+            return TokenExchangeResult.Failure("invalid_refresh_token", "The account session has no valid refresh token.");
+
+        var formFields = new Dictionary<string, string>
+        {
+            ["grant_type"] = "refresh_token",
+            ["client_id"] = configuration.ClientId,
+            ["refresh_token"] = refreshToken
+        };
+
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, BuildTokenEndpoint(configuration))
+            {
+                Content = new FormUrlEncodedContent(formFields)
+            };
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
+            using var response = await httpClient.SendAsync(
+                request,
+                HttpCompletionOption.ResponseHeadersRead,
+                cancellationToken);
+
+            if (response.Content.Headers.ContentLength is > MaxTokenResponseBytes)
+                return TokenExchangeResult.Failure("invalid_response", "The identity provider returned an unexpectedly large refresh response.");
+
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+            var body = await ReadBoundedUtf8Async(stream, MaxTokenResponseBytes, cancellationToken);
+            if (body is null)
+                return TokenExchangeResult.Failure("invalid_response", "The identity provider returned an unexpectedly large refresh response.");
+
+            if (response.StatusCode != HttpStatusCode.OK)
+                return MapProviderError(body, isRefresh: true);
+
+            return ParseAndValidateRefreshTokenResponse(
+                body,
+                configuration,
+                expectedIdentity,
+                timeProvider.GetUtcNow());
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
+        {
+            return TokenExchangeResult.Failure(
+                "network_error",
+                "Could not reach the identity provider to refresh the account session. Sign in again to continue.");
+        }
+    }
+
     public static TokenExchangeResult ParseAndValidateTokenResponse(
         string json,
         OidcClientConfiguration configuration,
@@ -154,17 +231,14 @@ public sealed class OidcTokenClient
             if (root.ValueKind != JsonValueKind.Object)
                 return TokenExchangeResult.Failure("invalid_response", "The identity provider returned an invalid token response.");
 
-            if (root.TryGetProperty("token_type", out var tokenTypeElement) &&
-                (tokenTypeElement.ValueKind != JsonValueKind.String ||
-                 !string.Equals(tokenTypeElement.GetString(), "Bearer", StringComparison.OrdinalIgnoreCase)))
-            {
-                return TokenExchangeResult.Failure("invalid_token_type", "Unsupported token type returned by the identity provider.");
-            }
-
             var accessToken = ReadRequiredString(root, "access_token");
             var idToken = ReadRequiredString(root, "id_token");
             if (accessToken is null || idToken is null)
                 return TokenExchangeResult.Failure("missing_tokens", "The identity provider response was missing required tokens.");
+
+            var refreshToken = ReadRequiredString(root, "refresh_token");
+            if (configuration.UsesRefreshTokens && refreshToken is null)
+                return TokenExchangeResult.Failure("missing_refresh_token", "The identity provider did not return the required rotating refresh token.");
 
             DateTimeOffset? expiresFromLifetime = null;
             if (root.TryGetProperty("expires_in", out var expiresInElement))
@@ -217,7 +291,7 @@ public sealed class OidcTokenClient
                 return TokenExchangeResult.Failure("invalid_nonce", "Sign-in nonce verification failed. Start sign-in again.");
             }
 
-            if (configuration.Audience is not null && !HasExpectedAudience(accessClaims, configuration.Audience))
+            if (configuration.Audience is null || !HasExpectedAudience(accessClaims, configuration.Audience))
             {
                 return TokenExchangeResult.Failure("invalid_audience", "The access token audience does not match Spellbook's API.");
             }
@@ -241,7 +315,10 @@ public sealed class OidcTokenClient
 
             var displayHandle = ExtractSafeDisplayHandle(idClaims);
             var identity = AccountIdentity.Create(accessIssuer, accessSubject, displayHandle);
-            return TokenExchangeResult.Ok(identity, accessToken, effectiveExpiresUtc);
+            if (!HasBearerTokenType(root))
+                return TokenExchangeResult.Failure("invalid_token_type", "Unsupported or missing token type returned by the identity provider.");
+
+            return TokenExchangeResult.Ok(identity, accessToken, effectiveExpiresUtc, refreshToken);
         }
         catch (Exception ex) when (ex is JsonException or ArgumentException)
         {
@@ -249,7 +326,85 @@ public sealed class OidcTokenClient
         }
     }
 
-    private static TokenExchangeResult MapProviderError(string body)
+    public static TokenExchangeResult ParseAndValidateRefreshTokenResponse(
+        string json,
+        OidcClientConfiguration configuration,
+        AccountIdentity expectedIdentity,
+        DateTimeOffset now)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        ArgumentNullException.ThrowIfNull(expectedIdentity);
+        if (string.IsNullOrWhiteSpace(json))
+            return TokenExchangeResult.Failure("invalid_response", "The identity provider returned an empty refresh response.");
+
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return TokenExchangeResult.Failure("invalid_response", "The identity provider returned an invalid refresh response.");
+
+            var accessToken = ReadRequiredString(root, "access_token");
+            var rotatedRefreshToken = ReadRequiredString(root, "refresh_token");
+            if (accessToken is null || rotatedRefreshToken is null)
+                return TokenExchangeResult.Failure("missing_tokens", "The identity provider refresh response was missing required tokens.");
+
+            if (!HasBearerTokenType(root))
+                return TokenExchangeResult.Failure("invalid_token_type", "Unsupported or missing token type returned by the identity provider.");
+
+            DateTimeOffset? expiresFromLifetime = null;
+            if (root.TryGetProperty("expires_in", out var expiresInElement))
+            {
+                if (expiresInElement.ValueKind != JsonValueKind.Number ||
+                    !expiresInElement.TryGetDouble(out var expiresInSeconds) ||
+                    !double.IsFinite(expiresInSeconds) ||
+                    expiresInSeconds <= 0 ||
+                    expiresInSeconds > MaxExpiresInSeconds)
+                {
+                    return TokenExchangeResult.Failure("invalid_expiry", "The identity provider returned an invalid refresh token expiry.");
+                }
+
+                expiresFromLifetime = now.AddSeconds(expiresInSeconds);
+            }
+
+            using var accessDoc = TryDecodeJwtPayload(accessToken);
+            if (accessDoc is null)
+                return TokenExchangeResult.Failure("malformed_token", "The identity provider returned a malformed refreshed access token.");
+
+            var accessClaims = accessDoc.RootElement;
+            var accessIssuer = ReadRequiredString(accessClaims, "iss");
+            var accessSubject = ReadRequiredString(accessClaims, "sub");
+            if (accessIssuer is null || accessSubject is null)
+                return TokenExchangeResult.Failure("missing_claims", "The refreshed access token is missing required identity claims.");
+
+            if (!MatchesAuthority(accessIssuer, configuration.Authority) ||
+                !string.Equals(accessIssuer, expectedIdentity.Issuer, StringComparison.Ordinal))
+            {
+                return TokenExchangeResult.Failure("invalid_issuer", "The refreshed token issuer changed during the account session.");
+            }
+
+            if (!string.Equals(accessSubject, expectedIdentity.Subject, StringComparison.Ordinal))
+                return TokenExchangeResult.Failure("subject_mismatch", "The refreshed token belongs to a different account.");
+
+            if (configuration.Audience is null || !HasExpectedAudience(accessClaims, configuration.Audience))
+                return TokenExchangeResult.Failure("invalid_audience", "The refreshed access token audience does not match Spellbook's API.");
+
+            if (!TryReadExpiration(accessClaims, out var accessExpiresUtc) || accessExpiresUtc <= now)
+                return TokenExchangeResult.Failure("expired_token", "The refreshed access token is already expired.");
+
+            var effectiveExpiresUtc = expiresFromLifetime is { } lifetime && lifetime < accessExpiresUtc
+                ? lifetime
+                : accessExpiresUtc;
+
+            return TokenExchangeResult.Ok(expectedIdentity, accessToken, effectiveExpiresUtc, rotatedRefreshToken);
+        }
+        catch (Exception ex) when (ex is JsonException or ArgumentException)
+        {
+            return TokenExchangeResult.Failure("invalid_response", "The identity provider returned an unreadable refresh response.");
+        }
+    }
+
+    private static TokenExchangeResult MapProviderError(string body, bool isRefresh = false)
     {
         var fallback = TokenExchangeResult.Failure(
             "token_exchange_failed",
@@ -262,6 +417,13 @@ public sealed class OidcTokenClient
                 errorElement.ValueKind == JsonValueKind.String &&
                 KnownTokenErrors.TryGetValue(errorElement.GetString()!.Trim(), out var mapped))
             {
+                if (isRefresh && mapped.Code == "invalid_grant")
+                {
+                    return TokenExchangeResult.Failure(
+                        mapped.Code,
+                        "The account refresh grant expired or was reused. Sign in again to continue.");
+                }
+
                 return TokenExchangeResult.Failure(mapped.Code, mapped.Message);
             }
 
@@ -306,6 +468,11 @@ public sealed class OidcTokenClient
             return null;
         }
     }
+
+    private static bool HasBearerTokenType(JsonElement root) =>
+        root.TryGetProperty("token_type", out var tokenTypeElement) &&
+        tokenTypeElement.ValueKind == JsonValueKind.String &&
+        string.Equals(tokenTypeElement.GetString(), "Bearer", StringComparison.OrdinalIgnoreCase);
 
     private static bool MatchesAuthority(string tokenIssuer, string configuredAuthority)
     {
