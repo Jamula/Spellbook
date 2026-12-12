@@ -14,7 +14,8 @@ public sealed record TokenExchangeResult(
     DateTimeOffset? ExpiresAtUtc = null,
     string? ErrorCode = null,
     string? ErrorMessage = null,
-    string? RefreshToken = null)
+    string? RefreshToken = null,
+    string? RevocationAccountKey = null)
 {
     public static TokenExchangeResult Ok(
         AccountIdentity identity,
@@ -26,8 +27,14 @@ public sealed record TokenExchangeResult(
     public static TokenExchangeResult Failure(
         string errorCode,
         string errorMessage,
-        string? refreshToken = null) =>
-        new(false, ErrorCode: errorCode, ErrorMessage: errorMessage, RefreshToken: refreshToken);
+        string? refreshToken = null,
+        string? revocationAccountKey = null) =>
+        new(
+            false,
+            ErrorCode: errorCode,
+            ErrorMessage: errorMessage,
+            RefreshToken: refreshToken,
+            RevocationAccountKey: revocationAccountKey);
 
     public override string ToString() =>
         $"TokenExchangeResult(Succeeded={Succeeded}, Identity={(Identity is null ? "none" : Identity.ToString())}, ErrorCode={ErrorCode ?? "none"}, Tokens=[REDACTED])";
@@ -401,7 +408,8 @@ public sealed class OidcTokenClient
                 return TokenExchangeResult.Failure(
                     "invalid_token_type",
                     "Unsupported or missing token type returned by the identity provider.",
-                    refreshToken);
+                    refreshToken,
+                    identity.AccountKey);
 
             return TokenExchangeResult.Ok(identity, accessToken, effectiveExpiresUtc, refreshToken);
         }
@@ -462,7 +470,8 @@ public sealed class OidcTokenClient
                 return TokenExchangeResult.Failure(
                     "invalid_token_type",
                     "Unsupported or missing token type returned by the identity provider.",
-                    rejectedRefreshToken);
+                    rejectedRefreshToken,
+                    expectedIdentity.AccountKey);
 
             DateTimeOffset? expiresFromLifetime = null;
             if (root.TryGetProperty("expires_in", out var expiresInElement))

@@ -223,20 +223,20 @@ public sealed class AccountSessionBoundary
         if (generationMismatch || configurationMismatch)
         {
             if (exchangeConfiguration is not null && refreshToken is not null)
-                QueueRefreshTokenRevocation(exchangeConfiguration, refreshToken);
+                QueueRefreshTokenRevocation(exchangeConfiguration, refreshToken, identity.AccountKey);
             throw new InvalidOperationException("Sign-in attempt was superseded or invalidated before completion.");
         }
 
         var now = timeProvider.GetUtcNow();
         if (expiresAtUtc <= now)
         {
-            QueueIssuedRefreshTokenRevocation(exchangeConfiguration, refreshToken);
+            QueueIssuedRefreshTokenRevocation(exchangeConfiguration, refreshToken, identity.AccountKey);
             throw new InvalidOperationException("Cannot start an account session with an already expired token.");
         }
 
         if (pendingPrivateCleanup && !TryClearPrivateState())
         {
-            QueueIssuedRefreshTokenRevocation(exchangeConfiguration, refreshToken);
+            QueueIssuedRefreshTokenRevocation(exchangeConfiguration, refreshToken, identity.AccountKey);
             throw new InvalidOperationException("Private account state could not be cleared; sign-in is blocked.");
         }
 
@@ -247,7 +247,7 @@ public sealed class AccountSessionBoundary
             state = new AuthSessionState(AccountSessionStatus.Guest, null, null, GuestDefaultMessage);
             if (!TryClearPrivateState())
             {
-                QueueIssuedRefreshTokenRevocation(exchangeConfiguration, refreshToken);
+                QueueIssuedRefreshTokenRevocation(exchangeConfiguration, refreshToken, identity.AccountKey);
                 NotifySessionChanged();
                 throw new InvalidOperationException("Private account state could not be cleared; sign-in is blocked.");
             }
@@ -320,8 +320,13 @@ public sealed class AccountSessionBoundary
             ExpireIfDue();
             if (expectedGeneration != sessionGeneration)
             {
-                if (refreshed.RefreshToken is { } returnedRefreshToken)
-                    QueueRefreshTokenRevocation(currentConfig, returnedRefreshToken);
+                var refreshTokenToRevoke =
+                    refreshed.RefreshToken ?? (!refreshed.Succeeded ? currentRefreshToken : null);
+                if (refreshTokenToRevoke is { })
+                    QueueRefreshTokenRevocation(
+                        currentConfig,
+                        refreshTokenToRevoke,
+                        current.Identity.AccountKey);
                 return false;
             }
 
@@ -342,7 +347,10 @@ public sealed class AccountSessionBoundary
                 refreshed.ExpiresAtUtc is null ||
                 !string.Equals(refreshed.Identity.AccountKey, current.Identity.AccountKey, StringComparison.Ordinal))
             {
-                RevokeRejectedTokenGrant(currentConfig, refreshed);
+                RevokeRejectedTokenGrant(
+                    currentConfig,
+                    refreshed,
+                    current.Identity.AccountKey);
                 ExpireAfterRefreshFailure();
                 return false;
             }
@@ -370,6 +378,7 @@ public sealed class AccountSessionBoundary
     {
         var revocationConfiguration = configuration;
         var refreshTokenToRevoke = refreshToken;
+        var revocationAccountKey = state.Identity?.AccountKey;
 
         sessionGeneration++;
         signInAttemptGeneration++;
@@ -378,7 +387,10 @@ public sealed class AccountSessionBoundary
         state = new AuthSessionState(AccountSessionStatus.Guest, null, null, SignedOutMessage);
         TryClearPrivateState();
         if (revocationConfiguration is { } && refreshTokenToRevoke is { })
-            QueueRefreshTokenRevocation(revocationConfiguration, refreshTokenToRevoke);
+            QueueRefreshTokenRevocation(
+                revocationConfiguration,
+                refreshTokenToRevoke,
+                revocationAccountKey);
 
         if (transactionStore is not null)
         {
@@ -464,23 +476,31 @@ public sealed class AccountSessionBoundary
 
     public void RevokeRejectedTokenGrant(
         OidcClientConfiguration revocationConfiguration,
-        TokenExchangeResult rejectedExchange)
+        TokenExchangeResult rejectedExchange,
+        string? revocationAccountKey = null)
     {
         ArgumentNullException.ThrowIfNull(revocationConfiguration);
         ArgumentNullException.ThrowIfNull(rejectedExchange);
         if (!rejectedExchange.Succeeded &&
             rejectedExchange.RefreshToken is { } rejectedRefreshToken)
         {
-            QueueRefreshTokenRevocation(revocationConfiguration, rejectedRefreshToken);
+            QueueRefreshTokenRevocation(
+                revocationConfiguration,
+                rejectedRefreshToken,
+                rejectedExchange.RevocationAccountKey ?? revocationAccountKey);
         }
     }
 
     private void QueueIssuedRefreshTokenRevocation(
         OidcClientConfiguration? revocationConfiguration,
-        string? refreshTokenToRevoke)
+        string? refreshTokenToRevoke,
+        string revocationAccountKey)
     {
         if (revocationConfiguration is not null && refreshTokenToRevoke is not null)
-            QueueRefreshTokenRevocation(revocationConfiguration, refreshTokenToRevoke);
+            QueueRefreshTokenRevocation(
+                revocationConfiguration,
+                refreshTokenToRevoke,
+                revocationAccountKey);
     }
 
     private void FinishPendingCodeExchange(TaskCompletionSource completion)
@@ -507,14 +527,16 @@ public sealed class AccountSessionBoundary
 
     private void QueueRefreshTokenRevocation(
         OidcClientConfiguration revocationConfiguration,
-        string refreshTokenToRevoke)
+        string refreshTokenToRevoke,
+        string? revocationAccountKey = null)
     {
         if (tokenClient is null || string.IsNullOrWhiteSpace(refreshTokenToRevoke))
             return;
 
         var revocation = RevokeRefreshTokenWhenSafeAsync(
             revocationConfiguration,
-            refreshTokenToRevoke);
+            refreshTokenToRevoke,
+            revocationAccountKey);
         lock (revocationSync)
         {
             signOutRevocationTasks.Add(revocation);
@@ -523,7 +545,8 @@ public sealed class AccountSessionBoundary
 
     private async Task RevokeRefreshTokenWhenSafeAsync(
         OidcClientConfiguration revocationConfiguration,
-        string refreshTokenToRevoke)
+        string refreshTokenToRevoke,
+        string? revocationAccountKey)
     {
         while (true)
         {
@@ -540,9 +563,16 @@ public sealed class AccountSessionBoundary
         }
 
         await refreshGate.WaitAsync();
-        var replacementSessionExists = state.Status == AccountSessionStatus.Authenticated;
+        var replacementSessionSharesGrant =
+            state.Status == AccountSessionStatus.Authenticated &&
+            Equals(configuration, revocationConfiguration) &&
+            (revocationAccountKey is null ||
+             string.Equals(
+                 state.Identity?.AccountKey,
+                 revocationAccountKey,
+                 StringComparison.Ordinal));
         refreshGate.Release();
-        if (replacementSessionExists)
+        if (replacementSessionSharesGrant)
             return;
 
         await tokenClient!.RevokeRefreshTokenAsync(revocationConfiguration, refreshTokenToRevoke);
@@ -606,10 +636,18 @@ public sealed class AccountSessionBoundary
 
     private void ExpireAfterRefreshFailure()
     {
+        var revocationConfiguration = configuration;
+        var refreshTokenToRevoke = refreshToken;
+        var revocationAccountKey = state.Identity?.AccountKey;
         sessionGeneration++;
         StopSessionTimers();
         state = new AuthSessionState(AccountSessionStatus.Expired, null, null, ExpiredMessage);
         TryClearPrivateState();
+        if (revocationConfiguration is { } && refreshTokenToRevoke is { })
+            QueueRefreshTokenRevocation(
+                revocationConfiguration,
+                refreshTokenToRevoke,
+                revocationAccountKey);
         NotifySessionChanged();
     }
 
@@ -619,10 +657,18 @@ public sealed class AccountSessionBoundary
             state.IsAuthenticatedAt(timeProvider.GetUtcNow()))
             return;
 
+        var revocationConfiguration = configuration;
+        var refreshTokenToRevoke = refreshToken;
+        var revocationAccountKey = state.Identity?.AccountKey;
         sessionGeneration++;
         StopSessionTimers();
         state = new AuthSessionState(AccountSessionStatus.Expired, null, null, ExpiredMessage);
         TryClearPrivateState();
+        if (revocationConfiguration is { } && refreshTokenToRevoke is { })
+            QueueRefreshTokenRevocation(
+                revocationConfiguration,
+                refreshTokenToRevoke,
+                revocationAccountKey);
         NotifySessionChanged();
     }
 

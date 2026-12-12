@@ -304,6 +304,57 @@ public sealed class OidcTokenClientRefreshRotationTests
     }
 
     [TestMethod]
+    [DataRow("refresh-failure")]
+    [DataRow("suspension")]
+    public async Task SessionExpiryRevokesStillValidRefreshGrant(string trigger)
+    {
+        var configuration = CreateRefreshConfiguration();
+        var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+        var revocationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? revocationForm = null;
+        var clock = new MutableTimeProvider(Now);
+        var client = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (request, cancellationToken) =>
+            {
+                if (request.RequestUri!.AbsolutePath.EndsWith(
+                    "/oauth/revoke",
+                    StringComparison.Ordinal))
+                {
+                    revocationForm = await request.Content!.ReadAsStringAsync(cancellationToken);
+                    revocationStarted.TrySetResult();
+                    return CreateEmptyResponse(HttpStatusCode.OK);
+                }
+
+                throw new HttpRequestException("refresh endpoint unavailable");
+            })),
+            clock);
+        var boundary = new AccountSessionBoundary(
+            configuration,
+            clock,
+            tokenClient: client);
+        boundary.CompleteSignIn(
+            identity,
+            Now.AddMinutes(10),
+            accessToken: "access-token",
+            refreshToken: "refresh-token");
+
+        if (trigger == "refresh-failure")
+        {
+            TestChecks.IsFalse(await boundary.RefreshSessionAsync());
+        }
+        else
+        {
+            clock.Advance(TimeSpan.FromMinutes(11));
+            TestChecks.AreEqual(AccountSessionStatus.Expired, boundary.GetSession().Status);
+        }
+
+        await revocationStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        TestChecks.Contains("token=refresh-token", revocationForm!);
+        TestChecks.AreEqual(AccountSessionStatus.Expired, boundary.GetSession().Status);
+        TestChecks.IsNull(boundary.GetAccessToken());
+    }
+
+    [TestMethod]
     public async Task RefreshTokenAsync_ProviderEchoesSubmittedRefreshToken_ReturnsFailure()
     {
         const string refreshToken = "refresh-token-to-rotate";
@@ -599,8 +650,10 @@ public sealed class OidcTokenClientRefreshRotationTests
 
         TestChecks.AreEqual("invalid_token_type", exchangeResult.ErrorCode);
         TestChecks.AreEqual("initial-refresh-token", exchangeResult.RefreshToken);
+        TestChecks.AreEqual(identity.AccountKey, exchangeResult.RevocationAccountKey);
         TestChecks.AreEqual("invalid_token_type", refreshResult.ErrorCode);
         TestChecks.AreEqual("rotated-refresh-token", refreshResult.RefreshToken);
+        TestChecks.AreEqual(identity.AccountKey, refreshResult.RevocationAccountKey);
         TestChecks.AreEqual("missing_tokens", partialResult.ErrorCode);
         TestChecks.AreEqual("orphaned-refresh-token", partialResult.RefreshToken);
         TestChecks.AreEqual("invalid_response", unchangedResult.ErrorCode);
@@ -695,6 +748,13 @@ public sealed class OidcTokenClientRefreshRotationTests
     private sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    private sealed class MutableTimeProvider(DateTimeOffset now) : TimeProvider
+    {
+        private DateTimeOffset current = now;
+        public override DateTimeOffset GetUtcNow() => current;
+        public void Advance(TimeSpan duration) => current += duration;
     }
 
     private sealed class StubHandler(
