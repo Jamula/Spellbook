@@ -86,9 +86,14 @@ non-overlapping pilot before any merge.
 To run the wiring checks locally, point `SOFTWAREFACTORY_DIR` at a checkout of
 the pinned factory revision and run
 `node --test tests/softwarefactory-wiring.test.mjs`. Without that checkout the
-local configuration checks run, but the upstream parser check is skipped.
-The suite materializes file-based variants for `mode: "disabled"`, a true
-policy `killSwitch`, an active configuration, and each reusable caller's
-`enabled` input disabled independently, then runs the full wiring suite against
-each variant. Every run selects its configuration from those files, so the same
-checks validate production and stop paths without a scenario-only override.
+local configuration checks run, but the upstream parser and exact-pinned
+caller stop checks are skipped. With the pinned checkout, the suite executes
+the reusable callers' embedded Node evaluators with mocked repository
+metadata. It verifies disabled receipts for each caller stop, policy-wide
+disablement, and `FACTORY_KILL_SWITCH`, including peer caller isolation and no
+live mutation or external export. The suite also materializes file-based
+variants for `mode: "disabled"`, a true policy `killSwitch`, an active
+configuration, and each reusable caller's `enabled` input disabled
+independently, then runs the full wiring suite against each variant. Every run
+selects its configuration from those files, so the same checks validate
+production and stop paths without a scenario-only override.

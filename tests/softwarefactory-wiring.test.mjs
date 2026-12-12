@@ -116,6 +116,7 @@ const yamlMappingLine = line => {
 
 const yamlMappingEntries = (body, key, indent) => body.split('\n')
   .map((line, lineIndex) => {
+    if (line.trim() === '' || line.search(/\S/) !== indent) return null;
     const entry = yamlMappingLine(line);
     return entry === null ? null : {...entry, lineIndex};
   })
@@ -249,29 +250,32 @@ const stepFieldIndent = step => {
   return itemIndent + 2;
 };
 
-const yamlBlockKey = key => `(?:"${key}"|'${key}'|${key})`;
+const normalizeStepMappingBody = step => {
+  const lines = step.body.split('\n');
+  const firstItemIndex = lines.findIndex(line => /^([ ]*)-[ \t]+/.test(line));
+  assert.notEqual(firstItemIndex, -1, 'Step body must start with a sequence item');
+  const itemIndent = lines[firstItemIndex].match(/^([ ]*)-[ \t]+/)?.[1].length;
+  assert.ok(itemIndent !== undefined, 'Step body must start with a sequence item');
+  lines[firstItemIndex] = lines[firstItemIndex].replace(
+    new RegExp(`^ {${itemIndent}}-[ \\t]+`),
+    ' '.repeat(itemIndent + 2)
+  );
+  return lines.join('\n');
+};
 
 const isCheckoutStep = step => {
   const itemIndent = step.match(/^([ ]*)-[ \t]+/)?.[1].length;
   if (itemIndent === undefined) return false;
-  const firstItemUses = new RegExp(
-    `^ {${itemIndent}}-[ \\t]+${yamlBlockKey('uses')}[ \\t]*:`,
-    'm'
-  ).test(step);
-  const subsequentIndents = step.split('\n').slice(1)
+  const normalizedBody = normalizeStepMappingBody({body: step});
+  const fieldIndents = [...new Set(normalizedBody.split('\n')
     .filter(line => line.trim() !== '' && !/^[ \t]*#/.test(line))
     .map(line => line.search(/\S/))
-    .filter(indent => indent > itemIndent);
-  const fieldIndent = firstItemUses
-    ? itemIndent + 2
-    : Math.min(...subsequentIndents);
-  if (!Number.isFinite(fieldIndent)) return false;
-  const reference = protectedScalarValue(
-    step,
-    'uses',
-    fieldIndent,
-    'Step'
+    .filter(indent => indent > itemIndent))];
+  const fieldIndent = fieldIndents.find(indent =>
+    yamlMappingEntries(normalizedBody, 'uses', indent).length > 0
   );
+  if (fieldIndent === undefined) return false;
+  const reference = inlineMappingScalar(normalizedBody, 'uses', fieldIndent, 'Step');
   if (reference === null) return false;
   assert.match(
     reference,
@@ -290,13 +294,17 @@ const usesReference = (body, indent) => {
 
 const indentedBlock = (body, key, indent, allowScalarIndicator = false) => {
   const lines = body.split('\n');
-  const keySuffix = allowScalarIndicator
-    ? '[ \\t]+[|>][^\\n]*'
-    : '[ \\t]*(?:#.*)?';
-  const keyPattern = new RegExp(`^ {${indent}}${yamlBlockKey(key)}[ \\t]*:${keySuffix}$`);
-  const start = lines.findIndex(line => keyPattern.test(line));
-  if (start < 0) return null;
-  let end = start + 1;
+  const entries = yamlMappingEntries(body, key, indent);
+  assert.ok(entries.length <= 1, `${key} must not be duplicated at indentation ${indent}`);
+  if (entries.length === 0) return null;
+  const entry = entries[0];
+  const value = stripInlineYamlComment(entry.value).trim();
+  if (allowScalarIndicator) {
+    if (!/^[|>]/.test(value)) return null;
+  } else if (value !== '') {
+    return null;
+  }
+  let end = entry.lineIndex + 1;
   while (end < lines.length) {
     const line = lines[end];
     if (line.trim() === '' || line.search(/\S/) > indent) {
@@ -305,15 +313,13 @@ const indentedBlock = (body, key, indent, allowScalarIndicator = false) => {
     }
     break;
   }
-  return lines.slice(start + 1, end).join('\n');
+  return lines.slice(entry.lineIndex + 1, end).join('\n');
 };
 
 const protectedBlockValue = (body, key, indent, label) => {
-  const fieldPresent = new RegExp(
-    `^ {${indent}}${yamlBlockKey(key)}[ \\t]*:`,
-    'm'
-  ).test(body);
-  if (!fieldPresent) return null;
+  const entries = yamlMappingEntries(body, key, indent);
+  assert.ok(entries.length <= 1, `${label} ${key} must not be duplicated`);
+  if (entries.length === 0) return null;
   const block = indentedBlock(body, key, indent);
   assert.notEqual(
     block,
@@ -326,6 +332,15 @@ const protectedBlockValue = (body, key, indent, label) => {
     `${label} ${key} must contain a supported block mapping`
   );
   return block;
+};
+
+const directChildIndent = (body, parentIndent, label) => {
+  const indents = body.split('\n')
+    .filter(line => line.trim() !== '' && !/^[ \t]*#/.test(line))
+    .map(line => line.search(/\S/))
+    .filter(indent => indent > parentIndent);
+  assert.ok(indents.length > 0, `${label} must contain a supported child mapping`);
+  return Math.min(...indents);
 };
 
 const assertCheckoutCredentialsDisabled = (step, path) => {
@@ -385,6 +400,153 @@ const jobNeeds = job => {
   return needs;
 };
 
+const replaceInlineMappingScalar = (
+  body,
+  key,
+  indent,
+  value,
+  label,
+  appendedComment = null
+) => {
+  const entries = yamlMappingEntries(body, key, indent);
+  assert.equal(entries.length, 1, `${label} must contain exactly one ${key} field`);
+  const lines = body.split('\n');
+  const line = lines[entries[0].lineIndex];
+  let quote = null;
+  let escaped = false;
+  let separator = -1;
+  for (let index = 0; index < line.length; index += 1) {
+    const character = line[index];
+    if (quote === '"') {
+      if (escaped) escaped = false;
+      else if (character === '\\') escaped = true;
+      else if (character === '"') quote = null;
+    } else if (quote === "'") {
+      if (character === "'" && line[index + 1] === "'") index += 1;
+      else if (character === "'") quote = null;
+    } else if (character === '"' || character === "'") {
+      quote = character;
+    } else if (character === ':') {
+      separator = index;
+      break;
+    }
+  }
+  assert.notEqual(separator, -1, `${label} ${key} must contain a mapping separator`);
+  const tail = line.slice(separator + 1);
+  const leadingSpace = tail.match(/^[ \t]*/)?.[0].length ?? 0;
+  const valueStart = separator + 1 + leadingSpace;
+  const valueText = line.slice(valueStart);
+  const uncommented = stripInlineYamlComment(valueText);
+  let suffix = valueText.slice(uncommented.length);
+  if (appendedComment !== null && !suffix.includes('#')) {
+    suffix = `${suffix} # ${appendedComment}`;
+  }
+  lines[entries[0].lineIndex] = `${line.slice(0, valueStart)}${value}${suffix}`;
+  return lines.join('\n');
+};
+
+const assertUnconditionalWorkflowTrigger = (workflow, path, trigger, allowedTypes = null) => {
+  const onEntries = yamlMappingEntries(workflow, 'on', 0);
+  assert.equal(onEntries.length, 1, `${path} must declare exactly one on mapping`);
+  const entries = yamlMappingEntries(workflow, trigger, 2)
+    .filter(entry => entry.lineIndex > onEntries[0].lineIndex);
+  assert.equal(entries.length, 1, `${path} must trigger on unfiltered ${trigger}`);
+  const block = indentedBlock(workflow, trigger, 2);
+  assert.notEqual(block, null, `${path} ${trigger} must use a block trigger`);
+  if (allowedTypes === null) {
+    assert.equal(
+      block.trim(),
+      '',
+      `${path} ${trigger} trigger must not use filters`
+    );
+    return;
+  }
+  const childIndent = directChildIndent(block, 2, `${path} ${trigger}`);
+  const childEntries = block.split('\n')
+    .filter(line => line.trim() !== '' && line.search(/\S/) === childIndent)
+    .map(yamlMappingLine)
+    .filter(entry => entry !== null);
+  assert.deepEqual(
+    childEntries.map(entry => entry.key),
+    ['types'],
+    `${path} ${trigger} can only restrict supported activity types`
+  );
+  const typeEntries = yamlMappingEntries(block, 'types', childIndent);
+  assert.equal(
+    typeEntries.length,
+    1,
+    `${path} ${trigger} types must use one inline sequence`
+  );
+  const types = stripInlineYamlComment(typeEntries[0].value).trim();
+  assert.equal(
+    types,
+    allowedTypes,
+    `${path} ${trigger} must preserve all required activity types`
+  );
+};
+
+const assertRequiredJobIsSingleCheck = job => {
+  assert.equal(
+    yamlMappingEntries(job.body, 'strategy', 4).length,
+    0,
+    `Required job "${job.id}" cannot use a matrix strategy`
+  );
+};
+
+const proposedTreeRef = '${{ github.event.pull_request.head.sha || github.sha }}';
+
+const assertConsumerCheckoutTargetsProposal = (job, label, expectedRef = proposedTreeRef) => {
+  const consumerCheckouts = workflowSteps(job).filter(step => {
+    if (!isCheckoutStep(step.body)) return false;
+    const inputs = indentedBlock(step.body, 'with', stepFieldIndent(step));
+    assert.ok(inputs, `${label} checkout must define explicit with inputs`);
+    const repository = scalarValue(
+      inputs,
+      'repository',
+      stepFieldIndent(step) + 2
+    );
+    return repository === null || repository === 'Jamula/Spellbook';
+  });
+  assert.equal(
+    consumerCheckouts.length,
+    1,
+    `${label} must check out exactly one consumer tree`
+  );
+  const inputs = indentedBlock(
+    consumerCheckouts[0].body,
+    'with',
+    stepFieldIndent(consumerCheckouts[0])
+  );
+  assert.equal(
+    protectedScalarValue(
+      inputs,
+      'ref',
+      stepFieldIndent(consumerCheckouts[0]) + 2,
+      `${label} consumer checkout`
+    ),
+    expectedRef,
+    `${label} consumer checkout must target the expected commit`
+  );
+};
+
+const assertStepCommitBinding = (job, stepName, label) => {
+  const steps = workflowSteps(job).filter(step => step.name === stepName);
+  assert.equal(steps.length, 1, `${label} is missing ${stepName}`);
+  const step = steps[0];
+  const environment = indentedBlock(step.body, 'env', stepFieldIndent(step));
+  assert.ok(environment, `${label} ${stepName} must define an environment binding`);
+  assert.equal(
+    protectedScalarValue(
+      environment,
+      'COMMIT',
+      stepFieldIndent(step) + 2,
+      `${label} ${stepName}`
+    ),
+    proposedTreeRef,
+    `${label} ${stepName} must bind COMMIT to the proposed head`
+  );
+};
+
 const reusableCallerJob = (text, workflow) => {
   const expected = `Jamula/SoftwareFactory/.github/workflows/${workflow}@`.toLowerCase();
   const matches = workflowJobs(text).filter(job =>
@@ -414,14 +576,17 @@ configuration.active = configuration.policyActive &&
 
 const stepRun = step => {
   const fieldIndent = stepFieldIndent(step);
-  const inlineMatch = step.body.match(
-    new RegExp(`^ {${fieldIndent}}run:[ \\t]+(?![|>])(.+?)[ \\t]*$`, 'm')
+  const normalizedBody = normalizeStepMappingBody(step);
+  const runEntries = yamlMappingEntries(normalizedBody, 'run', fieldIndent);
+  assert.equal(
+    runEntries.length,
+    1,
+    `Step "${step.name}" must define exactly one run scalar`
   );
-  if (inlineMatch) {
-    const followingLines = step.body
-      .slice(inlineMatch.index + inlineMatch[0].length)
-      .split('\n')
-      .slice(1);
+  const runEntry = runEntries[0];
+  const rawValue = stripInlineYamlComment(runEntry.value).trim();
+  if (!/^[|>]/.test(rawValue)) {
+    const followingLines = normalizedBody.split('\n').slice(runEntry.lineIndex + 1);
     for (const line of followingLines) {
       if (line.trim() === '' || /^[ \t]*#/.test(line)) continue;
       if (line.search(/\S/) <= fieldIndent) break;
@@ -429,22 +594,18 @@ const stepRun = step => {
         `Step "${step.name}" cannot use unsupported inline run scalar continuations`
       );
     }
-    const inline = inlineMatch[1];
-    const quoted = inline.match(/^(['"])(.*)\1$/);
-    return quoted?.[2] ?? inline;
+    const inline = inlineYamlScalar(rawValue);
+    assert.notEqual(inline, null, `Step "${step.name}" must use a supported inline run scalar`);
+    return inline;
   }
 
-  const headerMatch = step.body.match(
-    new RegExp(`^ {${fieldIndent}}run:[ \\t]+([|>])[^\\n]*$`, 'm')
-  );
-  const header = headerMatch?.[1];
-  assert.ok(['|', '>'].includes(header), `Step "${step.name}" must define a supported run scalar`);
+  const header = rawValue[0];
   assert.doesNotMatch(
-    headerMatch[0],
+    rawValue,
     /[|>][ \t]*[1-9]/,
     `Step "${step.name}" cannot use an explicit YAML indentation indicator`
   );
-  const block = indentedBlock(step.body, 'run', fieldIndent, true);
+  const block = indentedBlock(normalizedBody, 'run', fieldIndent, true);
   assert.ok(block !== null, `Step "${step.name}" must define a run command`);
   const blockLines = block.split('\n');
   const contentIndents = blockLines
@@ -830,10 +991,11 @@ const assertPermissionFlowReadOnly = (flow, path) => {
 
 const assertNoWritePermissions = (workflow, path) => {
   const lines = workflow.split('\n');
-  for (let index = 0; index < lines.length; index += 1) {
-    const header = yamlMappingLine(lines[index].replace(/\r$/, ''));
-    if (!header || header.key !== 'permissions') continue;
-
+  const headers = [0, 4].flatMap(indent =>
+    yamlMappingEntries(workflow, 'permissions', indent)
+  ).sort((left, right) => left.lineIndex - right.lineIndex);
+  for (const header of headers) {
+    const index = header.lineIndex;
     const indent = header.indent;
     const value = header.value.trim();
     if (value.startsWith('{')) {
@@ -856,7 +1018,6 @@ const assertNoWritePermissions = (workflow, path) => {
         `${path} must not grant permissions through an unsupported flow mapping`
       );
       assertPermissionFlowReadOnly(flow.slice(0, end + 1), path);
-      index = endLine;
       continue;
     }
 
@@ -923,27 +1084,43 @@ const effectiveStepShell = (workflow, job, step) => {
     `Job "${job.id}" step "${step.name ?? 'unnamed'}"`
   );
   const jobDefaults = protectedBlockValue(job.body, 'defaults', 4, `Job "${job.id}"`);
+  const jobRunIndent = jobDefaults === null
+    ? null
+    : directChildIndent(jobDefaults, 4, `Job "${job.id}" defaults`);
   const jobRun = jobDefaults === null
     ? null
-    : protectedBlockValue(jobDefaults, 'run', 6, `Job "${job.id}" defaults`);
+    : protectedBlockValue(jobDefaults, 'run', jobRunIndent, `Job "${job.id}" defaults`);
   const jobShell = jobRun === null
     ? null
-    : protectedScalarValue(jobRun, 'shell', 8, `Job "${job.id}" defaults.run`);
+    : protectedScalarValue(
+        jobRun,
+        'shell',
+        directChildIndent(jobRun, jobRunIndent, `Job "${job.id}" defaults.run`),
+        `Job "${job.id}" defaults.run`
+      );
   const workflowDefaults = protectedBlockValue(
     workflow,
     'defaults',
     0,
     'Workflow'
   );
+  const workflowRunIndent = workflowDefaults === null
+    ? null
+    : directChildIndent(workflowDefaults, 0, 'Workflow defaults');
   const workflowRun = workflowDefaults === null
     ? null
-    : protectedBlockValue(workflowDefaults, 'run', 2, 'Workflow defaults');
+    : protectedBlockValue(
+        workflowDefaults,
+        'run',
+        workflowRunIndent,
+        'Workflow defaults'
+      );
   const workflowShell = workflowRun === null
     ? null
     : protectedScalarValue(
         workflowRun,
         'shell',
-        4,
+        directChildIndent(workflowRun, workflowRunIndent, 'Workflow defaults.run'),
         'Workflow defaults.run'
       );
   return stepShell ?? jobShell ?? workflowShell;
@@ -991,7 +1168,7 @@ test('workflow parsing feeds unnamed checkout steps to the credential guard', ()
 });
 
 test('checkout safety recognizes equivalent block keys and rejects flow steps', () => {
-  for (const usesKey of ['"uses" ', "'uses' ", 'uses ']) {
+  for (const usesKey of ['"uses" ', '"\\u0075ses" ', "'uses' ", 'uses ']) {
     const job = {
       id: 'validate',
       body: `    steps:
@@ -1223,6 +1400,14 @@ test('job headers with inline comments remain subject to checkout safety', () =>
 });
 
 test('read-only permission guard rejects quoted job-level writes', () => {
+  assert.doesNotThrow(() => assertNoWritePermissions(`permissions:
+  contents: read
+jobs:
+  build:
+    steps:
+      - run: |
+          echo "ok: done"
+`, 'fixture.yml'));
   for (const fixture of [
     'permissions:\n  contents: read\n',
     '"permissions" : read-all\n',
@@ -1272,6 +1457,42 @@ test('read-only permission guard rejects quoted job-level writes', () => {
       /must not grant/
     );
   }
+});
+
+test('inline mapping replacement decodes keys and retains comments', () => {
+  const quoted = `with:
+  "enabled" : true # keep this
+`;
+  assert.equal(
+    replaceInlineMappingScalar(
+      quoted,
+      'enabled',
+      2,
+      'false',
+      'caller fixture',
+      'replacement'
+    ),
+    `with:
+  "enabled" : false # keep this
+`
+  );
+
+  const spaced = `with:
+  enabled : true
+`;
+  assert.equal(
+    replaceInlineMappingScalar(
+      spaced,
+      'enabled',
+      2,
+      'false',
+      'caller fixture',
+      'emergency stop'
+    ),
+    `with:
+  enabled : false # emergency stop
+`
+  );
 });
 
 test('blocking shell assertions reject commands that mask failures', () => {
@@ -1464,6 +1685,28 @@ exit "$status"`;
 });
 
 test('step run extraction preserves blank lines and rejects folded scalars', () => {
+  const inlineFirst = {
+    name: 'Inline first',
+    body: `      - run: node --test tests/media-video.test.mjs
+        name: Inline first
+`
+  };
+  assert.equal(
+    stepRun(inlineFirst),
+    'node --test tests/media-video.test.mjs'
+  );
+
+  const escapedInlineFirst = {
+    name: 'Escaped inline first',
+    body: `      - "r\\u0075n": node --test tests/storage.test.mjs
+        name: Escaped inline first
+`
+  };
+  assert.equal(
+    stepRun(escapedInlineFirst),
+    'node --test tests/storage.test.mjs'
+  );
+
   const literal = {
     name: 'Literal',
     body: `      - name: Literal
@@ -1578,6 +1821,24 @@ jobs:
   assert.equal(
     effectiveStepShell(jobShell, jobWithShell, jobStep),
     'bash -eo pipefail {0}'
+  );
+
+  const flexibleEscapedDefaults = `jobs:
+  build:
+    "def\\u0061ults" :
+        "r\\u0075n" :
+            "shell" : bash -e {0}
+    steps:
+      - run: dotnet build
+`;
+  const [jobWithFlexibleShell] = workflowJobs(flexibleEscapedDefaults);
+  assert.equal(
+    effectiveStepShell(
+      flexibleEscapedDefaults,
+      jobWithFlexibleShell,
+      workflowSteps(jobWithFlexibleShell)[0]
+    ),
+    'bash -e {0}'
   );
 
   const stepShell = `jobs:
@@ -1879,37 +2140,8 @@ test('synthetic shadow replay remains a separately pinned read-only caller', () 
 test('consumer workflow gates remain non-weakening', () => {
   const build = read('.github/workflows/build.yml');
   const jobs = workflowJobs(build);
-  const buildLines = build.split('\n');
-  const onHeader = buildLines.findIndex(line => /^on:[ \t]*(?:#.*)?$/.test(line));
-  assert.notEqual(onHeader, -1, 'build.yml must define workflow triggers');
   for (const trigger of ['pull_request', 'merge_group']) {
-    const triggerEntries = buildLines
-      .map((line, lineIndex) => {
-        const entry = yamlMappingLine(line);
-        return entry === null ? null : {...entry, lineIndex};
-      })
-      .filter(entry =>
-        entry !== null &&
-        entry.indent === 2 &&
-        entry.key === trigger &&
-        entry.lineIndex > onHeader
-      );
-    assert.equal(
-      triggerEntries.length,
-      1,
-      `build.yml must trigger on unfiltered ${trigger}`
-    );
-    assert.equal(
-      stripInlineYamlComment(triggerEntries[0].value).trim(),
-      '',
-      `build.yml ${trigger} trigger must not use filters`
-    );
-    for (let index = triggerEntries[0].lineIndex + 1; index < buildLines.length; index += 1) {
-      const line = buildLines[index];
-      if (line.trim() === '' || /^[ \t]*#/.test(line)) continue;
-      if (line.search(/\S/) <= 2) break;
-      assert.fail(`build.yml ${trigger} trigger cannot contain restrictive configuration`);
-    }
+    assertUnconditionalWorkflowTrigger(build, 'build.yml', trigger);
   }
   const requiredJobChecks = new Map([
     ['build', 'build'],
@@ -1923,6 +2155,8 @@ test('consumer workflow gates remain non-weakening', () => {
     const job = jobs.find(candidate => candidate.id === jobId);
     assert.ok(job, `build.yml is missing required job: ${jobId}`);
     assert.equal(job.name, check, `${jobId} must emit required check: ${check}`);
+    assertRequiredJobIsSingleCheck(job);
+    assertConsumerCheckoutTargetsProposal(job, `${jobId} job`);
   }
 
   const protectedCondition = "github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'";
@@ -2069,10 +2303,32 @@ test('consumer workflow gates remain non-weakening', () => {
       }
     }
   }
+  assertStepCommitBinding(
+    jobs.find(job => job.id === 'build'),
+    'Package exact build with integrity metadata',
+    'build job'
+  );
+  assertStepCommitBinding(
+    jobs.find(job => job.id === 'webkit-smoke'),
+    'Verify and extract build',
+    'webkit-smoke job'
+  );
+  assertStepCommitBinding(
+    jobs.find(job => job.id === 'ios-safari-compat'),
+    'Verify and extract build',
+    'ios-safari-compat job'
+  );
+  assertStepCommitBinding(
+    jobs.find(job => job.id === 'release-readiness'),
+    'Verify packaged release integrity and Pages Functions bundle',
+    'release-readiness job'
+  );
 
   const coverageJob = jobs.find(job => job.id === 'coverage');
   assert.ok(coverageJob, 'Missing coverage job');
   assert.equal(coverageJob.name, 'Test coverage');
+  assertRequiredJobIsSingleCheck(coverageJob);
+  assertConsumerCheckoutTargetsProposal(coverageJob, 'coverage job');
   assert.deepEqual(jobNeeds(coverageJob), [], 'Test coverage must not depend on a skippable job');
   assert.equal(
     protectedScalarValue(coverageJob.body, 'if', 4, 'Test coverage job'),
@@ -2178,12 +2434,26 @@ test('consumer workflow gates remain non-weakening', () => {
 test('required policy validation is emitted by automode and gates evaluation', () => {
   const automodePath = workflowPaths['reusable-automode-enqueue.yml'];
   const automode = read(automodePath);
+  assertUnconditionalWorkflowTrigger(
+    automode,
+    automodePath,
+    'pull_request',
+    '[opened, reopened, synchronize, ready_for_review]'
+  );
+  assertUnconditionalWorkflowTrigger(automode, automodePath, 'merge_group');
   const jobs = workflowJobs(automode);
   const requiredCheck = policy.checks.find(check => check.name === 'validate-policy');
   assert.ok(requiredCheck, 'Missing required validate-policy check');
 
   const validatePolicy = jobs.find(job => job.id === 'validate-policy');
   assert.ok(validatePolicy, `${automodePath} is missing the validate-policy job`);
+  assertRequiredJobIsSingleCheck(validatePolicy);
+  assert.deepEqual(
+    jobNeeds(validatePolicy),
+    [],
+    'validate-policy cannot depend on a skippable prerequisite'
+  );
+  assertConsumerCheckoutTargetsProposal(validatePolicy, 'validate-policy job', '${{ github.sha }}');
   assert.equal(
     validatePolicy.name,
     requiredCheck.name,
@@ -2449,6 +2719,192 @@ test('the pinned factory validator accepts the proposed policy', {
   );
 });
 
+test('the exact-pinned callers emit deterministic disabled receipts', {
+  skip: process.env.SOFTWAREFACTORY_WIRING_FIXTURE_CHILD === '1'
+    ? 'Exact-pinned caller execution is covered by the parent suite'
+    : (!process.env.SOFTWAREFACTORY_DIR && 'Set SOFTWAREFACTORY_DIR to the pinned factory checkout')
+}, () => {
+  const factoryDir = process.env.SOFTWAREFACTORY_DIR;
+  const factorySha = execFileSync(
+    'git',
+    ['-C', factoryDir, 'rev-parse', 'HEAD'],
+    {encoding: 'utf8'}
+  ).trim();
+  const automode = read(workflowPaths['reusable-automode-enqueue.yml']);
+  const factoryPin = jobWithValue(
+    reusableCallerJob(automode, 'reusable-automode-enqueue.yml'),
+    'factory_ref'
+  );
+  assert.equal(factorySha, factoryPin, 'Pinned factory checkout must match every caller');
+
+  const callers = [
+    {
+      workflow: 'reusable-automode-enqueue.yml',
+      step: 'Evaluate caller policy and open pull requests in read-only shadow mode',
+      receipt: 'automode-shadow-receipt.json',
+      output: 'status=DISABLED_BY_POLICY\nactive=false\nshadow_eligible_count=0'
+    },
+    {
+      workflow: 'reusable-board-pages.yml',
+      step: 'Validate caller policy and build repository-scoped Live Board bundle',
+      receipt: 'board-status-receipt.json',
+      output: 'status=DISABLED_BY_POLICY\nbundle_ready=false\ntarget_repo=Jamula/Spellbook'
+    },
+    {
+      workflow: 'reusable-kpi-telemetry.yml',
+      step: 'Compute sanitized per-repo KPI scorecard and stage-latency receipt',
+      receipt: 'kpi-telemetry-receipt.json',
+      output: 'status=DISABLED_BY_POLICY\nmerged_pr_count=0'
+    }
+  ];
+  const scenarios = [
+    {
+      name: 'caller-disabled',
+      callerEnabled: false,
+      mode: 'shadow',
+      killSwitch: false
+    },
+    {
+      name: 'policy-disabled',
+      callerEnabled: true,
+      mode: 'disabled',
+      killSwitch: false
+    },
+    {
+      name: 'kill-switch',
+      callerEnabled: true,
+      mode: 'shadow',
+      killSwitch: true
+    }
+  ];
+  const factoryUrl = pathToFileURL(factoryDir).href.replace(/\/$/, '');
+  const mockGh = `const execFileSync = (_command, args) => {
+  const repositoryId = Number(process.env.REPO_ID);
+  const defaultBranchOid = process.env.MOCK_DEFAULT_BRANCH_OID;
+  if (args[1] === 'graphql') {
+    return JSON.stringify({
+      data: {
+        repository: {
+          databaseId: repositoryId,
+          defaultBranchRef: {
+            name: 'main',
+            target: {
+              oid: defaultBranchOid,
+              statusCheckRollup: {state: 'SUCCESS'}
+            }
+          }
+        }
+      }
+    });
+  }
+  if (String(args[1] ?? '').includes('/contents/.github/softwarefactory-policy.json')) {
+    return JSON.stringify({
+      type: 'file',
+      encoding: 'base64',
+      content: Buffer.from(process.env.MOCK_POLICY_JSON, 'utf8').toString('base64')
+    });
+  }
+  throw new Error(\`MOCK_PROVIDER_BOUNDARY_REACHED: \${args.join(' ')}\`);
+};`;
+
+  for (const caller of callers) {
+    const callerWorkflow = readFileSync(
+      join(factoryDir, '.github/workflows', caller.workflow),
+      'utf8'
+    ).replace(/\r\n/g, '\n');
+    const step = workflowJobs(callerWorkflow)
+      .flatMap(job => workflowSteps(job))
+      .find(candidate => candidate.name === caller.step);
+    assert.ok(step, `${caller.workflow} is missing its stop-path evaluator`);
+    const run = stepRun(step);
+    const moduleStart = "node --input-type=module <<'EOF'\n";
+    const start = run.indexOf(moduleStart);
+    const end = run.indexOf('\nEOF', start + moduleStart.length);
+    assert.ok(start >= 0 && end > start, `${caller.workflow} must embed a Node evaluator`);
+    const moduleSource = run.slice(start + moduleStart.length, end)
+      .replace(
+        "import {execFileSync} from 'node:child_process';",
+        mockGh
+      )
+      .replaceAll("'./softwarefactory/", `'${factoryUrl}/`)
+      .replaceAll('"./softwarefactory/', `"${factoryUrl}/`);
+
+    for (const scenario of scenarios) {
+      const fixtureRoot = mkdtempSync(join(root, '.softwarefactory-caller-'));
+      try {
+        const receiptDir = join(fixtureRoot, 'receipts');
+        const bundleDir = join(fixtureRoot, 'bundle');
+        mkdirSync(receiptDir, {recursive: true});
+        mkdirSync(bundleDir, {recursive: true});
+        const outputPath = join(fixtureRoot, 'github-output.txt');
+        const modulePath = join(fixtureRoot, `${caller.workflow}.mjs`);
+        writeFileSync(modulePath, `${moduleSource}\n`);
+        const variantPolicy = {
+          ...policy,
+          mode: scenario.mode,
+          killSwitch: scenario.killSwitch
+        };
+        const child = spawnSync(process.execPath, [modulePath], {
+          cwd: fixtureRoot,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            REPO_SLUG: 'Jamula/Spellbook',
+            REPO_ID: String(policy.repositoryId),
+            RUN_ID: '1',
+            FACTORY_REF: factorySha,
+            POLICY_PATH: '.github/softwarefactory-policy.json',
+            TARGET_REPO: 'Jamula/Spellbook',
+            CALLER_ENABLED: String(scenario.callerEnabled),
+            COVERAGE_EVIDENCE_JSON: '',
+            KILL_SWITCH: String(scenario.killSwitch),
+            RECEIPT_DIR: receiptDir,
+            BUNDLE_DIR: bundleDir,
+            GITHUB_OUTPUT: outputPath,
+            WINDOW_DAYS: '7',
+            SHARE_WITH_FACTORY: 'true',
+            MILESTONE_BUCKET: 'consumer-custom',
+            MOCK_DEFAULT_BRANCH_OID: 'a'.repeat(40),
+            MOCK_POLICY_JSON: JSON.stringify(variantPolicy)
+          }
+        });
+        assert.equal(
+          child.status,
+          0,
+          `${caller.workflow} ${scenario.name} failed\n${child.stdout}\n${child.stderr}`
+        );
+        const receiptPath = join(
+          caller.workflow === 'reusable-board-pages.yml' ? bundleDir : receiptDir,
+          caller.receipt
+        );
+        const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+        assert.equal(receipt.status, 'DISABLED_BY_POLICY');
+        assert.equal(receipt.shadow, true);
+        assert.equal(receipt.readOnly, true);
+        assert.equal(receipt.liveMutation, false);
+        if ('externalExportPerformed' in receipt) {
+          assert.equal(receipt.externalExportPerformed, false);
+          assert.equal(receipt.localArtifactOnly, true);
+        }
+        assert.match(readFileSync(outputPath, 'utf8'), new RegExp(
+          caller.output.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        ));
+        if (scenario.name === 'caller-disabled') {
+          const peers = Object.entries(configuration.callers)
+            .filter(([workflow]) => workflow !== caller.workflow);
+          assert.deepEqual(
+            peers.map(([, enabled]) => enabled),
+            [true, true],
+            `${caller.workflow} stop must not disable peer callers`
+          );
+        }
+      } finally {
+        rmSync(fixtureRoot, {recursive: true, force: true});
+      }
+    }
+  }
+});
+
 test('documented file-based stops pass the full wiring suite', {
   skip: process.env.SOFTWAREFACTORY_WIRING_FIXTURE_CHILD === '1' &&
     'variant suites do not recurse'
@@ -2544,15 +3000,13 @@ test('documented file-based stops pass the full wiring suite', {
       for (const [caller, path] of Object.entries(workflowPaths)) {
         const workflow = readFileSync(join(fixtureRoot, path), 'utf8').replace(/\r\n/g, '\n');
         const job = reusableCallerJob(workflow, caller);
-        const fixtureBody = variant.commentedCallers?.includes(caller)
-          ? job.body.replace(
-              /^      enabled:[ \t]*(?:true|false)[ \t]*$/m,
-              '$& # emergency stop'
-            )
-          : job.body;
-        const configuredBody = fixtureBody.replace(
-          /^      enabled:[ \t]*(?:true|false)([ \t]*(?:#.*)?)$/m,
-          `      enabled: ${variant.callers[caller]}$1`
+        const configuredBody = replaceInlineMappingScalar(
+          job.body,
+          'enabled',
+          6,
+          String(variant.callers[caller]),
+          `${path} caller`,
+          variant.commentedCallers?.includes(caller) ? 'emergency stop' : null
         );
         assert.equal(
           jobWithValue({...job, body: configuredBody}, 'enabled'),
