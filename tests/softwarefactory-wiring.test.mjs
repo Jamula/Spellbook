@@ -97,6 +97,50 @@ const inlineYamlScalar = value => {
   return text;
 };
 
+const yamlMappingLine = line => {
+  const match = line.match(
+    /^([ \t]*)(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^\s:#][^:]*?))[ \t]*:[ \t]*(.*?)[ \t]*$/
+  );
+  if (!match) return null;
+  const rawKey = match[2] === undefined
+    ? match[3] === undefined ? match[4].trim() : `'${match[3].replace(/'/g, "''")}'`
+    : `"${match[2]}"`;
+  const key = inlineYamlScalar(rawKey);
+  assert.notEqual(key, null, 'YAML mapping key must use a supported scalar');
+  return {
+    indent: match[1].length,
+    key,
+    value: match[5]
+  };
+};
+
+const yamlMappingEntries = (body, key, indent) => body.split('\n')
+  .map((line, lineIndex) => {
+    const entry = yamlMappingLine(line);
+    return entry === null ? null : {...entry, lineIndex};
+  })
+  .filter(entry => entry !== null && entry.indent === indent && entry.key === key);
+
+const inlineMappingScalar = (body, key, indent, label) => {
+  const entries = yamlMappingEntries(body, key, indent);
+  assert.ok(entries.length <= 1, `${label} ${key} must not be duplicated`);
+  if (entries.length === 0) return null;
+  const entry = entries[0];
+  const lines = body.split('\n');
+  for (let index = entry.lineIndex + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line.trim() === '' || /^[ \t]*#/.test(line)) continue;
+    assert.ok(
+      line.search(/\S/) <= indent,
+      `${label} ${key} cannot use an unsupported scalar continuation`
+    );
+    break;
+  }
+  const value = inlineYamlScalar(entry.value);
+  assert.notEqual(value, null, `${label} ${key} must use a supported inline value`);
+  return value;
+};
+
 const workflowJobs = text => {
   const jobsText = text.split(/^jobs:\s*\n/m)[1];
   assert.ok(jobsText, 'Missing jobs section');
@@ -128,15 +172,7 @@ const workflowJobs = text => {
       /^    (?:"[^"]+"|'[^']+'|[\w-]+)[ \t]*:/,
       `Job "${id}" must use a block job mapping`
     );
-    const nameMatch = body.match(
-      /^ {4}(?:"name"|'name'|name)[ \t]*:[ \t]*(.*?)[ \t]*$/m
-    );
-    const name = nameMatch === null ? id : inlineYamlScalar(nameMatch[1]);
-    assert.notEqual(
-      name,
-      null,
-      `Job "${id}" name must use a supported inline value`
-    );
+    const name = inlineMappingScalar(body, 'name', 4, `Job "${id}"`) ?? id;
     return {
       id,
       name,
@@ -246,17 +282,9 @@ const isCheckoutStep = step => {
 };
 
 const usesReference = (body, indent) => {
-  const match = body.match(
-    new RegExp(`^ {${indent}}${yamlBlockKey('uses')}[ \\t]*:[ \\t]*(.*?)[ \\t]*$`, 'm')
-  );
-  if (!match) return null;
-  const reference = inlineYamlScalar(match[1]);
-  assert.notEqual(reference, null, 'Job uses field must use a supported inline reference');
-  assert.match(
-    reference,
-    /^[^\s#]+$/,
-    'Job uses field must use a supported inline reference'
-  );
+  const reference = inlineMappingScalar(body, 'uses', indent, 'Job');
+  if (reference === null) return null;
+  assert.match(reference, /^[^\s#]+$/, 'Job uses field must use a supported inline reference');
   return reference;
 };
 
@@ -321,17 +349,19 @@ const assertCheckoutCredentialsDisabled = (step, path) => {
 const jobWithValue = (job, key) => {
   const withBlock = indentedBlock(job.body, 'with', 4);
   assert.ok(withBlock, `Reusable workflow job "${job.id}" must define with inputs`);
-  return withBlock.match(
-    new RegExp(`^ {6}${key}:\\s*(?:["']([^"']+)["']|([^\\s#]+))\\s*(?:#.*)?$`, 'm')
-  )?.slice(1).find(Boolean) ?? null;
+  return inlineMappingScalar(withBlock, key, 6, `Job "${job.id}" with`);
 };
 
 const jobNeeds = job => {
-  const match = job.body.match(
-    /^ {4}(?:"needs"|'needs'|needs)[ \t]*:[ \t]*(.*?)[ \t]*$/m
+  const entry = yamlMappingEntries(job.body, 'needs', 4);
+  assert.ok(entry.length <= 1, `Job "${job.id}" needs must not be duplicated`);
+  if (entry.length === 0) return [];
+  const value = stripInlineYamlComment(entry[0].value).trim();
+  assert.notEqual(
+    value,
+    '',
+    `Job "${job.id}" needs must use a supported inline value`
   );
-  if (!match) return [];
-  const value = stripInlineYamlComment(match[1]).trim();
   if (!value.startsWith('[')) {
     const scalar = inlineYamlScalar(value);
     assert.notEqual(
@@ -404,14 +434,29 @@ const stepRun = step => {
     return quoted?.[2] ?? inline;
   }
 
-  const header = step.body.match(
+  const headerMatch = step.body.match(
     new RegExp(`^ {${fieldIndent}}run:[ \\t]+([|>])[^\\n]*$`, 'm')
-  )?.[1];
+  );
+  const header = headerMatch?.[1];
   assert.ok(['|', '>'].includes(header), `Step "${step.name}" must define a supported run scalar`);
+  assert.doesNotMatch(
+    headerMatch[0],
+    /[|>][ \t]*[1-9]/,
+    `Step "${step.name}" cannot use an explicit YAML indentation indicator`
+  );
   const block = indentedBlock(step.body, 'run', fieldIndent, true);
   assert.ok(block !== null, `Step "${step.name}" must define a run command`);
-  const lines = block.split('\n').map(line =>
-    line.trim() === '' ? '' : line.slice(fieldIndent + 2)
+  const blockLines = block.split('\n');
+  const contentIndents = blockLines
+    .filter(line => line.trim() !== '')
+    .map(line => line.search(/\S/));
+  assert.ok(
+    contentIndents.length > 0 && contentIndents.every(indent => indent > fieldIndent),
+    `Step "${step.name}" run content must be indented beneath run`
+  );
+  const contentIndent = Math.min(...contentIndents);
+  const lines = blockLines.map(line =>
+    line.trim() === '' ? '' : line.slice(contentIndent)
   );
   if (header === '|') return lines.join('\n');
   return lines.reduce((folded, line, index) => {
@@ -741,22 +786,6 @@ const splitFlowEntries = text => {
 
 const yamlFlowKey = `(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^']|'')*'|[^\\s,{}:]+)`;
 const yamlFlowScalar = `(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^']|'')*'|[^\\s,{}][^,{}]*?)`;
-const yamlMappingLine = line => {
-  const match = line.match(
-    /^([ \t]*)(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^\s:#][^:]*?))[ \t]*:[ \t]*(.*?)[ \t]*$/
-  );
-  if (!match) return null;
-  const rawKey = match[2] === undefined
-    ? match[3] === undefined ? match[4].trim() : `'${match[3].replace(/'/g, "''")}'`
-    : `"${match[2]}"`;
-  const key = inlineYamlScalar(rawKey);
-  assert.notEqual(key, null, 'YAML mapping key must use a supported scalar');
-  return {
-    indent: match[1].length,
-    key,
-    value: match[5]
-  };
-};
 const permissionScalarValue = value => {
   const trimmed = value.trim();
   const doubleQuoted = trimmed.match(/^"([^"\\]*)"$/);
@@ -867,43 +896,23 @@ const assertNoWritePermissions = (workflow, path) => {
 };
 
 const scalarValue = (body, key, indent) => {
-  const yamlKey = `(?:"${key}"|'${key}'|${key})`;
-  const fieldPrefix = indent >= 2
-    ? `(?: {${indent}}| {${indent - 2}}-[ \\t]+)`
-    : ` {${indent}}`;
-  const match = body.match(
-    new RegExp(`^${fieldPrefix}${yamlKey}[ \\t]*:[ \\t]*(.*?)[ \\t]*$`, 'm')
-  );
-  return match === null ? null : inlineYamlScalar(match[1]);
+  const normalizedBody = indent >= 2
+    ? body.replace(
+        new RegExp(`^ {${indent - 2}}-[ \\t]+`, 'm'),
+        ' '.repeat(indent)
+      )
+    : body;
+  return inlineMappingScalar(normalizedBody, key, indent, 'Field');
 };
 
 const protectedScalarValue = (body, key, indent, label) => {
-  const yamlKey = `(?:"${key}"|'${key}'|${key})`;
-  const fieldPrefix = indent >= 2
-    ? `(?: {${indent}}| {${indent - 2}}-[ \\t]+)`
-    : ` {${indent}}`;
-  const fieldPresent = new RegExp(
-    `^${fieldPrefix}${yamlKey}[ \\t]*:`,
-    'm'
-  ).test(body);
-  const value = scalarValue(body, key, indent);
-  if (fieldPresent) {
-    assert.notEqual(value, null, `${label} ${key} must use a supported inline value`);
-    const lines = body.split('\n');
-    const fieldLine = lines.findIndex(line =>
-      new RegExp(`^${fieldPrefix}${yamlKey}[ \\t]*:`).test(line)
-    );
-    for (let index = fieldLine + 1; index < lines.length; index += 1) {
-      const line = lines[index];
-      if (line.trim() === '' || /^[ \t]*#/.test(line)) continue;
-      assert.ok(
-        line.search(/\S/) <= indent,
-        `${label} ${key} cannot use an unsupported scalar continuation`
-      );
-      break;
-    }
-  }
-  return value;
+  const normalizedBody = indent >= 2
+    ? body.replace(
+        new RegExp(`^ {${indent - 2}}-[ \\t]+`, 'm'),
+        ' '.repeat(indent)
+      )
+    : body;
+  return inlineMappingScalar(normalizedBody, key, indent, label);
 };
 
 const effectiveStepShell = (workflow, job, step) => {
@@ -1045,7 +1054,7 @@ test('checkout safety rejects unsupported block or next-line uses scalars', () =
     const [step] = workflowSteps(job);
     assert.throws(
       () => isCheckoutStep(step.body),
-      /Step uses must use a supported inline/
+      /Step uses (?:must use a supported inline|cannot use an unsupported scalar continuation)/
     );
   }
 
@@ -1063,7 +1072,7 @@ test('checkout safety rejects unsupported block or next-line uses scalars', () =
       workflowSteps(unsafeJob)[0],
       'unsafe.yml'
     ),
-    /Step uses must use a supported inline/
+    /Step uses (?:must use a supported inline|cannot use an unsupported scalar continuation)/
   );
 });
 
@@ -1134,7 +1143,7 @@ test('workflow parsing supports quoted job name keys and decodes inline values',
   ]) {
     assert.throws(
       () => workflowJobs(`jobs:\n  unsafe:\n    ${name}\n    steps:\n      - run: echo ok\n`),
-      /name must use a supported inline value/
+      /name (?:must use a supported inline value|cannot use an unsupported scalar continuation)/
     );
   }
 });
@@ -1655,7 +1664,7 @@ jobs:
       - ${shellField}
         run: dotnet build
 `),
-      /shell must use a supported inline value/
+      /shell (?:must use a supported inline value|cannot use an unsupported scalar continuation)/
     );
   }
 
@@ -1697,7 +1706,7 @@ jobs:
   ]) {
     assert.throws(
       parseFixture(workflow),
-      /shell must use a supported inline value/
+      /shell (?:must use a supported inline value|cannot use an unsupported scalar continuation)/
     );
   }
 
@@ -1735,7 +1744,7 @@ test('protected condition fields support quoted keys and reject multiline values
   );
   assert.throws(
     () => protectedScalarValue('        "if":\n          false\n', 'if', 8, 'fixture step'),
-    /must use a supported inline value/
+    /(?:must use a supported inline value|cannot use an unsupported scalar continuation)/
   );
 
   const firstKeyStep = `      - if: false
@@ -1775,7 +1784,7 @@ ${firstKeyStep}`
       8,
       'fixture step'
     ),
-    /must use a supported inline value/
+    /(?:must use a supported inline value|cannot use an unsupported scalar continuation)/
   );
 });
 
@@ -1870,6 +1879,38 @@ test('synthetic shadow replay remains a separately pinned read-only caller', () 
 test('consumer workflow gates remain non-weakening', () => {
   const build = read('.github/workflows/build.yml');
   const jobs = workflowJobs(build);
+  const buildLines = build.split('\n');
+  const onHeader = buildLines.findIndex(line => /^on:[ \t]*(?:#.*)?$/.test(line));
+  assert.notEqual(onHeader, -1, 'build.yml must define workflow triggers');
+  for (const trigger of ['pull_request', 'merge_group']) {
+    const triggerEntries = buildLines
+      .map((line, lineIndex) => {
+        const entry = yamlMappingLine(line);
+        return entry === null ? null : {...entry, lineIndex};
+      })
+      .filter(entry =>
+        entry !== null &&
+        entry.indent === 2 &&
+        entry.key === trigger &&
+        entry.lineIndex > onHeader
+      );
+    assert.equal(
+      triggerEntries.length,
+      1,
+      `build.yml must trigger on unfiltered ${trigger}`
+    );
+    assert.equal(
+      stripInlineYamlComment(triggerEntries[0].value).trim(),
+      '',
+      `build.yml ${trigger} trigger must not use filters`
+    );
+    for (let index = triggerEntries[0].lineIndex + 1; index < buildLines.length; index += 1) {
+      const line = buildLines[index];
+      if (line.trim() === '' || /^[ \t]*#/.test(line)) continue;
+      if (line.search(/\S/) <= 2) break;
+      assert.fail(`build.yml ${trigger} trigger cannot contain restrictive configuration`);
+    }
+  }
   const requiredJobChecks = new Map([
     ['build', 'build'],
     ['coverage', 'Test coverage'],
@@ -2200,6 +2241,16 @@ test('required policy validation is emitted by automode and gates evaluation', (
     'validate-policy Node validation step',
     effectiveStepShell(automode, validatePolicy, validationStep)
   );
+  assert.equal(
+    protectedScalarValue(
+      validationStep.body,
+      'working-directory',
+      validationFieldIndent,
+      'validate-policy validation step'
+    ),
+    'consumer',
+    'validate-policy must run the proposed-tree validator from consumer'
+  );
 
   const evaluate = jobs.find(job => job.id === 'evaluate');
   assert.ok(evaluate, `${automodePath} is missing the evaluate job`);
@@ -2330,8 +2381,13 @@ test('read-only evaluators never execute consumer PR code with write permissions
       if (reusable) {
         assert.doesNotMatch(
           job.body,
-          /\bsecrets\b/,
+          /\bsecrets\./,
           `${path} reusable workflow job "${job.id}" must not receive secrets`
+        );
+        assert.equal(
+          yamlMappingEntries(job.body, 'secrets', 4).length,
+          0,
+          `${path} reusable workflow job "${job.id}" must not forward secrets`
         );
       }
     }
