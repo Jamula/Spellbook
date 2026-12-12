@@ -409,6 +409,7 @@ public sealed class AccountSessionBoundary
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
+            return;
         }
     }
 
