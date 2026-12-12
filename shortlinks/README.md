@@ -21,7 +21,9 @@ On 2026-11-07, the issue recorded successful deployment to `jamula-links.pages.d
 - `https://s.jamula.com/spellbook` -> HTTP 302 -> HTTP 200 `https://spellbook-ag4.pages.dev/`
 - Legacy Bitly URLs (`https://bit.ly/sp3llbook` and `https://bit.ly/4iLdcq5`) return HTTP 301 on `HEAD`, but still serve Bitly's HTTP 200 warning interstitial page on `GET` rather than redirecting to Spellbook.
 
-**Fallback decision (owner-approved on 2026-12-05):** The blocked legacy Bitly URLs (`https://bit.ly/sp3llbook` and `https://bit.ly/4iLdcq5`) are **retired / do not use** due to Bitly's `GET` warning interstitial. Do not distribute, advertise, or rely on them as fallbacks. Standardize on `https://spellbook-ag4.pages.dev/` as the official zero-cost fallback alongside both active branded URLs (`https://s.jamula.net/spellbook` and `https://s.jamula.com/spellbook`). Only physical desktop and iPhone Safari visual confirmation of the branded URLs remains open in #17.
+**2026-12-11 re-verification:** DNS still points both branded hosts to `jamula-links.pages.dev`; all three `/spellbook` hosts returned HTTP 302 with the exact `Location: https://spellbook-ag4.pages.dev/`, and certificate-validating follow requests reached the fallback with HTTP 200 and one redirect. A desktop Microsoft Edge navigation check loaded the Spellbook document from every path.
+
+**Fallback decision (owner-approved on 2026-12-05):** The blocked legacy Bitly URLs (`https://bit.ly/sp3llbook` and `https://bit.ly/4iLdcq5`) are **retired / do not use** due to Bitly's `GET` warning interstitial. Do not distribute, advertise, or rely on them as fallbacks. Standardize on `https://spellbook-ag4.pages.dev/` as the official zero-cost fallback alongside both active branded URLs (`https://s.jamula.net/spellbook` and `https://s.jamula.com/spellbook`). Only physical iPhone Safari acceptance of both branded URLs remains open in #17; desktop and emulated browser checks do not replace that hardware acceptance.
 
 ## Repeat the public checks
 
@@ -57,7 +59,7 @@ Expected results:
 
 An empty `dig CNAME` answer alone is not a failure. DNS flattening or proxying can return valid A/AAAA answers instead. Check those answers, the HTTPS results and the DNS provider's actual record configuration together with Pages custom-domain status. Verify the existing Pages project's assigned target before proposing any record change; do not infer a required IP address from a transient address answer.
 
-Then open both branded `/spellbook` links (`https://s.jamula.net/spellbook` and `https://s.jamula.com/spellbook`) in desktop and iPhone Safari, confirm that Spellbook loads with no TLS or interstitial warnings, and record the dated results in #17 before closing it. Keep `https://spellbook-ag4.pages.dev/` as the documented zero-cost fallback; both legacy Bitly URLs (`https://bit.ly/sp3llbook` and `https://bit.ly/4iLdcq5`) are retired and must not be advertised or used.
+Desktop browser verification is recorded. On a physical iPhone, open both branded `/spellbook` links (`https://s.jamula.net/spellbook` and `https://s.jamula.com/spellbook`) in Safari, confirm that Spellbook loads with no TLS or interstitial warnings, and record the dated results in #17 before closing it. Keep `https://spellbook-ag4.pages.dev/` as the documented zero-cost fallback; both legacy Bitly URLs (`https://bit.ly/sp3llbook` and `https://bit.ly/4iLdcq5`) are retired and must not be advertised or used.
 
 ## Diagnose a failed check
 
