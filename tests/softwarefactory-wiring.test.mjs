@@ -2995,6 +2995,13 @@ test('consumer workflow gates remain non-weakening', () => {
       expectedStep.name
     );
   }
+  assertStepUsesConsumerCheckout(
+    build,
+    coverageJob,
+    coverageGate,
+    coverageCheckoutPath,
+    'coverage gate'
+  );
 });
 
 test('required policy validation is emitted by automode and gates evaluation', () => {
