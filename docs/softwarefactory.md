@@ -91,8 +91,9 @@ caller stop checks are skipped. With the pinned checkout, the suite executes
 the reusable callers' embedded Node evaluators with mocked repository
 metadata. It verifies disabled receipts for each caller stop, policy-wide
 disablement, and `FACTORY_KILL_SWITCH`, including no live mutation or external
-export. Enabled-peer execution isolation is not yet verified by this suite.
-The suite also materializes file-based
+export. It also executes enabled peer callers under a shared disabled policy
+and compares their receipts with the enabled baseline after each caller-only
+stop. The suite also materializes file-based
 variants for `mode: "disabled"`, a true policy `killSwitch`, an active
 configuration, and each reusable caller's `enabled` input disabled
 independently, then runs the full wiring suite against each variant. Every run

@@ -3073,7 +3073,7 @@ const execFileSync = (command, args) => {
   }
 };`;
 
-  for (const caller of callers) {
+  const callerRuns = callers.map(caller => {
     const callerWorkflow = readFileSync(
       join(factoryDir, '.github/workflows', caller.workflow),
       'utf8'
@@ -3135,69 +3135,106 @@ const execFileSync = (command, args) => {
       `${caller.workflow} evaluator retained an unmocked child_process reference`
     );
 
-    for (const scenario of scenarios) {
-      const fixtureRoot = mkdtempSync(join(root, '.softwarefactory-caller-'));
-      try {
-        const receiptDir = join(fixtureRoot, 'receipts');
-        const bundleDir = join(fixtureRoot, 'bundle');
-        mkdirSync(receiptDir, {recursive: true});
-        mkdirSync(bundleDir, {recursive: true});
-        const outputPath = join(fixtureRoot, 'github-output.txt');
-        const modulePath = join(fixtureRoot, `${caller.workflow}.mjs`);
-        writeFileSync(modulePath, `${moduleSource}\n`);
-        const variantPolicy = {
-          ...policy,
-          mode: scenario.mode,
-          killSwitch: scenario.policyKillSwitch
-        };
-        const child = spawnSync(process.execPath, [modulePath], {
-          cwd: fixtureRoot,
-          encoding: 'utf8',
-          env: {
-            REPO_SLUG: 'Jamula/Spellbook',
-            REPO_ID: String(policy.repositoryId),
-            RUN_ID: '1',
-            RUN_ATTEMPT: '1',
-            FACTORY_REF: factorySha,
-            POLICY_PATH: policyPath,
-            TARGET_REPO: 'Jamula/Spellbook',
-            CALLER_ENABLED: String(scenario.callerEnabled),
-            COVERAGE_EVIDENCE_JSON: '',
-            KILL_SWITCH: String(scenario.environmentKillSwitch),
-            RECEIPT_DIR: receiptDir,
-            BUNDLE_DIR: bundleDir,
-            GITHUB_OUTPUT: outputPath,
-            WINDOW_DAYS: '7',
-            SHARE_WITH_FACTORY: 'true',
-            MILESTONE_BUCKET: 'consumer-custom',
-            MOCK_DEFAULT_BRANCH_OID: 'a'.repeat(40),
-            MOCK_POLICY_JSON: JSON.stringify(variantPolicy)
-          }
-        });
-        assert.equal(
-          child.status,
-          0,
-          `${caller.workflow} ${scenario.name} failed\n${child.stdout}\n${child.stderr}`
-        );
-        const receiptPath = join(
-          caller.workflow === 'reusable-board-pages.yml' ? bundleDir : receiptDir,
-          caller.receipt
-        );
-        const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
-        assert.equal(receipt.status, 'DISABLED_BY_POLICY');
-        assert.equal(receipt.shadow, true);
-        assert.equal(receipt.readOnly, true);
-        assert.equal(receipt.liveMutation, false);
-        if (caller.workflow === 'reusable-kpi-telemetry.yml') {
-          assert.equal(receipt.externalExportPerformed, false);
-          assert.equal(receipt.localArtifactOnly, true);
+    return {
+      ...caller,
+      moduleSource,
+      policyPath
+    };
+  });
+
+  const executeCaller = (caller, scenario, callerEnabled = scenario.callerEnabled) => {
+    const fixtureRoot = mkdtempSync(join(root, '.softwarefactory-caller-'));
+    try {
+      const receiptDir = join(fixtureRoot, 'receipts');
+      const bundleDir = join(fixtureRoot, 'bundle');
+      mkdirSync(receiptDir, {recursive: true});
+      mkdirSync(bundleDir, {recursive: true});
+      const outputPath = join(fixtureRoot, 'github-output.txt');
+      const modulePath = join(fixtureRoot, `${caller.workflow}.mjs`);
+      writeFileSync(modulePath, `${caller.moduleSource}\n`);
+      const variantPolicy = {
+        ...policy,
+        mode: scenario.mode,
+        killSwitch: scenario.policyKillSwitch
+      };
+      const child = spawnSync(process.execPath, [modulePath], {
+        cwd: fixtureRoot,
+        encoding: 'utf8',
+        env: {
+          REPO_SLUG: 'Jamula/Spellbook',
+          REPO_ID: String(policy.repositoryId),
+          RUN_ID: '1',
+          RUN_ATTEMPT: '1',
+          FACTORY_REF: factorySha,
+          POLICY_PATH: caller.policyPath,
+          TARGET_REPO: 'Jamula/Spellbook',
+          CALLER_ENABLED: String(callerEnabled),
+          COVERAGE_EVIDENCE_JSON: '',
+          KILL_SWITCH: String(scenario.environmentKillSwitch),
+          RECEIPT_DIR: receiptDir,
+          BUNDLE_DIR: bundleDir,
+          GITHUB_OUTPUT: outputPath,
+          WINDOW_DAYS: '7',
+          SHARE_WITH_FACTORY: 'true',
+          MILESTONE_BUCKET: 'consumer-custom',
+          MOCK_DEFAULT_BRANCH_OID: 'a'.repeat(40),
+          MOCK_POLICY_JSON: JSON.stringify(variantPolicy)
         }
-        assert.match(readFileSync(outputPath, 'utf8'), new RegExp(
-          caller.output.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-        ));
-      } finally {
-        rmSync(fixtureRoot, {recursive: true, force: true});
+      });
+      assert.equal(
+        child.status,
+        0,
+        `${caller.workflow} ${scenario.name} failed\n${child.stdout}\n${child.stderr}`
+      );
+      const receiptPath = join(
+        caller.workflow === 'reusable-board-pages.yml' ? bundleDir : receiptDir,
+        caller.receipt
+      );
+      const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+      assert.equal(receipt.status, 'DISABLED_BY_POLICY');
+      assert.equal(receipt.shadow, true);
+      assert.equal(receipt.readOnly, true);
+      assert.equal(receipt.liveMutation, false);
+      if (caller.workflow === 'reusable-kpi-telemetry.yml') {
+        assert.equal(receipt.externalExportPerformed, false);
+        assert.equal(receipt.localArtifactOnly, true);
       }
+      const output = readFileSync(outputPath, 'utf8');
+      assert.match(output, new RegExp(
+        caller.output.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      ));
+      return {receipt, output};
+    } finally {
+      rmSync(fixtureRoot, {recursive: true, force: true});
+    }
+  };
+
+  for (const caller of callerRuns) {
+    for (const scenario of scenarios) {
+      executeCaller(caller, scenario);
+    }
+  }
+
+  const peerIsolationPolicy = {
+    name: 'peer-isolation',
+    mode: 'disabled',
+    policyKillSwitch: false,
+    environmentKillSwitch: false
+  };
+  const enabledBaseline = new Map(callerRuns.map(caller => [
+    caller.workflow,
+    executeCaller(caller, peerIsolationPolicy, true)
+  ]));
+  for (const stoppedCaller of callerRuns) {
+    executeCaller(stoppedCaller, peerIsolationPolicy, false);
+    for (const peer of callerRuns.filter(caller =>
+      caller.workflow !== stoppedCaller.workflow
+    )) {
+      assert.deepEqual(
+        executeCaller(peer, peerIsolationPolicy, true),
+        enabledBaseline.get(peer.workflow),
+        `Stopping ${stoppedCaller.workflow} changed ${peer.workflow}`
+      );
     }
   }
 });
