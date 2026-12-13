@@ -57,6 +57,9 @@ public sealed class AccountSessionBoundary
     public void ApplyRuntimeConfig(RuntimeAuthConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
+        var previousConfig = configuration;
+        var previousRefreshToken = refreshToken;
+        var previousAccountKey = state.Identity?.AccountKey;
         var nextConfig = config.Enabled ? config.OidcConfiguration : null;
         var nextStorage = nextConfig is not null && config.StorageEnabled;
         if (Equals(configuration, nextConfig) && IsStorageEnabled == nextStorage)
@@ -88,6 +91,11 @@ public sealed class AccountSessionBoundary
                     nextConfig is null ? UnconfiguredMessage : GuestDefaultMessage);
                 TryClearPrivateState();
             }
+            if (previousConfig is not null && previousRefreshToken is not null)
+                QueueRefreshTokenRevocation(
+                    previousConfig,
+                    previousRefreshToken,
+                    previousAccountKey);
         }
 
         NotifySessionChanged();
@@ -243,14 +251,27 @@ public sealed class AccountSessionBoundary
         if (state.Identity is not null &&
             !string.Equals(state.Identity.AccountKey, identity.AccountKey, StringComparison.Ordinal))
         {
+            var previousConfig = configuration;
+            var previousRefreshToken = this.refreshToken;
+            var previousAccountKey = state.Identity.AccountKey;
             StopSessionTimers();
             state = new AuthSessionState(AccountSessionStatus.Guest, null, null, GuestDefaultMessage);
             if (!TryClearPrivateState())
             {
                 QueueIssuedRefreshTokenRevocation(exchangeConfiguration, refreshToken, identity.AccountKey);
+                if (previousConfig is not null && previousRefreshToken is not null)
+                    QueueRefreshTokenRevocation(
+                        previousConfig,
+                        previousRefreshToken,
+                        previousAccountKey);
                 NotifySessionChanged();
                 throw new InvalidOperationException("Private account state could not be cleared; sign-in is blocked.");
             }
+            if (previousConfig is not null && previousRefreshToken is not null)
+                QueueRefreshTokenRevocation(
+                    previousConfig,
+                    previousRefreshToken,
+                    previousAccountKey);
         }
 
         sessionGeneration++;
@@ -333,6 +354,11 @@ public sealed class AccountSessionBoundary
             if (current.ExpiresAtUtc is not { } expiresAtUtc ||
                 expiresAtUtc <= timeProvider.GetUtcNow())
             {
+                if (refreshed.RefreshToken is { } returnedRefreshToken)
+                    QueueRefreshTokenRevocation(
+                        currentConfig,
+                        returnedRefreshToken,
+                        current.Identity.AccountKey);
                 ExpireIfDue();
                 return false;
             }

@@ -283,6 +283,7 @@ public sealed class OidcTokenClient
             return TokenExchangeResult.Failure("invalid_response", "The identity provider returned an empty token response.");
 
         string? refreshToken = null;
+        string? revocationAccountKey = null;
         try
         {
             using var document = JsonDocument.Parse(json);
@@ -363,12 +364,14 @@ public sealed class OidcTokenClient
                     refreshToken);
             }
 
+            revocationAccountKey = AccountIdentity.Create(accessIssuer, accessSubject).AccountKey;
             if (!FixedTimeEquals(expectedNonce, idNonce))
             {
                 return TokenExchangeResult.Failure(
                     "invalid_nonce",
                     "Sign-in nonce verification failed. Start sign-in again.",
-                    refreshToken);
+                    refreshToken,
+                    revocationAccountKey);
             }
 
             if (configuration.Audience is null || !HasExpectedAudience(accessClaims, configuration.Audience))
@@ -376,7 +379,8 @@ public sealed class OidcTokenClient
                 return TokenExchangeResult.Failure(
                     "invalid_audience",
                     "The access token audience does not match Spellbook's API.",
-                    refreshToken);
+                    refreshToken,
+                    revocationAccountKey);
             }
 
             if (!HasExpectedAudience(idClaims, configuration.ClientId))
@@ -384,7 +388,8 @@ public sealed class OidcTokenClient
                 return TokenExchangeResult.Failure(
                     "invalid_id_audience",
                     "The ID token audience does not match this client.",
-                    refreshToken);
+                    refreshToken,
+                    revocationAccountKey);
             }
 
             if (!TryReadExpiration(accessClaims, out var accessExpiresUtc) ||
@@ -395,7 +400,8 @@ public sealed class OidcTokenClient
                 return TokenExchangeResult.Failure(
                     "expired_token",
                     "The returned sign-in token is already expired. Start sign-in again.",
-                    refreshToken);
+                    refreshToken,
+                    revocationAccountKey);
             }
 
             var effectiveExpiresUtc = expiresFromLifetime is { } lifetime && lifetime < accessExpiresUtc
@@ -409,7 +415,7 @@ public sealed class OidcTokenClient
                     "invalid_token_type",
                     "Unsupported or missing token type returned by the identity provider.",
                     refreshToken,
-                    identity.AccountKey);
+                    revocationAccountKey);
 
             return TokenExchangeResult.Ok(identity, accessToken, effectiveExpiresUtc, refreshToken);
         }
@@ -418,7 +424,8 @@ public sealed class OidcTokenClient
             return TokenExchangeResult.Failure(
                 "invalid_response",
                 "The identity provider returned an unreadable token response.",
-                refreshToken);
+                refreshToken,
+                revocationAccountKey);
         }
     }
 

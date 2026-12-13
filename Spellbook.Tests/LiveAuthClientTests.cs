@@ -1307,6 +1307,53 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public async Task AccountControlsExpiredSignInWaitsForQueuedRevocationBeforeRedirect()
+    {
+        using var context = new BunitContext();
+        var clock = new FakeTimeProvider(BaseTime);
+        var revocationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRevocation = new TaskCompletionSource<HttpResponseMessage>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (_, cancellationToken) =>
+            {
+                revocationStarted.TrySetResult();
+                return await releaseRevocation.Task.WaitAsync(cancellationToken);
+            })),
+            clock);
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            clock,
+            tokenClient: tokenClient);
+        boundary.CompleteSignIn(
+            AccountIdentity.Create(Issuer, "auth0|alice", "Alice"),
+            BaseTime.AddMinutes(1),
+            accessToken: "access-token",
+            refreshToken: "refresh-token");
+        clock.Advance(TimeSpan.FromMinutes(2));
+        await revocationStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        PkceAuthRequest? startedRequest = null;
+        var controls = context.Render<AccountControls>(parameters => parameters
+            .Add(component => component.Session, boundary)
+            .Add(component => component.OnSignInRequested, request => startedRequest = request));
+        var signIn = controls.Find("button");
+        TestChecks.IsFalse(signIn.HasAttribute("disabled"));
+
+        var click = signIn.ClickAsync();
+        controls.WaitForAssertion(() =>
+            TestChecks.IsTrue(controls.Find("button").HasAttribute("disabled")));
+        TestChecks.IsNull(startedRequest);
+
+        releaseRevocation.TrySetResult(CreateResponse(HttpStatusCode.OK));
+        await click;
+
+        Assert.IsNotNull(startedRequest);
+        TestChecks.IsFalse(controls.Find("button").HasAttribute("disabled"));
+        TestChecks.AreEqual(AccountSessionStatus.Expired, boundary.GetSession().Status);
+    }
+
+    [TestMethod]
     public async Task LoginCallbackHandlesMissingServicesUnconfiguredErrorsAndSupersededAttempts()
     {
         // Query parser edge cases.
