@@ -274,6 +274,9 @@ public sealed class AccountSessionBoundary
         }
 
         var completionMarker = await sessionSignal.GetSignOutMarkerAsync();
+        if (string.IsNullOrWhiteSpace(completionMarker))
+            return false;
+
         if (IsProviderLogoutCompletion(
                 providerLogoutReturnUri,
                 completionMarker))
@@ -281,7 +284,20 @@ public sealed class AccountSessionBoundary
             return await ClearPendingProviderLogoutAsync(completionMarker);
         }
 
-        if (pendingProviderLogout?.IsRemote != false)
+        var localPublication =
+            await sessionSignal.GetLocalProviderLogoutPublicationAsync();
+        var isRemote = !string.Equals(
+            localPublication?.SignOutGeneration,
+            completionMarker,
+            StringComparison.Ordinal);
+        if (isRemote && pendingProviderLogout?.IsRemote == false)
+            return true;
+
+        if (pendingProviderLogout?.IsRemote != false ||
+            !string.Equals(
+                pendingProviderLogout.SignOutGeneration,
+                completionMarker,
+                StringComparison.Ordinal))
         {
             if (!await sessionSignal.HasPendingProviderLogoutAsync())
             {
@@ -291,8 +307,13 @@ public sealed class AccountSessionBoundary
             pendingProviderLogout = new PendingProviderLogoutRequest(
                 BuildLogoutUri(completionMarker),
                 "/settings",
-                IsRemote: true,
+                isRemote,
                 completionMarker);
+            if (!isRemote && localPublication?.Completed == true)
+            {
+                lastSuccessfulCrossTabPublishGeneration =
+                    completionMarker;
+            }
         }
         return true;
     }

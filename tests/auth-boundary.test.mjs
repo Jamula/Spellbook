@@ -1226,6 +1226,63 @@ test('provider logout intent clear is generation-conditional', async () => {
   assert.equal(window.spellbookAuthSession.hasPendingProviderLogout(), true);
 });
 
+test('local provider logout publication state survives a retry reload', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map();
+  const sessionValues = new Map();
+  const window = {
+    addEventListener() {
+    }
+  };
+  const localStorage = {
+    getItem(key) {
+      return values.has(key) ? values.get(key) : null;
+    },
+    setItem(key, value) {
+      values.set(key, String(value));
+    },
+    removeItem(key) {
+      values.delete(key);
+    }
+  };
+  const sessionStorage = {
+    getItem(key) {
+      return sessionValues.has(key) ? sessionValues.get(key) : null;
+    },
+    setItem(key, value) {
+      sessionValues.set(key, String(value));
+    },
+    removeItem(key) {
+      sessionValues.delete(key);
+    }
+  };
+  const context = vm.createContext({
+    window,
+    document: { cookie: '' },
+    localStorage,
+    sessionStorage,
+    console,
+    Date,
+    Math,
+    setTimeout,
+    clearTimeout
+  });
+  vm.runInContext(script, context);
+
+  const publication =
+    window.spellbookAuthSession.publishSignOut();
+  const initial =
+    window.spellbookAuthSession.getLocalProviderLogoutPublication();
+  assert.equal(typeof initial.SignOutGeneration, 'string');
+  assert.equal(initial.Completed, false);
+
+  const generation = await publication;
+  const completed =
+    window.spellbookAuthSession.getLocalProviderLogoutPublication();
+  assert.equal(completed.SignOutGeneration, generation);
+  assert.equal(completed.Completed, true);
+});
+
 test('concurrent cross-tab publications reject without stranding the first caller', async () => {
     const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
     const values = new Map();

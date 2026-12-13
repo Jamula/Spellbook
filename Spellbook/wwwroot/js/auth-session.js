@@ -3,6 +3,8 @@
   const channelName = 'spellbook.auth.session.v1';
   const cookieName = 'spellbook-auth-signout-generation';
   const logoutIntentKey = 'spellbook.auth.session.provider-logout-pending.v1';
+  const localPublicationKey =
+    'spellbook.auth.session.local-provider-logout-publication.v1';
   const storageProbeKey = 'spellbook.auth.session.persistence-probe.v1';
   const cookieProbeName = 'spellbook-auth-persistence-probe';
   const presenceKeyPrefix = 'spellbook.auth.session.presence.v1.';
@@ -14,7 +16,6 @@
   const signOutHandlers = [];
   const locallyPublishedMarkers = new Set();
   const peers = new Map();
-  const handledMarkers = new Set();
   let channel = null;
   let pendingCleanup = null;
   let heartbeatTimer = null;
@@ -48,6 +49,36 @@
 
   function readMarker() {
     return readDurableMarkers().join('|');
+  }
+
+  function recordLocalProviderLogoutPublication(marker, completed) {
+    if (typeof globalThis.sessionStorage === 'undefined') return true;
+    try {
+      globalThis.sessionStorage.setItem(
+        localPublicationKey,
+        JSON.stringify({
+          SignOutGeneration: marker,
+          Completed: completed
+        }));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function getLocalProviderLogoutPublication() {
+    if (typeof globalThis.sessionStorage === 'undefined') return null;
+    try {
+      const publication = JSON.parse(
+        globalThis.sessionStorage.getItem(localPublicationKey) || 'null');
+      return publication &&
+          typeof publication.SignOutGeneration === 'string' &&
+          typeof publication.Completed === 'boolean'
+        ? publication
+        : null;
+    } catch {
+      return null;
+    }
   }
 
   function persistMarker(marker) {
@@ -472,6 +503,11 @@
       locallyPublishedMarkers.add(marker);
       publishPresence(true);
       const cleanupWait = beginCleanupWait(marker);
+      if (!recordLocalProviderLogoutPublication(marker, false)) {
+        cleanupWait.cancel();
+        throw new Error(
+          'The local sign-out publication could not be persisted.');
+      }
       const { intentStored, persisted, storageStored } =
         await withLogoutIntentLock(() => {
           const intentStored = setLogoutIntent(marker);
@@ -488,10 +524,16 @@
         throw new Error('Cross-tab sign-out could not be durably published.');
       }
       await cleanupWait.promise;
+      if (!recordLocalProviderLogoutPublication(marker, true))
+        throw new Error(
+          'The completed sign-out publication could not be persisted.');
       return marker;
     },
     getSignOutGeneration() {
       return readMarker();
+    },
+    getLocalProviderLogoutPublication() {
+      return getLocalProviderLogoutPublication();
     },
     hasPendingProviderLogout() {
       return hasLogoutIntent();

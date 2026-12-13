@@ -15,7 +15,14 @@ public interface IAccountSessionSignal
         ValueTask.FromResult(true);
     ValueTask<string> GetSignOutMarkerAsync(CancellationToken cancellationToken = default) =>
         ValueTask.FromResult(string.Empty);
+    ValueTask<ProviderLogoutPublicationState?> GetLocalProviderLogoutPublicationAsync(
+        CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult<ProviderLogoutPublicationState?>(null);
 }
+
+public sealed record ProviderLogoutPublicationState(
+    string SignOutGeneration,
+    bool Completed);
 
 public sealed class BrowserAccountSessionSignal(IJSRuntime js) : IAccountSessionSignal
 {
@@ -66,6 +73,12 @@ public sealed class BrowserAccountSessionSignal(IJSRuntime js) : IAccountSession
         CancellationToken cancellationToken = default) =>
         js.InvokeAsync<string>(
             "spellbookAuthSession.getSignOutGeneration",
+            cancellationToken);
+
+    public ValueTask<ProviderLogoutPublicationState?> GetLocalProviderLogoutPublicationAsync(
+        CancellationToken cancellationToken = default) =>
+        js.InvokeAsync<ProviderLogoutPublicationState?>(
+            "spellbookAuthSession.getLocalProviderLogoutPublication",
             cancellationToken);
 
     private sealed class SignalRelay(Func<Task> onRemoteSignOut)

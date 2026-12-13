@@ -1774,7 +1774,8 @@ public sealed class LiveAuthClientTests
         using var context = new BunitContext();
         var signal = new ControllableAccountSessionSignal
         {
-            PendingProviderLogoutIntent = true
+            PendingProviderLogoutIntent = true,
+            SignOutMarker = "persisted-marker"
         };
         var boundary = new AccountSessionBoundary(
             CreateRefreshConfig(),
@@ -1935,6 +1936,54 @@ public sealed class LiveAuthClientTests
         TestChecks.AreEqual(
             "published-marker-1",
             boundary.PendingProviderLogout.SignOutGeneration);
+    }
+
+    [TestMethod]
+    public async Task RestoredFailedLocalPublicationRetriesAfterReload()
+    {
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingProviderLogoutIntent = true,
+            SignOutMarker = "failed-local-marker",
+            LocalPublication = new ProviderLogoutPublicationState(
+                "failed-local-marker",
+                Completed: false)
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+
+        TestChecks.IsTrue(await boundary.RestorePendingProviderLogoutAsync());
+        Assert.IsNotNull(boundary.PendingProviderLogout);
+        TestChecks.IsFalse(boundary.PendingProviderLogout.IsRemote);
+
+        TestChecks.IsTrue(await boundary.RetryCrossTabSignOutAsync());
+        TestChecks.AreEqual(1, signal.PublishCount);
+    }
+
+    [TestMethod]
+    public async Task RestoredCompletedLocalPublicationDoesNotRepublishAfterReload()
+    {
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingProviderLogoutIntent = true,
+            SignOutMarker = "completed-local-marker",
+            LocalPublication = new ProviderLogoutPublicationState(
+                "completed-local-marker",
+                Completed: true)
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+
+        TestChecks.IsTrue(await boundary.RestorePendingProviderLogoutAsync());
+        Assert.IsNotNull(boundary.PendingProviderLogout);
+        TestChecks.IsFalse(boundary.PendingProviderLogout.IsRemote);
+
+        TestChecks.IsTrue(await boundary.RetryCrossTabSignOutAsync());
+        TestChecks.AreEqual(0, signal.PublishCount);
     }
 
     [TestMethod]
@@ -2524,6 +2573,7 @@ public sealed class LiveAuthClientTests
         public bool PendingProviderLogoutIntent { get; set; }
         public int RemainingClearFailures { get; set; }
         public string SignOutMarker { get; set; } = "";
+        public ProviderLogoutPublicationState? LocalPublication { get; set; }
         public int SubscribeCount { get; private set; }
         public int PublishCount { get; private set; }
         public int ClearPendingProviderLogoutCount { get; private set; }
@@ -2578,6 +2628,10 @@ public sealed class LiveAuthClientTests
         public ValueTask<string> GetSignOutMarkerAsync(
             CancellationToken cancellationToken = default) =>
             ValueTask.FromResult(SignOutMarker);
+
+        public ValueTask<ProviderLogoutPublicationState?> GetLocalProviderLogoutPublicationAsync(
+            CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(LocalPublication);
     }
 
     private sealed class BlockingPublishSessionSignal(
