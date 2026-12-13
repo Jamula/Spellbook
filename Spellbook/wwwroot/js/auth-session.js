@@ -2,6 +2,7 @@
   const generationKey = 'spellbook.auth.session.sign-out-generation.v1';
   const channelName = 'spellbook.auth.session.v1';
   const cookieName = 'spellbook-auth-signout-generation';
+  const logoutIntentKey = 'spellbook.auth.session.provider-logout-pending.v1';
   const storageProbeKey = 'spellbook.auth.session.persistence-probe.v1';
   const cookieProbeName = 'spellbook-auth-persistence-probe';
   const signOutHandlers = [];
@@ -47,6 +48,49 @@
     }
     const persisted = readDurableMarkers().includes(marker);
     return { persisted, storageStored };
+  }
+
+  function setLogoutIntent() {
+    const marker = 'pending';
+    let storageStored = false;
+    try {
+      localStorage.setItem(logoutIntentKey, marker);
+      storageStored = localStorage.getItem(logoutIntentKey) === marker;
+    } catch {
+    }
+    if (typeof document !== 'undefined') {
+      const secure = typeof location !== 'undefined' &&
+        location.protocol === 'https:' ? '; Secure' : '';
+      document.cookie =
+        `spellbook-auth-provider-logout-pending=${marker}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
+    }
+    return storageStored || hasLogoutIntent();
+  }
+
+  function hasLogoutIntent() {
+    let storagePending = false;
+    try {
+      storagePending = localStorage.getItem(logoutIntentKey) === 'pending';
+    } catch {
+    }
+    const cookiePending = typeof document !== 'undefined' &&
+      (document.cookie || '')
+        .split(';')
+        .map(value => value.trim())
+        .includes('spellbook-auth-provider-logout-pending=pending');
+    return storagePending || cookiePending;
+  }
+
+  function clearLogoutIntent() {
+    try {
+      localStorage.removeItem(logoutIntentKey);
+    } catch {
+    }
+    if (typeof document !== 'undefined') {
+      document.cookie =
+        'spellbook-auth-provider-logout-pending=; Path=/; Max-Age=0; SameSite=Lax';
+    }
+    return !hasLogoutIntent();
   }
 
   function getPersistenceCapabilities() {
@@ -126,6 +170,7 @@
     publishSignOut() {
       const marker = createMarker();
       const { persisted, storageStored } = persistMarker(marker);
+      const intentStored = setLogoutIntent();
       let broadcastStored = false;
       if (typeof BroadcastChannel === 'function') {
         try {
@@ -140,11 +185,18 @@
         } catch {
         }
       }
-      if (!persisted || (!broadcastStored && !storageStored))
+      if (!persisted || !intentStored || (!broadcastStored && !storageStored))
         throw new Error('Cross-tab sign-out could not be durably published.');
     },
     getSignOutGeneration() {
       return readMarker();
+    },
+    hasPendingProviderLogout() {
+      return hasLogoutIntent();
+    },
+    clearPendingProviderLogout() {
+      if (!clearLogoutIntent())
+        throw new Error('Cross-tab sign-out recovery state could not be cleared.');
     }
   };
 })();

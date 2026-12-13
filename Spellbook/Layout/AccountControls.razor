@@ -79,6 +79,8 @@
         {
             await configClient.EnsureLoadedAsync(Boundary);
         }
+
+        await Boundary.RestorePendingProviderLogoutAsync();
     }
 
     private async Task StartSignIn()
@@ -119,6 +121,14 @@
                 var notifySignedOut = pendingOnSignedOut;
                 var pendingLogout = Boundary.TakePendingProviderLogout()
                     ?? throw new InvalidOperationException("Pending provider logout disappeared.");
+                if (!await Boundary.ClearPendingProviderLogoutAsync())
+                {
+                    Boundary.DeferProviderLogout(
+                        pendingLogout.LogoutUri,
+                        pendingLogout.ReturnPath);
+                    signInError = "Could not clear provider logout recovery state. Keep this page open and retry.";
+                    return;
+                }
                 pendingOnSignedOut = false;
                 signInError = null;
                 if (notifySignedOut)
@@ -219,11 +229,38 @@
                 return;
             }
             if (OnSignedOut.HasDelegate)
+            {
+                if (!await Boundary.ClearPendingProviderLogoutAsync())
+                {
+                    Boundary.DeferProviderLogout(logoutUri, returnPath);
+                    pendingOnSignedOut = true;
+                    signInError = "Could not clear provider logout recovery state. Keep this page open and retry.";
+                    return;
+                }
                 await OnSignedOut.InvokeAsync(returnPath);
+            }
             else if (logoutUri is not null)
+            {
+                if (!await Boundary.ClearPendingProviderLogoutAsync())
+                {
+                    Boundary.DeferProviderLogout(logoutUri, returnPath);
+                    pendingOnSignedOut = false;
+                    signInError = "Could not clear provider logout recovery state. Keep this page open and retry.";
+                    return;
+                }
                 Navigation.NavigateTo(logoutUri.AbsoluteUri, forceLoad: true);
+            }
             else
+            {
+                if (!await Boundary.ClearPendingProviderLogoutAsync())
+                {
+                    Boundary.DeferProviderLogout(null, returnPath);
+                    pendingOnSignedOut = false;
+                    signInError = "Could not clear provider logout recovery state. Keep this page open and retry.";
+                    return;
+                }
                 Navigation.NavigateTo(returnPath);
+            }
         }
         finally
         {

@@ -49,6 +49,25 @@ else
             return;
         }
 
+        await boundary.RestorePendingProviderLogoutAsync();
+        if (boundary.PendingProviderLogout is { } pendingLogout)
+        {
+            if (!await boundary.ClearPendingProviderLogoutAsync())
+            {
+                errorMessage = "Pending provider logout recovery could not be cleared. Keep this page open and reload to retry.";
+                return;
+            }
+
+            boundary.TakePendingProviderLogout();
+            if (pendingLogout.LogoutUri is not null)
+            {
+                Navigation.NavigateTo(
+                    pendingLogout.LogoutUri.AbsoluteUri,
+                    forceLoad: true);
+                return;
+            }
+        }
+
         var exchangeConfiguration = boundary.Configuration;
         var parameters = ParseCallbackParameters(Navigation.Uri);
         AuthCallbackResult validation;

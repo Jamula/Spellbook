@@ -1562,6 +1562,32 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public async Task AccountControlsRestoresPersistedProviderLogoutIntentAfterReload()
+    {
+        using var context = new BunitContext();
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingProviderLogoutIntent = true
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        var controls = context.Render<AccountControls>(parameters =>
+            parameters.Add(component => component.Session, boundary));
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+
+        Assert.IsNotNull(boundary.PendingProviderLogout);
+        TestChecks.Contains("Retry sign-out", controls.Find("button").TextContent);
+        await controls.Find("button").ClickAsync();
+
+        TestChecks.AreEqual(1, signal.ClearPendingProviderLogoutCount);
+        TestChecks.IsFalse(signal.PendingProviderLogoutIntent);
+        TestChecks.IsNull(boundary.PendingProviderLogout);
+        TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
+    }
+
+    [TestMethod]
     public void LoginCallbackRequiresCrossTabSubscriptionBeforeTokenExchange()
     {
         using var context = new BunitContext();
@@ -1591,6 +1617,39 @@ public sealed class LiveAuthClientTests
             page.Find("[role=alert]").TextContent);
         TestChecks.IsFalse(tokenCalled);
         TestChecks.AreEqual(2, signal.SubscribeCount);
+    }
+
+    [TestMethod]
+    public void LoginCallbackCompletesPersistedProviderLogoutBeforeTokenExchange()
+    {
+        using var context = new BunitContext();
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingProviderLogoutIntent = true
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        var tokenCalled = false;
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler((_, _) =>
+            {
+                tokenCalled = true;
+                return Task.FromResult(CreateResponse(HttpStatusCode.OK, "{}"));
+            })),
+            new FixedTimeProvider(BaseTime));
+        context.Services.AddSingleton(boundary);
+        context.Services.AddSingleton(tokenClient);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+
+        context.Render<LoginCallback>();
+
+        TestChecks.IsFalse(tokenCalled);
+        TestChecks.AreEqual(1, signal.ClearPendingProviderLogoutCount);
+        TestChecks.IsFalse(signal.PendingProviderLogoutIntent);
+        TestChecks.IsNull(boundary.PendingProviderLogout);
+        TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
     }
 
     [TestMethod]
@@ -2045,8 +2104,10 @@ public sealed class LiveAuthClientTests
     {
         public bool FailSubscribe { get; set; }
         public bool FailPublish { get; set; }
+        public bool PendingProviderLogoutIntent { get; set; }
         public int SubscribeCount { get; private set; }
         public int PublishCount { get; private set; }
+        public int ClearPendingProviderLogoutCount { get; private set; }
 
         public Task SubscribeAsync(
             Func<Task> onRemoteSignOut,
@@ -2063,6 +2124,18 @@ public sealed class LiveAuthClientTests
             PublishCount++;
             if (FailPublish)
                 throw new Microsoft.JSInterop.JSException("sign-out marker unavailable");
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask<bool> HasPendingProviderLogoutAsync(
+            CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(PendingProviderLogoutIntent);
+
+        public ValueTask ClearPendingProviderLogoutAsync(
+            CancellationToken cancellationToken = default)
+        {
+            ClearPendingProviderLogoutCount++;
+            PendingProviderLogoutIntent = false;
             return ValueTask.CompletedTask;
         }
     }

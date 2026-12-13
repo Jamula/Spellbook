@@ -202,6 +202,33 @@ public sealed class AccountSessionBoundary
             SafeReturnUrl.Normalize(returnPath));
     }
 
+    public async Task RestorePendingProviderLogoutAsync()
+    {
+        if (sessionSignal is null ||
+            !await sessionSignal.HasPendingProviderLogoutAsync())
+            return;
+
+        DeferProviderLogout(BuildLogoutUri(), "/settings");
+    }
+
+    public async Task<bool> ClearPendingProviderLogoutAsync()
+    {
+        if (sessionSignal is null)
+            return true;
+
+        try
+        {
+            await sessionSignal.ClearPendingProviderLogoutAsync();
+            LastCrossTabSignalError = null;
+            return true;
+        }
+        catch (Exception ex) when (ex is JSException or InvalidOperationException)
+        {
+            LastCrossTabSignalError = ex;
+            return false;
+        }
+    }
+
     public PendingProviderLogoutRequest? TakePendingProviderLogout()
     {
         var pending = pendingProviderLogout;
