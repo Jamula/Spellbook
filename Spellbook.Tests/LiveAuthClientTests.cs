@@ -1490,9 +1490,12 @@ public sealed class LiveAuthClientTests
     public async Task AccountControlsNavigatesProviderLogoutAfterRevocationFailureCompletes()
     {
         using var context = new BunitContext();
+        var failRevocation = true;
         var tokenClient = new OidcTokenClient(
             new HttpClient(new StubHandler((_, _) =>
-                Task.FromResult(CreateResponse(HttpStatusCode.ServiceUnavailable)))),
+                Task.FromResult(CreateResponse(failRevocation
+                    ? HttpStatusCode.ServiceUnavailable
+                    : HttpStatusCode.OK)))),
             new FixedTimeProvider(BaseTime));
         var boundary = new AccountSessionBoundary(
             CreateRefreshConfig(),
@@ -1516,6 +1519,7 @@ public sealed class LiveAuthClientTests
             controls.Find("[role=alert]").TextContent);
         TestChecks.DoesNotContain($"{Authority}/v2/logout?", navigation.Uri);
 
+        failRevocation = false;
         await controls.Find("button").ClickAsync();
         TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
     }
