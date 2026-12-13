@@ -654,12 +654,12 @@ public sealed class OidcTokenClientRefreshRotationTests
     [TestMethod]
     public async Task RefreshTokenAsync_StalledBodyUsesConfiguredTimeout()
     {
+        using var response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new StalledBodyStream())
+        };
         var client = new OidcTokenClient(
-            new HttpClient(new StubHandler((_, _) => Task.FromResult(
-                new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StreamContent(new StalledBodyStream())
-                })))
+            new HttpClient(new StubHandler((_, _) => Task.FromResult(response)))
             {
                 Timeout = TimeSpan.FromMilliseconds(50)
             },
