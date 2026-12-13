@@ -653,3 +653,64 @@ test('cross-tab auth sign-out falls back when BroadcastChannel publishing throws
   assert.ok(values.get('spellbook.auth.session.sign-out-generation.v1'));
   assert.ok(cookie.includes('spellbook-auth-signout-generation='));
 });
+
+test('interleaved storage and BroadcastChannel sign-outs are handled once per marker', () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  let storageListener;
+  let channel;
+  const values = new Map();
+  const window = {
+    addEventListener(type, listener) {
+      if (type === 'storage') storageListener = listener;
+    }
+  };
+  class FakeBroadcastChannel {
+    constructor() {
+      channel = this;
+    }
+    postMessage() {
+    }
+    close() {
+    }
+  }
+  const document = { cookie: '' };
+  const localStorage = {
+    getItem(key) {
+      return values.has(key) ? values.get(key) : null;
+    },
+    setItem(key, value) {
+      values.set(key, String(value));
+    },
+    removeItem(key) {
+      values.delete(key);
+    }
+  };
+  const context = vm.createContext({
+    window,
+    document,
+    localStorage,
+    location: { protocol: 'https:' },
+    BroadcastChannel: FakeBroadcastChannel,
+    console,
+    Date,
+    Math
+  });
+  vm.runInContext(script, context);
+  let handled = 0;
+  window.spellbookAuthSession.subscribe({
+    invokeMethodAsync: async () => { handled += 1; }
+  });
+
+  storageListener({
+    key: 'spellbook.auth.session.sign-out-generation.v1',
+    newValue: 'marker-a'
+  });
+  storageListener({
+    key: 'spellbook.auth.session.sign-out-generation.v1',
+    newValue: 'marker-b'
+  });
+  channel.onmessage({ data: { type: 'sign-out', marker: 'marker-a' } });
+  channel.onmessage({ data: { type: 'sign-out', marker: 'marker-b' } });
+
+  assert.equal(handled, 2);
+});

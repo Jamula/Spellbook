@@ -56,10 +56,10 @@
 
   window.spellbookAuthSession = {
     subscribe(target) {
-      let lastMarker = readMarker();
+      const handledMarkers = new Set(readDurableMarkers());
       const handleSignOut = marker => {
-        if (!marker || marker === lastMarker) return;
-        lastMarker = marker;
+        if (!marker || handledMarkers.has(marker)) return;
+        handledMarkers.add(marker);
         Promise.resolve(target.invokeMethodAsync('HandleRemoteSignOutAsync'))
           .catch(() => console.error('Could not process a cross-tab account sign-out event.'));
       };
