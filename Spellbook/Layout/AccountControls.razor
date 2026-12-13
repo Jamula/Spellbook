@@ -146,7 +146,7 @@
                 Boundary.DeferProviderLogout(
                     Boundary.BuildLogoutUri(),
                     "/settings");
-                await CompletePendingProviderLogoutAsync();
+                signInError = "Refresh-token revocation failed. Retry sign-out to finish Auth0 logout; local sign-out remains complete.";
                 return;
             }
 
@@ -201,6 +201,13 @@
                 Boundary.DeferProviderLogout(logoutUri, returnPath);
                 pendingOnSignedOut = OnSignedOut.HasDelegate;
                 signInError = "Signed out locally, but cleanup is still finishing. Keep this page open and retry sign-out before continuing.";
+                return;
+            }
+            if (cleanupResult == SignOutCleanupResult.Failed)
+            {
+                Boundary.DeferProviderLogout(logoutUri, returnPath);
+                pendingOnSignedOut = OnSignedOut.HasDelegate;
+                signInError = "Signed out locally, but refresh-token revocation failed. Retry sign-out to finish Auth0 logout.";
                 return;
             }
             if (OnSignedOut.HasDelegate)

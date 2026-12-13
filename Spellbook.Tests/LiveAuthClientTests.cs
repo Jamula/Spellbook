@@ -1510,6 +1510,13 @@ public sealed class LiveAuthClientTests
         await controls.Find("button").ClickAsync();
 
         TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        TestChecks.AreEqual("Retry sign-out", controls.Find("button").TextContent);
+        TestChecks.Contains(
+            "revocation failed",
+            controls.Find("[role=alert]").TextContent);
+        TestChecks.DoesNotContain($"{Authority}/v2/logout?", navigation.Uri);
+
+        await controls.Find("button").ClickAsync();
         TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
     }
 
