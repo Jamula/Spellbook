@@ -1271,6 +1271,67 @@ test('provider logout intent clear is generation-conditional', async () => {
   assert.equal(window.spellbookAuthSession.hasPendingProviderLogout(), true);
 });
 
+test('provider logout intent clear rejects an undurable newer intent', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map([
+    ['spellbook.auth.session.sign-out-generation.v1', 'old-marker'],
+    ['spellbook.auth.session.provider-logout-pending.v1', 'old-marker']
+  ]);
+  const cookieJar = new Map([
+    ['spellbook-auth-provider-logout-pending', 'newer-marker']
+  ]);
+  const window = {
+    addEventListener() {
+    }
+  };
+  const document = {};
+  Object.defineProperty(document, 'cookie', {
+    get() {
+      return [...cookieJar].map(([name, value]) => `${name}=${value}`).join('; ');
+    },
+    set(value) {
+      const [pair] = value.split(';', 1);
+      const [name, next] = pair.split('=');
+      if (value.toLowerCase().includes('max-age=0'))
+        cookieJar.delete(name);
+      else
+        cookieJar.set(name, next);
+    }
+  });
+  const localStorage = {
+    getItem(key) {
+      return values.has(key) ? values.get(key) : null;
+    },
+    setItem(key, value) {
+      values.set(key, String(value));
+    },
+    removeItem(key) {
+      values.delete(key);
+    }
+  };
+  const context = vm.createContext({
+    window,
+    document,
+    localStorage,
+    console,
+    Date,
+    Math
+  });
+  vm.runInContext(script, context);
+
+  assert.equal(
+    await window.spellbookAuthSession.clearPendingProviderLogout(
+      'old-marker'),
+    false);
+  assert.equal(window.spellbookAuthSession.hasPendingProviderLogout(), true);
+  assert.equal(
+    values.has('spellbook.auth.session.provider-logout-pending.v1'),
+    true);
+  assert.equal(
+    cookieJar.has('spellbook-auth-provider-logout-pending'),
+    true);
+});
+
 test('cross-tab sign-out uses one canonical marker across storage fallback', async () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const values = new Map([

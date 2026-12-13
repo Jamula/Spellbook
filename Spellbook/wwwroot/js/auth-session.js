@@ -49,7 +49,11 @@
   }
 
   function readMarker() {
-    return readDurableMarkers()
+    return selectMarker(readDurableMarkers());
+  }
+
+  function selectMarker(markers) {
+    return [...markers]
       .sort(compareMarkers)
       .at(-1) ?? '';
   }
@@ -170,8 +174,11 @@
     const generations = readLogoutIntentGenerations();
     if (generations.length === 0)
       return true;
+    const durableMarkers = readDurableMarkers();
     if (expectedSignOutGeneration === '' ||
-        expectedSignOutGeneration !== readMarker()) {
+        expectedSignOutGeneration !== selectMarker(durableMarkers) ||
+        generations.some(
+          generation => !durableMarkers.includes(generation))) {
       return false;
     }
     try {
