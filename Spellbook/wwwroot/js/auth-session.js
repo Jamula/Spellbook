@@ -8,12 +8,16 @@
   const presenceKeyPrefix = 'spellbook.auth.session.presence.v1.';
   const cleanupAckKeyPrefix = 'spellbook.auth.session.cleanup-ack.v1.';
   const cleanupWaitMilliseconds = 1250;
+  const cleanupDiscoveryMilliseconds = 100;
+  const peerHeartbeatMilliseconds = 500;
+  const peerExpiryMilliseconds = 1500;
   const tabId = createMarker();
   const signOutHandlers = [];
   const locallyPublishedMarkers = new Set();
-  const peers = new Set();
+  const peers = new Map();
   let channel = null;
   let pendingCleanup = null;
+  let heartbeatTimer = null;
   let storageListenerInstalled = false;
   let resumeListenerInstalled = false;
   let pagehideListenerInstalled = false;
@@ -178,20 +182,70 @@
     }
   }
 
+  function markPeer(peerId, seenAt = Date.now()) {
+    if (!peerId || peerId === tabId) return;
+    peers.set(peerId, seenAt);
+    if (pendingCleanup?.discoveryComplete === false) {
+      pendingCleanup.peers.add(peerId);
+      publishSignOutMarker(pendingCleanup.marker);
+    }
+  }
+
+  function refreshPeerMembership() {
+    const now = Date.now();
+    try {
+      for (let index = 0; index < localStorage.length; index += 1) {
+        const key = localStorage.key(index);
+        if (!key?.startsWith(presenceKeyPrefix)) continue;
+        const peerId = key.slice(presenceKeyPrefix.length);
+        const seenAt = Number(localStorage.getItem(key) || '0');
+        if (seenAt > 0 && now - seenAt <= peerExpiryMilliseconds)
+          markPeer(peerId, seenAt);
+        else {
+          peers.delete(peerId);
+          localStorage.removeItem(key);
+          index -= 1;
+        }
+      }
+    } catch {
+    }
+    for (const [peerId, seenAt] of peers) {
+      if (now - seenAt > peerExpiryMilliseconds)
+        peers.delete(peerId);
+    }
+  }
+
+  function publishSignOutMarker(marker) {
+    if (typeof BroadcastChannel !== 'function') return false;
+    try {
+      const publisher = channel ?? new BroadcastChannel(channelName);
+      try {
+        publisher.postMessage({ type: 'sign-out', marker });
+        return true;
+      } finally {
+        if (publisher !== channel)
+          publisher.close();
+      }
+    } catch {
+      return false;
+    }
+  }
+
   function handleCleanupAck(message) {
     if (!pendingCleanup ||
         message.marker !== pendingCleanup.marker ||
-        !pendingCleanup.peers.has(message.tabId)) return;
-    pendingCleanup.results.set(message.tabId, message.succeeded === true);
-    if (pendingCleanup.results.get(message.tabId) === false) {
+        !message.tabId ||
+        message.tabId === tabId) return;
+    pendingCleanup.peers.add(String(message.tabId));
+    pendingCleanup.results.set(
+      String(message.tabId),
+      message.succeeded === true);
+    if (pendingCleanup.results.get(String(message.tabId)) === false) {
       pendingCleanup.reject(
         new Error('A browser tab could not complete sign-out cleanup.'));
       return;
     }
-    if ([...pendingCleanup.peers].every(
-        peerId => pendingCleanup.results.get(peerId) === true)) {
-      pendingCleanup.resolve();
-    }
+    pendingCleanup.resolveWhenReady();
   }
 
   function acknowledgeCleanup(marker, succeeded) {
@@ -216,13 +270,12 @@
   }
 
   function beginCleanupWait(marker) {
-    const expectedPeers = new Set(peers);
-    if (expectedPeers.size === 0)
-      return { promise: Promise.resolve(), cancel() {} };
-
+    refreshPeerMembership();
+    const expectedPeers = new Set(peers.keys());
     let resolvePromise;
     let rejectPromise;
     let timeout;
+    let discoveryTimeout;
     const promise = new Promise((resolve, reject) => {
       resolvePromise = resolve;
       rejectPromise = reject;
@@ -231,28 +284,55 @@
       marker,
       peers: expectedPeers,
       results: new Map(),
+      discoveryComplete: false,
+      resolveWhenReady() {
+        if (this.discoveryComplete &&
+            [...this.peers].every(
+              peerId => this.results.get(peerId) === true)) {
+          this.resolve();
+        }
+      },
       resolve() {
         clearTimeout(timeout);
+        clearTimeout(discoveryTimeout);
         if (pendingCleanup === cleanup)
           pendingCleanup = null;
         resolvePromise();
       },
       reject(error) {
         clearTimeout(timeout);
+        clearTimeout(discoveryTimeout);
         if (pendingCleanup === cleanup)
           pendingCleanup = null;
         rejectPromise(error);
       }
     };
-    timeout = setTimeout(
-      () => cleanup.reject(
-        new Error('A browser tab did not acknowledge sign-out cleanup.')),
-      cleanupWaitMilliseconds);
     pendingCleanup = cleanup;
+    discoveryTimeout = setTimeout(() => {
+      if (pendingCleanup !== cleanup) return;
+      cleanup.discoveryComplete = true;
+      cleanup.resolveWhenReady();
+    }, cleanupDiscoveryMilliseconds);
+    timeout = setTimeout(() => {
+      if (pendingCleanup !== cleanup) return;
+      refreshPeerMembership();
+      for (const peerId of cleanup.peers) {
+        if (!peers.has(peerId))
+          cleanup.peers.delete(peerId);
+      }
+      if ([...cleanup.peers].every(
+          peerId => cleanup.results.get(peerId) === true)) {
+        cleanup.resolve();
+      } else {
+        cleanup.reject(
+          new Error('A browser tab did not acknowledge sign-out cleanup.'));
+      }
+    }, cleanupWaitMilliseconds);
     return {
       promise,
       cancel() {
         clearTimeout(timeout);
+        clearTimeout(discoveryTimeout);
         if (pendingCleanup === cleanup)
           pendingCleanup = null;
       }
@@ -272,7 +352,7 @@
             if (event.data?.type === 'presence') {
               const peerId = String(event.data.tabId || '');
               if (!peerId || peerId === tabId) return;
-              peers.add(peerId);
+              markPeer(peerId);
               if (event.data.reply === true)
                 publishPresence(false);
               return;
@@ -318,9 +398,11 @@
             if (!peerId || peerId === tabId) return;
             if (event.newValue === null) {
               peers.delete(peerId);
-            } else if (!peers.has(peerId)) {
-              peers.add(peerId);
-              publishPresence(false);
+            } else {
+              const wasKnown = peers.has(peerId);
+              markPeer(peerId, Number(event.newValue));
+              if (!wasKnown)
+                publishPresence(false);
             }
             return;
           }
@@ -364,10 +446,17 @@
         }
         resumeListenerInstalled = true;
       }
+      if (heartbeatTimer === null &&
+          typeof setInterval === 'function') {
+        heartbeatTimer = setInterval(
+          () => publishPresence(false),
+          peerHeartbeatMilliseconds);
+      }
     },
     async publishSignOut() {
       const marker = createMarker();
       locallyPublishedMarkers.add(marker);
+      publishPresence(true);
       const cleanupWait = beginCleanupWait(marker);
       const intentStored = setLogoutIntent();
       if (!intentStored) {
@@ -375,20 +464,7 @@
         throw new Error('Cross-tab sign-out could not be durably published.');
       }
       const { persisted, storageStored } = persistMarker(marker);
-      let broadcastStored = false;
-      if (typeof BroadcastChannel === 'function') {
-        try {
-          const publisher = channel ?? new BroadcastChannel(channelName);
-          try {
-            publisher.postMessage({ type: 'sign-out', marker });
-            broadcastStored = true;
-          } finally {
-            if (publisher !== channel)
-              publisher.close();
-          }
-        } catch {
-        }
-      }
+      const broadcastStored = publishSignOutMarker(marker);
       if (!persisted || (!broadcastStored && !storageStored)) {
         cleanupWait.cancel();
         throw new Error('Cross-tab sign-out could not be durably published.');

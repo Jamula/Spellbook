@@ -1827,6 +1827,82 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public async Task CompletedSharedProviderLogoutClearsRemotePendingRequest()
+    {
+        var config = CreateRefreshConfig();
+        var hub = new CrossTabAuthSessionHub();
+        var tabA = new AccountSessionBoundary(
+            config,
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: hub.CreateEndpoint());
+        var tabB = new AccountSessionBoundary(
+            config,
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: hub.CreateEndpoint());
+
+        await tabA.SignOutAsync("/settings");
+        Assert.IsNotNull(tabB.PendingProviderLogout);
+        TestChecks.IsTrue(await tabA.ClearPendingProviderLogoutAsync());
+
+        TestChecks.IsTrue(await tabB.RestorePendingProviderLogoutAsync());
+        TestChecks.IsNull(tabB.PendingProviderLogout);
+    }
+
+    [TestMethod]
+    public async Task RemoteSignOutAcknowledgementRejectsIncompleteLocalCleanup()
+    {
+        var config = CreateRefreshConfig();
+        var hub = new CrossTabAuthSessionHub();
+        var tabA = new AccountSessionBoundary(
+            config,
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: hub.CreateEndpoint());
+        var cleanupAttempts = 0;
+        var tabB = new AccountSessionBoundary(
+            config,
+            new FixedTimeProvider(BaseTime),
+            () =>
+            {
+                cleanupAttempts++;
+                throw new InvalidOperationException("private state unavailable");
+            },
+            sessionSignal: hub.CreateEndpoint());
+        tabB.CompleteSignIn(
+            AccountIdentity.Create(Issuer, "auth0|bob", "Bob"),
+            BaseTime.AddMinutes(10));
+
+        await tabA.SignOutAsync("/settings");
+
+        Assert.IsNotNull(tabA.LastCrossTabSignalError);
+        TestChecks.AreEqual(1, cleanupAttempts);
+        Assert.IsNotNull(tabB.PendingProviderLogout);
+    }
+
+    [TestMethod]
+    public void RetainedRefreshGrantRedactsSensitiveValuesFromFormatting()
+    {
+        var type = typeof(AccountSessionBoundary)
+            .GetNestedType(
+                "RetainedRefreshGrant",
+                System.Reflection.BindingFlags.NonPublic);
+        Assert.IsNotNull(type);
+        var grant = Activator.CreateInstance(
+            type,
+            System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.Public |
+            System.Reflection.BindingFlags.NonPublic,
+            binder: null,
+            args: [CreateRefreshConfig(), "secret-refresh-token", "secret-account-key"],
+            culture: null);
+        Assert.IsNotNull(grant);
+
+        var formatted = grant.ToString()!;
+        TestChecks.DoesNotContain("secret-refresh-token", formatted);
+        TestChecks.DoesNotContain("secret-account-key", formatted);
+        TestChecks.Contains("RefreshToken=[REDACTED]", formatted);
+    }
+
+    [TestMethod]
     public async Task CrossTabSignOutPublishesRemoteRevocationFailureForRetry()
     {
         var config = CreateRefreshConfig();

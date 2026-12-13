@@ -60,7 +60,11 @@ public sealed class AccountSessionBoundary
             : SubscribeToCrossTabSignOutAsync();
     }
 
-    public sealed record PendingProviderLogoutRequest(Uri? LogoutUri, string ReturnPath);
+    public sealed record PendingProviderLogoutRequest(
+        Uri? LogoutUri,
+        string ReturnPath,
+        bool IsRemote,
+        string? SignOutGeneration);
 
     public event Action? SessionChanged;
 
@@ -250,15 +254,23 @@ public sealed class AccountSessionBoundary
     {
         pendingProviderLogout = new PendingProviderLogoutRequest(
             logoutUri,
-            SafeReturnUrl.Normalize(returnPath));
+            SafeReturnUrl.Normalize(returnPath),
+            IsRemote: false,
+            SignOutGeneration: null);
     }
 
     public async Task<bool> RestorePendingProviderLogoutAsync(
         Uri? providerLogoutReturnUri = null)
     {
-        if (sessionSignal is null ||
-            !await sessionSignal.HasPendingProviderLogoutAsync())
+        if (sessionSignal is null)
             return true;
+
+        if (!await sessionSignal.HasPendingProviderLogoutAsync())
+        {
+            if (pendingProviderLogout?.IsRemote == true)
+                pendingProviderLogout = null;
+            return true;
+        }
 
         var completionMarker = await sessionSignal.GetSignOutMarkerAsync();
         if (IsProviderLogoutCompletion(
@@ -268,9 +280,14 @@ public sealed class AccountSessionBoundary
             return await ClearPendingProviderLogoutAsync();
         }
 
-        DeferProviderLogout(
-            BuildLogoutUri(completionMarker),
-            "/settings");
+        if (pendingProviderLogout?.IsRemote != false)
+        {
+            pendingProviderLogout = new PendingProviderLogoutRequest(
+                BuildLogoutUri(completionMarker),
+                "/settings",
+                IsRemote: true,
+                completionMarker);
+        }
         return true;
     }
 
@@ -708,7 +725,9 @@ public sealed class AccountSessionBoundary
         await RestorePendingProviderLogoutAsync();
         var cleanupResult =
             await WaitForSignOutRevocationAsync(RemoteSignOutCleanupWait);
-        if (cleanupResult != SignOutCleanupResult.Completed)
+        if (cleanupResult != SignOutCleanupResult.Completed ||
+            pendingPrivateCleanup ||
+            pendingTransactionCleanup)
         {
             throw new InvalidOperationException(
                 $"Remote sign-out cleanup did not complete: {cleanupResult}.");
@@ -952,7 +971,12 @@ public sealed class AccountSessionBoundary
     private sealed record RetainedRefreshGrant(
         OidcClientConfiguration Configuration,
         string RefreshToken,
-        string? RevocationAccountKey);
+        string? RevocationAccountKey)
+    {
+        public override string ToString() =>
+            "RetainedRefreshGrant(Configuration=[REDACTED], RefreshToken=[REDACTED], " +
+            $"RevocationAccountKey={(RevocationAccountKey is null ? "none" : "[REDACTED]")})";
+    }
 
     public AuthorizedOwner RequireAuthorizedOwner(string? expectedOwnerKey = null)
     {

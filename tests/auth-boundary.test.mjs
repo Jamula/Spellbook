@@ -703,7 +703,9 @@ test('cross-tab auth sign-out falls back when BroadcastChannel publishing throws
     BroadcastChannel: ThrowingBroadcastChannel,
     console,
     Date,
-    Math
+    Math,
+    setTimeout,
+    clearTimeout
   });
   vm.runInContext(script, context);
 
@@ -753,7 +755,9 @@ test('cross-tab auth subscription falls back when BroadcastChannel construction 
     BroadcastChannel: ThrowingBroadcastChannel,
     console,
     Date,
-    Math
+    Math,
+    setTimeout,
+    clearTimeout
   });
   vm.runInContext(script, context);
 
@@ -896,7 +900,9 @@ test('cross-tab auth falls back to localStorage when browser cookies throw', asy
     DOMException,
     console,
     Date,
-    Math
+    Math,
+    setTimeout,
+    clearTimeout
   });
   vm.runInContext(script, context);
 
@@ -968,4 +974,124 @@ test('interleaved storage and BroadcastChannel sign-outs are handled once per ma
   channel.onmessage({ data: { type: 'sign-out', marker: 'marker-b' } });
 
   assert.equal(handled, 2);
+});
+
+test('cross-tab sign-out coordinates asynchronously discovered peers', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const channels = [];
+  class DelayedBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      channels.push(this);
+    }
+    postMessage(data) {
+      for (const channel of channels) {
+        if (channel !== this &&
+            channel.name === this.name &&
+            !channel.closed) {
+          setTimeout(() => channel.onmessage?.({ data }), 0);
+        }
+      }
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  function createTab() {
+    const values = new Map();
+    const window = {
+      addEventListener() {
+      }
+    };
+    const localStorage = {
+      getItem(key) {
+        return values.has(key) ? values.get(key) : null;
+      },
+      setItem(key, value) {
+        values.set(key, String(value));
+      },
+      removeItem(key) {
+        values.delete(key);
+      }
+    };
+    const context = vm.createContext({
+      window,
+      document: { cookie: '' },
+      localStorage,
+      location: { protocol: 'https:' },
+      BroadcastChannel: DelayedBroadcastChannel,
+      console,
+      Date,
+      Math,
+      setTimeout,
+      clearTimeout
+    });
+    vm.runInContext(script, context);
+    return window;
+  }
+
+  const tabA = createTab();
+  const tabB = createTab();
+  tabA.spellbookAuthSession.subscribe({
+    invokeMethodAsync: async () => {}
+  });
+  tabB.spellbookAuthSession.subscribe({
+    invokeMethodAsync: async () => {
+      throw new Error('cleanup failed');
+    }
+  });
+
+  await assert.rejects(
+    () => tabA.spellbookAuthSession.publishSignOut(),
+    /could not complete sign-out cleanup/i);
+});
+
+test('cross-tab sign-out expires stale peer presence before waiting', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map([
+    ['spellbook.auth.session.presence.v1.terminated-tab', String(Date.now() - 5000)]
+  ]);
+  const window = {
+    addEventListener() {
+    }
+  };
+  const localStorage = {
+    get length() {
+      return values.size;
+    },
+    getItem(key) {
+      return values.has(key) ? values.get(key) : null;
+    },
+    setItem(key, value) {
+      values.set(key, String(value));
+    },
+    removeItem(key) {
+      values.delete(key);
+    },
+    key(index) {
+      return [...values.keys()][index] ?? null;
+    }
+  };
+  const context = vm.createContext({
+    window,
+    document: { cookie: '' },
+    localStorage,
+    console,
+    Date,
+    Math,
+    setTimeout,
+    clearTimeout
+  });
+  vm.runInContext(script, context);
+  window.spellbookAuthSession.subscribe({
+    invokeMethodAsync: async () => {}
+  });
+
+  const startedAt = Date.now();
+  await window.spellbookAuthSession.publishSignOut();
+  assert.ok(Date.now() - startedAt < 1000);
+  assert.equal(
+    values.has('spellbook.auth.session.presence.v1.terminated-tab'),
+    false);
 });
