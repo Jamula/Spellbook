@@ -805,7 +805,9 @@ test('cross-tab auth subscription rejects when no event transport or durable mar
     BroadcastChannel: ThrowingBroadcastChannel,
     console,
     Date,
-    Math
+    Math,
+    setTimeout,
+    clearTimeout
   });
   vm.runInContext(script, context);
 
@@ -911,7 +913,10 @@ test('cross-tab auth falls back to localStorage when browser cookies throw', asy
   }));
   await window.spellbookAuthSession.publishSignOut();
   assert.equal(window.spellbookAuthSession.hasPendingProviderLogout(), true);
-  assert.doesNotThrow(() => window.spellbookAuthSession.clearPendingProviderLogout());
+  assert.equal(
+    await window.spellbookAuthSession.clearPendingProviderLogout(
+      window.spellbookAuthSession.getSignOutGeneration()),
+    true);
   assert.equal(window.spellbookAuthSession.hasPendingProviderLogout(), false);
 });
 
@@ -1047,7 +1052,7 @@ test('cross-tab sign-out coordinates asynchronously discovered peers', async () 
     /could not complete sign-out cleanup/i);
 });
 
-test('cross-tab sign-out expires stale peer presence before waiting', async () => {
+test('cross-tab sign-out fails closed for stale peer presence', async () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const values = new Map([
     ['spellbook.auth.session.presence.v1.terminated-tab', String(Date.now() - 5000)]
@@ -1088,12 +1093,137 @@ test('cross-tab sign-out expires stale peer presence before waiting', async () =
     invokeMethodAsync: async () => {}
   });
 
-  const startedAt = Date.now();
-  await window.spellbookAuthSession.publishSignOut();
-  assert.ok(Date.now() - startedAt < 1000);
+  await assert.rejects(
+    () => window.spellbookAuthSession.publishSignOut(),
+    /did not acknowledge sign-out cleanup/i);
   assert.equal(
     values.has('spellbook.auth.session.presence.v1.terminated-tab'),
+    true);
+});
+
+test('cross-tab sign-out rejects overlapping publication', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map();
+  const window = {
+    addEventListener() {
+    }
+  };
+  const localStorage = {
+    getItem(key) {
+      return values.has(key) ? values.get(key) : null;
+    },
+    setItem(key, value) {
+      values.set(key, String(value));
+    },
+    removeItem(key) {
+      values.delete(key);
+    }
+  };
+  const context = vm.createContext({
+    window,
+    document: { cookie: '' },
+    localStorage,
+    console,
+    Date,
+    Math,
+    setTimeout,
+    clearTimeout
+  });
+  vm.runInContext(script, context);
+
+  const first = window.spellbookAuthSession.publishSignOut();
+  await assert.rejects(
+    () => window.spellbookAuthSession.publishSignOut(),
+    /already in progress/i);
+  await first;
+});
+
+test('cross-tab subscription cleans a durable marker present at subscribe', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map([
+    ['spellbook.auth.session.sign-out-generation.v1', 'existing-marker'],
+    ['spellbook.auth.session.provider-logout-pending.v1', 'existing-marker']
+  ]);
+  const window = {
+    addEventListener() {
+    }
+  };
+  const localStorage = {
+    getItem(key) {
+      return values.has(key) ? values.get(key) : null;
+    },
+    setItem(key, value) {
+      values.set(key, String(value));
+    },
+    removeItem(key) {
+      values.delete(key);
+    }
+  };
+  const context = vm.createContext({
+    window,
+    document: { cookie: '' },
+    localStorage,
+    console,
+    Date,
+    Math
+  });
+  vm.runInContext(script, context);
+  let cleanups = 0;
+
+  window.spellbookAuthSession.subscribe({
+    invokeMethodAsync: async () => {
+      cleanups += 1;
+    }
+  });
+  await new Promise(resolve => setTimeout(resolve, 0));
+
+  assert.equal(cleanups, 1);
+});
+
+test('provider logout intent clear is generation-conditional', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map();
+  const window = {
+    addEventListener() {
+    }
+  };
+  const localStorage = {
+    getItem(key) {
+      return values.has(key) ? values.get(key) : null;
+    },
+    setItem(key, value) {
+      values.set(key, String(value));
+    },
+    removeItem(key) {
+      values.delete(key);
+    }
+  };
+  const context = vm.createContext({
+    window,
+    document: { cookie: '' },
+    localStorage,
+    console,
+    Date,
+    Math,
+    setTimeout,
+    clearTimeout
+  });
+  vm.runInContext(script, context);
+
+  await window.spellbookAuthSession.publishSignOut();
+  const oldMarker =
+    window.spellbookAuthSession.getSignOutGeneration();
+  values.set(
+    'spellbook.auth.session.sign-out-generation.v1',
+    'newer-marker');
+  values.set(
+    'spellbook.auth.session.provider-logout-pending.v1',
+    'newer-marker');
+
+  assert.equal(
+    await window.spellbookAuthSession.clearPendingProviderLogout(oldMarker),
     false);
+  assert.equal(window.spellbookAuthSession.hasPendingProviderLogout(), true);
 });
 
 test('concurrent cross-tab publications reject without stranding the first caller', async () => {

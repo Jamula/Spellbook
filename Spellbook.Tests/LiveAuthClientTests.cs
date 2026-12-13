@@ -1549,13 +1549,13 @@ public sealed class LiveAuthClientTests
         await controls.Find("button").ClickAsync();
         TestChecks.AreEqual(uriBeforeSignOut, navigation.Uri);
         Assert.IsNotNull(boundary.LastCrossTabSignalError);
-        TestChecks.AreEqual(1, signal.SubscribeCount);
-        TestChecks.AreEqual(1, signal.PublishCount);
+        TestChecks.AreEqual(3, signal.SubscribeCount);
+        TestChecks.AreEqual(0, signal.PublishCount);
 
         signal.FailSubscribe = false;
         await controls.Find("button").ClickAsync();
 
-        TestChecks.AreEqual(2, signal.SubscribeCount);
+        TestChecks.AreEqual(4, signal.SubscribeCount);
         TestChecks.AreEqual(1, signal.PublishCount);
         TestChecks.IsNull(boundary.LastCrossTabSignalError);
         TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
@@ -1577,6 +1577,17 @@ public sealed class LiveAuthClientTests
 
         Assert.IsNotNull(request);
         TestChecks.AreEqual("captured-marker", request.SignOutMarker);
+    }
+
+    [TestMethod]
+    public async Task UnconfiguredBoundaryDefersCrossTabSubscription()
+    {
+        var signal = new ControllableAccountSessionSignal();
+        var boundary = new AccountSessionBoundary(sessionSignal: signal);
+
+        TestChecks.AreEqual(0, signal.SubscribeCount);
+        TestChecks.IsTrue(await boundary.EnsureCrossTabSubscriptionAsync());
+        TestChecks.AreEqual(1, signal.SubscribeCount);
     }
 
     [TestMethod]
@@ -1712,13 +1723,16 @@ public sealed class LiveAuthClientTests
             .Add(component => component.Session, boundary)
             .Add(component => component.OnSignInRequested, request =>
                 startedRequest = request));
-
         TestChecks.Contains("Retry sign-out", controls.Find("button").TextContent);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var initialUri = navigation.Uri;
         signal.PendingProviderLogoutIntent = false;
         await controls.Find("button").ClickAsync();
 
         TestChecks.IsNull(startedRequest);
         TestChecks.IsNull(boundary.PendingProviderLogout);
+        TestChecks.AreEqual(initialUri, navigation.Uri);
+        TestChecks.AreEqual(0, signal.PublishCount);
         TestChecks.Contains("Sign in", controls.Find("button").TextContent);
     }
 
@@ -1921,6 +1935,29 @@ public sealed class LiveAuthClientTests
         TestChecks.AreEqual(
             "published-marker-1",
             boundary.PendingProviderLogout.SignOutGeneration);
+    }
+
+    [TestMethod]
+    public async Task ClearPendingProviderLogoutDoesNotClearNewerGeneration()
+    {
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingProviderLogoutIntent = true,
+            SignOutMarker = "newer-marker"
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        boundary.DeferProviderLogout(
+            boundary.BuildLogoutUri("older-marker"),
+            "/settings");
+
+        TestChecks.IsFalse(
+            await boundary.ClearPendingProviderLogoutAsync("older-marker"));
+        TestChecks.IsTrue(signal.PendingProviderLogoutIntent);
+        Assert.IsNotNull(boundary.PendingProviderLogout);
+        TestChecks.AreEqual(1, signal.ClearPendingProviderLogoutCount);
     }
 
     [TestMethod]
@@ -2446,18 +2483,30 @@ public sealed class LiveAuthClientTests
             return Task.CompletedTask;
         }
 
-        public async ValueTask PublishSignOutAsync(CancellationToken cancellationToken = default) =>
+        public async ValueTask<string> PublishSignOutAsync(
+            CancellationToken cancellationToken = default)
+        {
             await hub.PublishAsync(this);
+            return hub.SignOutMarker;
+        }
 
         public ValueTask<bool> HasPendingProviderLogoutAsync(
             CancellationToken cancellationToken = default) =>
             ValueTask.FromResult(hub.PendingProviderLogoutIntent);
 
-        public ValueTask ClearPendingProviderLogoutAsync(
+        public ValueTask<bool> ClearPendingProviderLogoutAsync(
+            string expectedSignOutGeneration,
             CancellationToken cancellationToken = default)
         {
+            if (!string.Equals(
+                    hub.SignOutMarker,
+                    expectedSignOutGeneration,
+                    StringComparison.Ordinal))
+            {
+                return ValueTask.FromResult(false);
+            }
             hub.PendingProviderLogoutIntent = false;
-            return ValueTask.CompletedTask;
+            return ValueTask.FromResult(true);
         }
 
         public ValueTask<string> GetSignOutMarkerAsync(
@@ -2489,21 +2538,23 @@ public sealed class LiveAuthClientTests
             return Task.CompletedTask;
         }
 
-        public ValueTask PublishSignOutAsync(CancellationToken cancellationToken = default)
+        public ValueTask<string> PublishSignOutAsync(
+            CancellationToken cancellationToken = default)
         {
             PublishCount++;
             if (FailPublish)
                 throw new Microsoft.JSInterop.JSException("sign-out marker unavailable");
             PendingProviderLogoutIntent = true;
             SignOutMarker = $"published-marker-{PublishCount}";
-            return ValueTask.CompletedTask;
+            return ValueTask.FromResult(SignOutMarker);
         }
 
         public ValueTask<bool> HasPendingProviderLogoutAsync(
             CancellationToken cancellationToken = default) =>
             ValueTask.FromResult(PendingProviderLogoutIntent);
 
-        public ValueTask ClearPendingProviderLogoutAsync(
+        public ValueTask<bool> ClearPendingProviderLogoutAsync(
+            string expectedSignOutGeneration,
             CancellationToken cancellationToken = default)
         {
             ClearPendingProviderLogoutCount++;
@@ -2513,8 +2564,15 @@ public sealed class LiveAuthClientTests
                 throw new Microsoft.JSInterop.JSException(
                     "provider logout recovery unavailable");
             }
+            if (!string.Equals(
+                    SignOutMarker,
+                    expectedSignOutGeneration,
+                    StringComparison.Ordinal))
+            {
+                return ValueTask.FromResult(false);
+            }
             PendingProviderLogoutIntent = false;
-            return ValueTask.CompletedTask;
+            return ValueTask.FromResult(true);
         }
 
         public ValueTask<string> GetSignOutMarkerAsync(
@@ -2531,16 +2589,18 @@ public sealed class LiveAuthClientTests
             CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
-        public async ValueTask PublishSignOutAsync(
+        public async ValueTask<string> PublishSignOutAsync(
             CancellationToken cancellationToken = default)
         {
             publishStarted.TrySetResult();
             await releasePublish.Task;
+            return "published-marker";
         }
     }
 
     private sealed class BlockingMarkerSessionSignal : IAccountSessionSignal
     {
+        private int markerReadCount;
         private readonly TaskCompletionSource markerReadStarted =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource releaseMarkerRead =
@@ -2553,13 +2613,15 @@ public sealed class LiveAuthClientTests
             CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
-        public ValueTask PublishSignOutAsync(
+        public ValueTask<string> PublishSignOutAsync(
             CancellationToken cancellationToken = default) =>
-            ValueTask.CompletedTask;
+            ValueTask.FromResult("published-marker");
 
         public async ValueTask<string> GetSignOutMarkerAsync(
             CancellationToken cancellationToken = default)
         {
+            if (Interlocked.Increment(ref markerReadCount) > 1)
+                return "published-marker";
             markerReadStarted.TrySetResult();
             await releaseMarkerRead.Task.WaitAsync(cancellationToken);
             return "marker";

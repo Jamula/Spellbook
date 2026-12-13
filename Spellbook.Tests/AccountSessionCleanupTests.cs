@@ -376,10 +376,11 @@ public sealed class AccountSessionCleanupTests
             CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
-        public ValueTask PublishSignOutAsync(CancellationToken cancellationToken = default)
+        public ValueTask<string> PublishSignOutAsync(
+            CancellationToken cancellationToken = default)
         {
             PublishCount++;
-            return ValueTask.CompletedTask;
+            return ValueTask.FromResult("published-marker");
         }
     }
 }

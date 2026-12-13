@@ -20,7 +20,7 @@ public sealed class AccountSessionBoundary
     private readonly IAccountSessionSignal? sessionSignal;
     private Task crossTabSubscriptionTask;
     private bool crossTabSubscribed;
-    private bool? lastCrossTabPublishSucceeded;
+    private string? lastSuccessfulCrossTabPublishGeneration;
     private readonly SemaphoreSlim refreshGate = new(1, 1);
     private readonly object revocationSync = new();
     private readonly List<Task> signOutRevocationTasks = [];
@@ -55,7 +55,8 @@ public sealed class AccountSessionBoundary
         this.transactionStore = transactionStore;
         this.tokenClient = tokenClient;
         this.sessionSignal = sessionSignal;
-        crossTabSubscriptionTask = sessionSignal is null
+        crossTabSubscriptionTask = sessionSignal is null ||
+            configuration is null
             ? Task.CompletedTask
             : SubscribeToCrossTabSignOutAsync();
     }
@@ -277,7 +278,7 @@ public sealed class AccountSessionBoundary
                 providerLogoutReturnUri,
                 completionMarker))
         {
-            return await ClearPendingProviderLogoutAsync();
+            return await ClearPendingProviderLogoutAsync(completionMarker);
         }
 
         if (pendingProviderLogout?.IsRemote != false)
@@ -296,7 +297,8 @@ public sealed class AccountSessionBoundary
         return true;
     }
 
-    public async Task<bool> ClearPendingProviderLogoutAsync()
+    public async Task<bool> ClearPendingProviderLogoutAsync(
+        string? expectedSignOutGeneration = null)
     {
         if (sessionSignal is null)
         {
@@ -306,7 +308,13 @@ public sealed class AccountSessionBoundary
 
         try
         {
-            await sessionSignal.ClearPendingProviderLogoutAsync();
+            expectedSignOutGeneration ??=
+                await sessionSignal.GetSignOutMarkerAsync();
+            if (!await sessionSignal.ClearPendingProviderLogoutAsync(
+                    expectedSignOutGeneration))
+            {
+                return false;
+            }
             pendingProviderLogout = null;
             LastCrossTabSignalError = null;
             return true;
@@ -677,7 +685,12 @@ public sealed class AccountSessionBoundary
             if (pending.IsRemote)
                 return true;
 
-            var published = lastCrossTabPublishSucceeded == true ||
+            var currentGeneration =
+                await sessionSignal.GetSignOutMarkerAsync();
+            var published = string.Equals(
+                    lastSuccessfulCrossTabPublishGeneration,
+                    currentGeneration,
+                    StringComparison.Ordinal) ||
                 await PublishCrossTabSignOutAsync();
             if (!published)
                 return false;
@@ -712,18 +725,19 @@ public sealed class AccountSessionBoundary
         if (sessionSignal is null)
             return true;
 
-        await crossTabSubscriptionTask;
+        if (!await EnsureCrossTabSubscriptionAsync())
+            return false;
         try
         {
-            await sessionSignal.PublishSignOutAsync(CancellationToken.None);
-            lastCrossTabPublishSucceeded = true;
+            lastSuccessfulCrossTabPublishGeneration =
+                await sessionSignal.PublishSignOutAsync(CancellationToken.None);
             if (crossTabSubscribed)
                 LastCrossTabSignalError = null;
             return crossTabSubscribed;
         }
         catch (Exception ex) when (ex is JSException or InvalidOperationException)
         {
-            lastCrossTabPublishSucceeded = false;
+            lastSuccessfulCrossTabPublishGeneration = null;
             LastCrossTabSignalError = ex;
             return false;
         }

@@ -5,11 +5,14 @@ namespace Spellbook.Services;
 public interface IAccountSessionSignal
 {
     Task SubscribeAsync(Func<Task> onRemoteSignOut, CancellationToken cancellationToken = default);
-    ValueTask PublishSignOutAsync(CancellationToken cancellationToken = default);
+    ValueTask<string> PublishSignOutAsync(
+        CancellationToken cancellationToken = default);
     ValueTask<bool> HasPendingProviderLogoutAsync(CancellationToken cancellationToken = default) =>
         ValueTask.FromResult(false);
-    ValueTask ClearPendingProviderLogoutAsync(CancellationToken cancellationToken = default) =>
-        ValueTask.CompletedTask;
+    ValueTask<bool> ClearPendingProviderLogoutAsync(
+        string expectedSignOutGeneration,
+        CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult(true);
     ValueTask<string> GetSignOutMarkerAsync(CancellationToken cancellationToken = default) =>
         ValueTask.FromResult(string.Empty);
 }
@@ -39,8 +42,9 @@ public sealed class BrowserAccountSessionSignal(IJSRuntime js) : IAccountSession
         }
     }
 
-    public ValueTask PublishSignOutAsync(CancellationToken cancellationToken = default) =>
-        js.InvokeVoidAsync(
+    public ValueTask<string> PublishSignOutAsync(
+        CancellationToken cancellationToken = default) =>
+        js.InvokeAsync<string>(
             "spellbookAuthSession.publishSignOut",
             cancellationToken);
 
@@ -50,11 +54,13 @@ public sealed class BrowserAccountSessionSignal(IJSRuntime js) : IAccountSession
             "spellbookAuthSession.hasPendingProviderLogout",
             cancellationToken);
 
-    public ValueTask ClearPendingProviderLogoutAsync(
+    public ValueTask<bool> ClearPendingProviderLogoutAsync(
+        string expectedSignOutGeneration,
         CancellationToken cancellationToken = default) =>
-        js.InvokeVoidAsync(
+        js.InvokeAsync<bool>(
             "spellbookAuthSession.clearPendingProviderLogout",
-            cancellationToken);
+            cancellationToken,
+            expectedSignOutGeneration);
 
     public ValueTask<string> GetSignOutMarkerAsync(
         CancellationToken cancellationToken = default) =>

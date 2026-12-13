@@ -8,13 +8,13 @@
   const presenceKeyPrefix = 'spellbook.auth.session.presence.v1.';
   const cleanupAckKeyPrefix = 'spellbook.auth.session.cleanup-ack.v1.';
   const cleanupWaitMilliseconds = 1250;
-  const cleanupDiscoveryMilliseconds = 100;
   const peerHeartbeatMilliseconds = 500;
-  const peerExpiryMilliseconds = 1500;
+  const logoutIntentLockName = 'spellbook.auth.session.provider-logout-lock.v1';
   const tabId = createMarker();
   const signOutHandlers = [];
   const locallyPublishedMarkers = new Set();
   const peers = new Map();
+  const handledMarkers = new Set();
   let channel = null;
   let pendingCleanup = null;
   let heartbeatTimer = null;
@@ -68,8 +68,35 @@
     return { persisted, storageStored };
   }
 
-  function setLogoutIntent() {
-    const marker = 'pending';
+  function readCookie(name) {
+    if (typeof document === 'undefined') return '';
+    try {
+      const match = (document.cookie || '')
+        .split(';')
+        .map(value => value.trim())
+        .find(value => value.startsWith(`${name}=`));
+      return match?.slice(name.length + 1) ?? '';
+    } catch {
+      return '';
+    }
+  }
+
+  function readLogoutIntentGenerations() {
+    const generations = [];
+    try {
+      const value = localStorage.getItem(logoutIntentKey);
+      if (value)
+        generations.push(value);
+    } catch {
+    }
+    const cookieValue = readCookie(
+      'spellbook-auth-provider-logout-pending');
+    if (cookieValue)
+      generations.push(cookieValue);
+    return [...new Set(generations)];
+  }
+
+  function setLogoutIntent(marker) {
     let storageStored = false;
     try {
       localStorage.setItem(logoutIntentKey, marker);
@@ -83,29 +110,24 @@
         `spellbook-auth-provider-logout-pending=${marker}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
     } catch {
     }
-    return storageStored || hasLogoutIntent();
+    return storageStored ||
+      readLogoutIntentGenerations().includes(marker);
   }
 
   function hasLogoutIntent() {
-    let storagePending = false;
-    try {
-      storagePending = localStorage.getItem(logoutIntentKey) === 'pending';
-    } catch {
-    }
-    let cookiePending = false;
-    if (typeof document !== 'undefined') {
-      try {
-        cookiePending = (document.cookie || '')
-          .split(';')
-          .map(value => value.trim())
-          .includes('spellbook-auth-provider-logout-pending=pending');
-      } catch {
-      }
-    }
-    return storagePending || cookiePending;
+    return readLogoutIntentGenerations().length > 0;
   }
 
-  function clearLogoutIntent() {
+  function clearLogoutIntent(expectedSignOutGeneration) {
+    const generations = readLogoutIntentGenerations();
+    if (generations.length === 0)
+      return true;
+    if (expectedSignOutGeneration === '' ||
+        generations.some(
+          generation => generation !== expectedSignOutGeneration) ||
+        !readDurableMarkers().includes(expectedSignOutGeneration)) {
+      return false;
+    }
     try {
       localStorage.removeItem(logoutIntentKey);
     } catch {
@@ -116,6 +138,15 @@
     } catch {
     }
     return !hasLogoutIntent();
+  }
+
+  async function withLogoutIntentLock(action) {
+    if (globalThis.navigator?.locks?.request) {
+      return globalThis.navigator.locks.request(
+        logoutIntentLockName,
+        action);
+    }
+    return action();
   }
 
   function getPersistenceCapabilities() {
@@ -185,33 +216,24 @@
   function markPeer(peerId, seenAt = Date.now()) {
     if (!peerId || peerId === tabId) return;
     peers.set(peerId, seenAt);
-    if (pendingCleanup?.discoveryComplete === false) {
+    if (pendingCleanup) {
       pendingCleanup.peers.add(peerId);
       publishSignOutMarker(pendingCleanup.marker);
     }
   }
 
   function refreshPeerMembership() {
-    const now = Date.now();
     try {
       for (let index = 0; index < localStorage.length; index += 1) {
         const key = localStorage.key(index);
         if (!key?.startsWith(presenceKeyPrefix)) continue;
         const peerId = key.slice(presenceKeyPrefix.length);
         const seenAt = Number(localStorage.getItem(key) || '0');
-        if (seenAt > 0 && now - seenAt <= peerExpiryMilliseconds)
+        if (seenAt > 0) {
           markPeer(peerId, seenAt);
-        else {
-          peers.delete(peerId);
-          localStorage.removeItem(key);
-          index -= 1;
         }
       }
     } catch {
-    }
-    for (const [peerId, seenAt] of peers) {
-      if (now - seenAt > peerExpiryMilliseconds)
-        peers.delete(peerId);
     }
   }
 
@@ -275,7 +297,6 @@
     let resolvePromise;
     let rejectPromise;
     let timeout;
-    let discoveryTimeout;
     const promise = new Promise((resolve, reject) => {
       resolvePromise = resolve;
       rejectPromise = reject;
@@ -284,42 +305,29 @@
       marker,
       peers: expectedPeers,
       results: new Map(),
-      discoveryComplete: false,
       resolveWhenReady() {
-        if (this.discoveryComplete &&
-            [...this.peers].every(
+        if ([...this.peers].every(
               peerId => this.results.get(peerId) === true)) {
           this.resolve();
         }
       },
       resolve() {
         clearTimeout(timeout);
-        clearTimeout(discoveryTimeout);
         if (pendingCleanup === cleanup)
           pendingCleanup = null;
         resolvePromise();
       },
       reject(error) {
         clearTimeout(timeout);
-        clearTimeout(discoveryTimeout);
         if (pendingCleanup === cleanup)
           pendingCleanup = null;
         rejectPromise(error);
       }
     };
     pendingCleanup = cleanup;
-    discoveryTimeout = setTimeout(() => {
-      if (pendingCleanup !== cleanup) return;
-      cleanup.discoveryComplete = true;
-      cleanup.resolveWhenReady();
-    }, cleanupDiscoveryMilliseconds);
     timeout = setTimeout(() => {
       if (pendingCleanup !== cleanup) return;
       refreshPeerMembership();
-      for (const peerId of cleanup.peers) {
-        if (!peers.has(peerId))
-          cleanup.peers.delete(peerId);
-      }
       if ([...cleanup.peers].every(
           peerId => cleanup.results.get(peerId) === true)) {
         cleanup.resolve();
@@ -332,7 +340,6 @@
       promise,
       cancel() {
         clearTimeout(timeout);
-        clearTimeout(discoveryTimeout);
         if (pendingCleanup === cleanup)
           pendingCleanup = null;
       }
@@ -389,6 +396,7 @@
           .then(
             () => acknowledgeCleanup(marker, true),
             () => {
+              handledMarkers.delete(marker);
               acknowledgeCleanup(marker, false);
               console.error('Could not process a cross-tab account sign-out event.');
             });
@@ -455,6 +463,7 @@
           () => publishPresence(false),
           peerHeartbeatMilliseconds);
       }
+      readDurableMarkers().forEach(marker => handleSignOut(marker, true));
     },
     async publishSignOut() {
       if (pendingCleanup !== null)
@@ -463,18 +472,23 @@
       locallyPublishedMarkers.add(marker);
       publishPresence(true);
       const cleanupWait = beginCleanupWait(marker);
-      const intentStored = setLogoutIntent();
+      const { intentStored, persisted, storageStored } =
+        await withLogoutIntentLock(() => {
+          const intentStored = setLogoutIntent(marker);
+          const persistedState = persistMarker(marker);
+          return { intentStored, ...persistedState };
+        });
       if (!intentStored) {
         cleanupWait.cancel();
         throw new Error('Cross-tab sign-out could not be durably published.');
       }
-      const { persisted, storageStored } = persistMarker(marker);
       const broadcastStored = publishSignOutMarker(marker);
       if (!persisted || (!broadcastStored && !storageStored)) {
         cleanupWait.cancel();
         throw new Error('Cross-tab sign-out could not be durably published.');
       }
       await cleanupWait.promise;
+      return marker;
     },
     getSignOutGeneration() {
       return readMarker();
@@ -482,9 +496,9 @@
     hasPendingProviderLogout() {
       return hasLogoutIntent();
     },
-    clearPendingProviderLogout() {
-      if (!clearLogoutIntent())
-        throw new Error('Cross-tab sign-out recovery state could not be cleared.');
+    async clearPendingProviderLogout(expectedSignOutGeneration) {
+      return withLogoutIntentLock(
+        () => clearLogoutIntent(expectedSignOutGeneration));
     }
   };
 })();
