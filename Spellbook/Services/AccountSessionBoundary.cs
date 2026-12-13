@@ -282,6 +282,11 @@ public sealed class AccountSessionBoundary
 
         if (pendingProviderLogout?.IsRemote != false)
         {
+            if (!await sessionSignal.HasPendingProviderLogoutAsync())
+            {
+                pendingProviderLogout = null;
+                return true;
+            }
             pendingProviderLogout = new PendingProviderLogoutRequest(
                 BuildLogoutUri(completionMarker),
                 "/settings",
@@ -667,18 +672,26 @@ public sealed class AccountSessionBoundary
 
         if (!await EnsureCrossTabSubscriptionAsync())
             return false;
-        var published = lastCrossTabPublishSucceeded == true ||
-            await PublishCrossTabSignOutAsync();
-        if (!published)
-            return false;
         if (pendingProviderLogout is { } pending)
         {
+            if (pending.IsRemote)
+                return true;
+
+            var published = lastCrossTabPublishSucceeded == true ||
+                await PublishCrossTabSignOutAsync();
+            if (!published)
+                return false;
+            var completionMarker =
+                await sessionSignal.GetSignOutMarkerAsync();
             pendingProviderLogout = pending with
             {
-                LogoutUri = await BuildLogoutUriAsync()
+                LogoutUri = BuildLogoutUri(completionMarker),
+                SignOutGeneration = completionMarker
             };
+            return true;
         }
-        return true;
+
+        return await PublishCrossTabSignOutAsync();
     }
 
     public async Task<bool> EnsureCrossTabSubscriptionAsync()

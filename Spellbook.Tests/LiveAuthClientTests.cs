@@ -1689,7 +1689,7 @@ public sealed class LiveAuthClientTests
 
         TestChecks.IsNull(startedRequest);
         Assert.IsNotNull(boundary.PendingProviderLogout);
-        TestChecks.AreEqual(1, signal.PublishCount);
+        TestChecks.AreEqual(0, signal.PublishCount);
         TestChecks.AreEqual(0, signal.ClearPendingProviderLogoutCount);
         TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
     }
@@ -1753,7 +1753,7 @@ public sealed class LiveAuthClientTests
         context.Render<LoginCallback>();
 
         TestChecks.IsFalse(tokenCalled);
-        TestChecks.AreEqual(1, signal.PublishCount);
+        TestChecks.AreEqual(0, signal.PublishCount);
         TestChecks.AreEqual(0, signal.ClearPendingProviderLogoutCount);
         TestChecks.IsTrue(signal.PendingProviderLogoutIntent);
         Assert.IsNotNull(boundary.PendingProviderLogout);
@@ -1846,6 +1846,53 @@ public sealed class LiveAuthClientTests
 
         TestChecks.IsTrue(await tabB.RestorePendingProviderLogoutAsync());
         TestChecks.IsNull(tabB.PendingProviderLogout);
+    }
+
+    [TestMethod]
+    public async Task RetryCrossTabSignOutDoesNotRepublishRemotePendingRequest()
+    {
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingProviderLogoutIntent = true,
+            SignOutMarker = "remote-marker"
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+
+        TestChecks.IsTrue(await boundary.RestorePendingProviderLogoutAsync());
+        Assert.IsNotNull(boundary.PendingProviderLogout);
+        TestChecks.IsTrue(boundary.PendingProviderLogout.IsRemote);
+        TestChecks.AreEqual("remote-marker", boundary.PendingProviderLogout.SignOutGeneration);
+
+        TestChecks.IsTrue(await boundary.RetryCrossTabSignOutAsync());
+        TestChecks.AreEqual(0, signal.PublishCount);
+    }
+
+    [TestMethod]
+    public async Task RetryCrossTabSignOutRepublishesOnlyLocalPendingRequest()
+    {
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingProviderLogoutIntent = true,
+            SignOutMarker = "local-marker"
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        boundary.DeferProviderLogout(
+            boundary.BuildLogoutUri("local-marker"),
+            "/settings");
+
+        TestChecks.IsTrue(await boundary.RetryCrossTabSignOutAsync());
+        TestChecks.AreEqual(1, signal.PublishCount);
+        Assert.IsNotNull(boundary.PendingProviderLogout);
+        TestChecks.IsFalse(boundary.PendingProviderLogout.IsRemote);
+        TestChecks.AreEqual(
+            "published-marker-1",
+            boundary.PendingProviderLogout.SignOutGeneration);
     }
 
     [TestMethod]
