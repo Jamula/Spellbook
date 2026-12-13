@@ -10,6 +10,8 @@ public interface IAccountSessionSignal
         ValueTask.FromResult(false);
     ValueTask ClearPendingProviderLogoutAsync(CancellationToken cancellationToken = default) =>
         ValueTask.CompletedTask;
+    ValueTask<string> GetSignOutMarkerAsync(CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult(string.Empty);
 }
 
 public sealed class BrowserAccountSessionSignal(IJSRuntime js) : IAccountSessionSignal
@@ -52,6 +54,12 @@ public sealed class BrowserAccountSessionSignal(IJSRuntime js) : IAccountSession
         CancellationToken cancellationToken = default) =>
         js.InvokeVoidAsync(
             "spellbookAuthSession.clearPendingProviderLogout",
+            cancellationToken);
+
+    public ValueTask<string> GetSignOutMarkerAsync(
+        CancellationToken cancellationToken = default) =>
+        js.InvokeAsync<string>(
+            "spellbookAuthSession.getSignOutGeneration",
             cancellationToken);
 
     private sealed class SignalRelay(Func<Task> onRemoteSignOut)

@@ -243,7 +243,8 @@ public sealed record PkceAuthRequest(
     string CodeChallenge,
     string ReturnUrl,
     DateTimeOffset CreatedAtUtc,
-    DateTimeOffset ExpiresAtUtc)
+    DateTimeOffset ExpiresAtUtc,
+    string? SignOutMarker = null)
 {
     public override string ToString() =>
         $"PkceAuthRequest(ReturnUrl={ReturnUrl}, ExpiresAtUtc={ExpiresAtUtc:O}, Secrets=[REDACTED])";

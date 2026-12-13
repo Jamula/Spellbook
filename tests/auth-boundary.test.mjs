@@ -406,6 +406,15 @@ test('browser auth transaction store persists single-use entries and durably inv
   store.save(txKey, '{"state":"pre-sign-out"}', genKey, signOutGenKey);
   localStorage.setItem(signOutGenKey, '1');
   assert.equal(store.take(txKey, genKey, signOutGenKey), null);
+
+  assert.throws(
+    () => store.save(
+      txKey,
+      JSON.stringify({ SignOutMarker: 'older-marker' }),
+      genKey,
+      signOutGenKey),
+    /marker changed/i);
+  assert.equal(sessionStorage.getItem(txKey), null);
 });
 
 test('cross-tab auth sign-out publishes only a token-free event marker', () => {

@@ -1562,6 +1562,24 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public async Task BeginSignInCapturesCurrentCrossTabSignOutMarker()
+    {
+        var signal = new ControllableAccountSessionSignal
+        {
+            SignOutMarker = "captured-marker"
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+
+        var request = await boundary.BeginSignInAsync("/settings");
+
+        Assert.IsNotNull(request);
+        TestChecks.AreEqual("captured-marker", request.SignOutMarker);
+    }
+
+    [TestMethod]
     public async Task AccountControlsRestoresPersistedProviderLogoutIntentAfterReload()
     {
         using var context = new BunitContext();
@@ -2105,6 +2123,7 @@ public sealed class LiveAuthClientTests
         public bool FailSubscribe { get; set; }
         public bool FailPublish { get; set; }
         public bool PendingProviderLogoutIntent { get; set; }
+        public string SignOutMarker { get; set; } = "";
         public int SubscribeCount { get; private set; }
         public int PublishCount { get; private set; }
         public int ClearPendingProviderLogoutCount { get; private set; }
@@ -2138,6 +2157,10 @@ public sealed class LiveAuthClientTests
             PendingProviderLogoutIntent = false;
             return ValueTask.CompletedTask;
         }
+
+        public ValueTask<string> GetSignOutMarkerAsync(
+            CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(SignOutMarker);
     }
 
     private sealed class BlockingPublishSessionSignal(

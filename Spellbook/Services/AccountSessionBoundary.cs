@@ -179,10 +179,14 @@ public sealed class AccountSessionBoundary
             return null;
         }
 
+        var signOutMarker = sessionSignal is null
+            ? null
+            : await sessionSignal.GetSignOutMarkerAsync(cancellationToken);
         var request = PkceAuthFlow.CreateAuthorizationRequest(
-            configuration,
-            returnUrl,
-            timeProvider.GetUtcNow());
+                configuration,
+                returnUrl,
+                timeProvider.GetUtcNow())
+            with { SignOutMarker = signOutMarker };
 
         signInAttemptGeneration++;
         if (transactionStore is not null)

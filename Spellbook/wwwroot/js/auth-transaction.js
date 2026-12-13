@@ -4,6 +4,13 @@ window.spellbookAuthTransaction = {
     const signOutGeneration =
       window.spellbookAuthSession?.getSignOutGeneration?.() ??
       localStorage.getItem(signOutGenerationKey) ?? '';
+    const transaction = JSON.parse(value);
+    if (transaction.SignOutMarker !== undefined &&
+        transaction.SignOutMarker !== null &&
+        transaction.SignOutMarker !== signOutGeneration) {
+      sessionStorage.removeItem(key);
+      throw new Error('The sign-out marker changed before the sign-in transaction was saved.');
+    }
     sessionStorage.setItem(
       key,
       JSON.stringify({ generation, signOutGeneration, payload: value }));

@@ -8,6 +8,7 @@
   const signOutHandlers = [];
   let channel = null;
   let storageListenerInstalled = false;
+  let resumeListenerInstalled = false;
 
   function readCookieMarker() {
     if (typeof document === 'undefined') return '';
@@ -165,6 +166,23 @@
           signOutHandlers.forEach(handler => handler(String(event.newValue)));
         });
         storageListenerInstalled = true;
+      }
+      if (!resumeListenerInstalled) {
+        const reconcileMarkers = () => {
+          const markers = readDurableMarkers();
+          signOutHandlers.forEach(handler => {
+            markers.forEach(marker => handler(marker));
+          });
+        };
+        window.addEventListener('pageshow', reconcileMarkers);
+        if (typeof document !== 'undefined' &&
+            typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible')
+              reconcileMarkers();
+          });
+        }
+        resumeListenerInstalled = true;
       }
     },
     publishSignOut() {
