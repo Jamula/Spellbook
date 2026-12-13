@@ -1,6 +1,6 @@
 # Deploy Spellbook to Cloudflare Pages (free-first)
 
-Spellbook is a **static .NET 10 Blazor WebAssembly** app. No server process or database is needed for its current features. Hosting must remain on a free tier, with paid features disabled unless the owner explicitly approves them.
+Spellbook is a **static .NET 10 Blazor WebAssembly** app. No server process or database is needed for its current features. After a successful HTTPS load, its service worker caches the versioned Blazor app shell so a previously visited installation can reload offline; deck edits remain in browser `localStorage`. Network-backed card lookup and account features still require connectivity. Hosting must remain on a free tier, with paid features disabled unless the owner explicitly approves them.
 
 ## Build locally or in GitHub Actions
 
@@ -54,7 +54,8 @@ When the Pages project exists and the user chooses to automate releases, create 
 3. Export JSON to Files and import it again.
 4. Confirm the file picker can select a photo and video (the starter **does not recognize cards**).
 5. Add the web app to the Home Screen and test launching it.
-6. Check that no external images/videos or deck data are uploaded during ordinary editing.
+6. Disconnect the network, relaunch the installed app, add or edit a disposable deck, reload, and confirm the local changes survive.
+7. Check that no external images/videos or deck data are uploaded during ordinary editing.
 
 **Data caution:** Decks live in the current browser's localStorage. They are not automatically synchronized to another device, and clearing Safari site data can erase them. Export backups regularly.
 

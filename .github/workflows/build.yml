@@ -94,6 +94,8 @@ jobs:
           ./tests/browser/node_modules/.bin/playwright install --with-deps webkit
       - name: Run iPhone WebKit smoke against published static output
         id: webkit-smoke
+        env:
+          SPELLBOOK_STATIC_ROOT: release-site/site
         run: |
           python3 -m http.server 4173 --bind 127.0.0.1 --directory release-site/site >/tmp/spellbook-http.log 2>&1 &
           set +e
@@ -141,6 +143,8 @@ jobs:
       - name: Verify iPhone PWA metadata
         run: |
           test -s release-site/site/manifest.webmanifest
+          test -s release-site/site/service-worker.js
+          test -s release-site/site/service-worker-assets.js
           test -s release-site/site/icons/spellbook.svg
           test -s release-site/site/icons/spellbook-192.png
           test -s release-site/site/icons/spellbook-512.png
@@ -273,6 +277,8 @@ jobs:
         run: node --test tests/storage-backup.test.mjs
       - name: Test branded shortlinks contract
         run: node --test tests/shortlinks.test.mjs
+      - name: Verify SoftwareFactory wiring contract
+        run: node --test tests/softwarefactory-wiring.test.mjs
       - name: Test with Cobertura coverage
         id: tests
         run: >-

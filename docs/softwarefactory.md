@@ -7,6 +7,24 @@ shadow mode; it does not enqueue or merge pull requests. The caller does not
 yet supply the exact-head coverage evidence needed for eligible shadow
 decisions.
 
+The reusable automode and telemetry workflows consume default-branch policy and
+repository metadata under read-only `GITHUB_TOKEN` permissions. A policy at
+`mode: "disabled"` or with `killSwitch: true`, or the shared
+`vars.FACTORY_KILL_SWITCH=true`, disables factory evaluation across those
+reusable workflows. Each caller's `enabled` input stops only that caller; it
+does not stop peer callers. The pinned implementations still validate policy
+and emit an explicitly disabled receipt when disabled, so rollback should be
+verified by receipt status rather than treating every disabled workflow as
+unstarted. The caller's `validate-policy` job executes the proposed tree's
+Node wiring test, but its token remains read-only. Other workflows are
+outside this guarantee: for example, `build.yml` executes pull-request tests
+with `code-quality: write`.
+
+The synthetic shadow replay is pinned separately, does not consume the
+consumer policy, and does not observe the automode/telemetry stop inputs or
+`FACTORY_KILL_SWITCH`. It runs the pinned factory's synthetic tests with
+read-only contents access; stopping it requires disabling the replay workflow.
+
 The callers and their `factory_ref` inputs must use the same reviewed 40-hex
 SoftwareFactory commit. Dependabot checks GitHub Actions weekly; review and
 update all matching pins together. On pull requests the local wiring test
@@ -17,9 +35,15 @@ those workflows.
 
 The Live Board caller deploys only a verified bundle from `main`; enabling it
 does not itself establish a working GitHub Pages site. The owner opted in to
-learning receipts. The pinned telemetry implementation stores sanitized
-artifacts in this repository's Actions storage; it does not export them to
-SoftwareFactory. No schedules are added.
+local learning receipts. The pinned telemetry implementation stores sanitized
+artifacts in this repository's Actions storage. At this revision,
+`share_with_software_factory: true` selects the opted-in local learning-receipt
+format, including consent binding, provenance, and an execution receipt;
+despite the input's name, the pinned workflow never exports externally and
+always reports `learning_loop_shared: false`. The policy's
+`shareSanitizedMetadataWithFactory: false` retains the separate explicit
+external-sharing intent. No schedules, cross-repository transport, or external
+telemetry destinations are added.
 
 ## Billing evidence and activation gates
 
@@ -62,4 +86,16 @@ non-overlapping pilot before any merge.
 To run the wiring checks locally, point `SOFTWAREFACTORY_DIR` at a checkout of
 the pinned factory revision and run
 `node --test tests/softwarefactory-wiring.test.mjs`. Without that checkout the
-local configuration checks run, but the upstream parser check is skipped.
+local configuration checks run, but the upstream parser and exact-pinned
+caller stop checks are skipped. With the pinned checkout, the suite executes
+the reusable callers' embedded Node evaluators with mocked repository
+metadata. It verifies disabled receipts for each caller stop, policy-wide
+disablement, and `FACTORY_KILL_SWITCH`, including no live mutation or external
+export. It also executes enabled peer callers under a shared disabled policy
+and compares their receipts with the enabled baseline after each caller-only
+stop. The suite also materializes file-based
+variants for `mode: "disabled"`, a true policy `killSwitch`, an active
+configuration, and each reusable caller's `enabled` input disabled
+independently, then runs the full wiring suite against each variant. Every run
+selects its configuration from those files, so the same checks validate
+production and stop paths without a scenario-only override.
