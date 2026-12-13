@@ -114,6 +114,7 @@ public sealed class OidcTokenClient
 
         try
         {
+            using var operationCancellation = CreateOperationCancellation(cancellationToken);
             using var request = new HttpRequestMessage(HttpMethod.Post, tokenEndpoint)
             {
                 Content = new FormUrlEncodedContent(formFields)
@@ -123,7 +124,7 @@ public sealed class OidcTokenClient
             using var response = await httpClient.SendAsync(
                 request,
                 HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken);
+                operationCancellation.Token);
 
             if (response.Content.Headers.ContentLength is > MaxTokenResponseBytes)
             {
@@ -132,8 +133,11 @@ public sealed class OidcTokenClient
                     "The identity provider returned an unexpectedly large response. Start sign-in again.");
             }
 
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-            var body = await ReadBoundedUtf8Async(stream, MaxTokenResponseBytes, cancellationToken);
+            await using var stream = await response.Content.ReadAsStreamAsync(operationCancellation.Token);
+            var body = await ReadBoundedUtf8Async(
+                stream,
+                MaxTokenResponseBytes,
+                operationCancellation.Token);
             if (body is null)
             {
                 return TokenExchangeResult.Failure(
@@ -150,9 +154,15 @@ public sealed class OidcTokenClient
                 callback.Nonce,
                 timeProvider.GetUtcNow());
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
         {
-            throw;
+            throw new OperationCanceledException(ex.Message, ex, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            return TokenExchangeResult.Failure(
+                "network_error",
+                "The identity provider timed out while completing sign-in. Your local decks remain available in guest mode.");
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
         {
@@ -190,6 +200,7 @@ public sealed class OidcTokenClient
 
         try
         {
+            using var operationCancellation = CreateOperationCancellation(cancellationToken);
             using var request = new HttpRequestMessage(HttpMethod.Post, BuildTokenEndpoint(configuration))
             {
                 Content = new FormUrlEncodedContent(formFields)
@@ -199,13 +210,16 @@ public sealed class OidcTokenClient
             using var response = await httpClient.SendAsync(
                 request,
                 HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken);
+                operationCancellation.Token);
 
             if (response.Content.Headers.ContentLength is > MaxTokenResponseBytes)
                 return TokenExchangeResult.Failure("invalid_response", "The identity provider returned an unexpectedly large refresh response.");
 
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-            var body = await ReadBoundedUtf8Async(stream, MaxTokenResponseBytes, cancellationToken);
+            await using var stream = await response.Content.ReadAsStreamAsync(operationCancellation.Token);
+            var body = await ReadBoundedUtf8Async(
+                stream,
+                MaxTokenResponseBytes,
+                operationCancellation.Token);
             if (body is null)
                 return TokenExchangeResult.Failure("invalid_response", "The identity provider returned an unexpectedly large refresh response.");
 
@@ -219,9 +233,15 @@ public sealed class OidcTokenClient
                 timeProvider.GetUtcNow(),
                 refreshToken);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
         {
-            throw;
+            throw new OperationCanceledException(ex.Message, ex, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            return TokenExchangeResult.Failure(
+                "network_error",
+                "The identity provider timed out while refreshing the account session. Sign in again to continue.");
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
         {
@@ -303,24 +323,6 @@ public sealed class OidcTokenClient
             if (configuration.UsesRefreshTokens && refreshToken is null)
                 return TokenExchangeResult.Failure("missing_refresh_token", "The identity provider did not return the required rotating refresh token.");
 
-            DateTimeOffset? expiresFromLifetime = null;
-            if (root.TryGetProperty("expires_in", out var expiresInElement))
-            {
-                if (expiresInElement.ValueKind != JsonValueKind.Number ||
-                    !expiresInElement.TryGetDouble(out var expiresInSeconds) ||
-                    !double.IsFinite(expiresInSeconds) ||
-                    expiresInSeconds <= 0 ||
-                    expiresInSeconds > MaxExpiresInSeconds)
-                {
-                    return TokenExchangeResult.Failure(
-                        "invalid_expiry",
-                        "The identity provider returned an invalid token expiry.",
-                        refreshToken);
-                }
-
-                expiresFromLifetime = now.AddSeconds(expiresInSeconds);
-            }
-
             using var accessDoc = TryDecodeJwtPayload(accessToken);
             using var idDoc = TryDecodeJwtPayload(idToken);
             if (accessDoc is null || idDoc is null)
@@ -365,6 +367,25 @@ public sealed class OidcTokenClient
             }
 
             revocationAccountKey = AccountIdentity.Create(accessIssuer, accessSubject).AccountKey;
+            DateTimeOffset? expiresFromLifetime = null;
+            if (root.TryGetProperty("expires_in", out var expiresInElement))
+            {
+                if (expiresInElement.ValueKind != JsonValueKind.Number ||
+                    !expiresInElement.TryGetDouble(out var expiresInSeconds) ||
+                    !double.IsFinite(expiresInSeconds) ||
+                    expiresInSeconds <= 0 ||
+                    expiresInSeconds > MaxExpiresInSeconds)
+                {
+                    return TokenExchangeResult.Failure(
+                        "invalid_expiry",
+                        "The identity provider returned an invalid token expiry.",
+                        refreshToken,
+                        revocationAccountKey);
+                }
+
+                expiresFromLifetime = now.AddSeconds(expiresInSeconds);
+            }
+
             if (!FixedTimeEquals(expectedNonce, idNonce))
             {
                 return TokenExchangeResult.Failure(
@@ -492,7 +513,8 @@ public sealed class OidcTokenClient
                     return TokenExchangeResult.Failure(
                         "invalid_expiry",
                         "The identity provider returned an invalid refresh token expiry.",
-                        rejectedRefreshToken);
+                        rejectedRefreshToken,
+                        expectedIdentity.AccountKey);
                 }
 
                 expiresFromLifetime = now.AddSeconds(expiresInSeconds);
@@ -704,6 +726,15 @@ public sealed class OidcTokenClient
         var actualBytes = Encoding.UTF8.GetBytes(actual);
         return expectedBytes.Length == actualBytes.Length &&
                CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes);
+    }
+
+    private CancellationTokenSource CreateOperationCancellation(CancellationToken cancellationToken)
+    {
+        var operationCancellation =
+            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (httpClient.Timeout != Timeout.InfiniteTimeSpan)
+            operationCancellation.CancelAfter(httpClient.Timeout);
+        return operationCancellation;
     }
 
     private static async Task<string?> ReadBoundedUtf8Async(

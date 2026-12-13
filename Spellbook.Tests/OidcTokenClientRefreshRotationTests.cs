@@ -652,6 +652,31 @@ public sealed class OidcTokenClientRefreshRotationTests
     }
 
     [TestMethod]
+    public async Task RefreshTokenAsync_StalledBodyUsesConfiguredTimeout()
+    {
+        var client = new OidcTokenClient(
+            new HttpClient(new StubHandler((_, _) => Task.FromResult(
+                new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StreamContent(new StalledBodyStream())
+                })))
+            {
+                Timeout = TimeSpan.FromMilliseconds(50)
+            },
+            new FixedTimeProvider(Now));
+        var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+
+        var result = await client.RefreshTokenAsync(
+            CreateConfiguration(),
+            "refresh-token",
+            identity);
+
+        TestChecks.IsFalse(result.Succeeded);
+        TestChecks.AreEqual("network_error", result.ErrorCode);
+        TestChecks.IsNull(result.AccessToken);
+    }
+
+    [TestMethod]
     public async Task RefreshTokenAsync_OversizedResponse_ReturnsInvalidResponse()
     {
         var configuration = CreateConfiguration();
@@ -814,6 +839,14 @@ public sealed class OidcTokenClientRefreshRotationTests
             configuration,
             "expected-nonce",
             Now);
+        var invalidExpiryResult = OidcTokenClient.ParseAndValidateTokenResponse(
+            CreateAuthorizationCodeResponseJson(
+                "expected-nonce",
+                identity.Subject,
+                expiresIn: 0),
+            configuration,
+            "expected-nonce",
+            Now);
 
         TestChecks.AreEqual("invalid_token_type", exchangeResult.ErrorCode);
         TestChecks.AreEqual("initial-refresh-token", exchangeResult.RefreshToken);
@@ -829,6 +862,9 @@ public sealed class OidcTokenClientRefreshRotationTests
         TestChecks.AreEqual("invalid_nonce", invalidNonceResult.ErrorCode);
         TestChecks.AreEqual("initial-refresh-token", invalidNonceResult.RefreshToken);
         TestChecks.AreEqual(identity.AccountKey, invalidNonceResult.RevocationAccountKey);
+        TestChecks.AreEqual("invalid_expiry", invalidExpiryResult.ErrorCode);
+        TestChecks.AreEqual("initial-refresh-token", invalidExpiryResult.RefreshToken);
+        TestChecks.AreEqual(identity.AccountKey, invalidExpiryResult.RevocationAccountKey);
         TestChecks.IsNull(exchangeResult.AccessToken);
         TestChecks.IsNull(refreshResult.AccessToken);
         TestChecks.DoesNotContain(exchangeResult.RefreshToken!, exchangeResult.ToString());
@@ -847,7 +883,8 @@ public sealed class OidcTokenClientRefreshRotationTests
     private static string CreateAuthorizationCodeResponseJson(
         string nonce,
         string subject,
-        string? tokenType = "Bearer")
+        string? tokenType = "Bearer",
+        int expiresIn = 300)
     {
         var body = new Dictionary<string, object?>
         {
@@ -867,7 +904,7 @@ public sealed class OidcTokenClientRefreshRotationTests
                 exp = Now.AddMinutes(10).ToUnixTimeSeconds()
             }),
             ["refresh_token"] = "initial-refresh-token",
-            ["expires_in"] = 300
+            ["expires_in"] = expiresIn
         };
         if (tokenType is not null)
             body["token_type"] = tokenType;
@@ -985,6 +1022,48 @@ public sealed class OidcTokenClientRefreshRotationTests
             Array.Copy(data, position, buffer, offset, toCopy);
             position += toCopy;
             return toCopy;
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class StalledBodyStream : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) =>
+            throw new NotSupportedException();
+
+        public override async Task<int> ReadAsync(
+            byte[] buffer,
+            int offset,
+            int count,
+            CancellationToken cancellationToken)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
+        }
+
+        public override async ValueTask<int> ReadAsync(
+            Memory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
         }
 
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
