@@ -103,7 +103,9 @@
                     return;
                 }
 
-                if (!await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait))
+                var pendingCleanup =
+                    await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
+                if (pendingCleanup == SignOutCleanupResult.TimedOut)
                 {
                     signInError = "Sign-out cleanup is still finishing. Keep this page open and retry; no navigation occurred.";
                     return;
@@ -132,9 +134,19 @@
                 return;
             }
 
-            if (!await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait))
+            var cleanupResult =
+                await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
+            if (cleanupResult == SignOutCleanupResult.TimedOut)
             {
                 signInError = "Sign-out cleanup is still finishing. Keep this page open and retry; no authorization navigation occurred.";
+                return;
+            }
+            if (cleanupResult == SignOutCleanupResult.Failed)
+            {
+                Boundary.DeferProviderLogout(
+                    Boundary.BuildLogoutUri(),
+                    "/settings");
+                await CompletePendingProviderLogoutAsync();
                 return;
             }
 
@@ -182,7 +194,9 @@
                 pendingOnSignedOut = OnSignedOut.HasDelegate;
                 return;
             }
-            if (!await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait))
+            var cleanupResult =
+                await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
+            if (cleanupResult == SignOutCleanupResult.TimedOut)
             {
                 Boundary.DeferProviderLogout(logoutUri, returnPath);
                 pendingOnSignedOut = OnSignedOut.HasDelegate;
@@ -200,6 +214,18 @@
         {
             signOutInProgress = false;
         }
+    }
+
+    private async Task CompletePendingProviderLogoutAsync()
+    {
+        var pending = Boundary.TakePendingProviderLogout()
+            ?? throw new InvalidOperationException("Pending provider logout disappeared.");
+        if (pendingOnSignedOut)
+            await OnSignedOut.InvokeAsync(pending.ReturnPath);
+        else if (pending.LogoutUri is not null)
+            Navigation.NavigateTo(pending.LogoutUri.AbsoluteUri, forceLoad: true);
+        else
+            Navigation.NavigateTo(pending.ReturnPath);
     }
 
     private void OnSessionChanged() => _ = InvokeAsync(StateHasChanged);

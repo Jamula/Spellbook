@@ -1487,6 +1487,33 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public async Task AccountControlsNavigatesProviderLogoutAfterRevocationFailureCompletes()
+    {
+        using var context = new BunitContext();
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler((_, _) =>
+                Task.FromResult(CreateResponse(HttpStatusCode.ServiceUnavailable)))),
+            new FixedTimeProvider(BaseTime));
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            tokenClient: tokenClient);
+        boundary.CompleteSignIn(
+            AccountIdentity.Create(Issuer, "auth0|alice", "Alice"),
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token",
+            refreshToken: "refresh-token");
+        var controls = context.Render<AccountControls>(parameters =>
+            parameters.Add(component => component.Session, boundary));
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+
+        await controls.Find("button").ClickAsync();
+
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
+    }
+
+    [TestMethod]
     public async Task AccountControlsRetriesFailedCrossTabSubscriptionBeforeProviderLogout()
     {
         using var context = new BunitContext();

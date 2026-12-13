@@ -176,9 +176,11 @@ public sealed class OidcTokenClientRefreshRotationTests
         TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
         TestChecks.IsNull(boundary.GetAccessToken());
         releaseFailedRevocations.TrySetResult();
-        TestChecks.IsFalse(
+        TestChecks.AreEqual(
+            SignOutCleanupResult.Failed,
             await boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2)));
-        TestChecks.IsTrue(
+        TestChecks.AreEqual(
+            SignOutCleanupResult.Completed,
             await boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2)));
         TestChecks.AreEqual(4, revocationAttempts);
     }

@@ -106,6 +106,7 @@ public sealed class AccountSessionBoundary
                     nextConfig is null ? UnconfiguredMessage : GuestDefaultMessage);
                 TryClearPrivateState();
             }
+
             if (previousConfig is not null && previousRefreshToken is not null)
                 QueueRefreshTokenRevocation(
                     previousConfig,
@@ -603,7 +604,7 @@ public sealed class AccountSessionBoundary
             publishCrossTab: false);
     }
 
-    public async Task<bool> WaitForSignOutRevocationAsync(
+    public async Task<SignOutCleanupResult> WaitForSignOutRevocationAsync(
         TimeSpan maximumWait,
         CancellationToken cancellationToken = default)
     {
@@ -611,7 +612,7 @@ public sealed class AccountSessionBoundary
             throw new ArgumentOutOfRangeException(nameof(maximumWait), "The maximum wait must be positive.");
 
         if (tokenClient is null)
-            return true;
+            return SignOutCleanupResult.Completed;
 
         QueueRetainedRefreshGrantsForRevocation();
         using var timeout = new CancellationTokenSource(maximumWait, timeProvider);
@@ -641,12 +642,14 @@ public sealed class AccountSessionBoundary
                 await Task.WhenAll(revocations).WaitAsync(linkedCancellation.Token);
             lock (revocationSync)
             {
-                return retainedRefreshGrants.Count == 0;
+                return retainedRefreshGrants.Count == 0
+                    ? SignOutCleanupResult.Completed
+                    : SignOutCleanupResult.Failed;
             }
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            return false;
+            return SignOutCleanupResult.TimedOut;
         }
     }
 
@@ -963,5 +966,13 @@ public sealed class AccountSessionBoundary
                 LastNotificationError = ex;
             }
         }
+
     }
+}
+
+public enum SignOutCleanupResult
+{
+    Completed,
+    TimedOut,
+    Failed
 }
