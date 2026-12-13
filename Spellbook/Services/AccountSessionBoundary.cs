@@ -553,7 +553,7 @@ public sealed class AccountSessionBoundary
             publishCrossTab: false);
     }
 
-    public async Task WaitForSignOutRevocationAsync(
+    public async Task<bool> WaitForSignOutRevocationAsync(
         TimeSpan maximumWait,
         CancellationToken cancellationToken = default)
     {
@@ -561,7 +561,7 @@ public sealed class AccountSessionBoundary
             throw new ArgumentOutOfRangeException(nameof(maximumWait), "The maximum wait must be positive.");
 
         if (tokenClient is null)
-            return;
+            return true;
 
         using var timeout = new CancellationTokenSource(maximumWait, timeProvider);
         using var linkedCancellation =
@@ -588,10 +588,11 @@ public sealed class AccountSessionBoundary
             }
             if (revocations.Length > 0)
                 await Task.WhenAll(revocations).WaitAsync(linkedCancellation.Token);
+            return true;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            return;
+            return false;
         }
     }
 

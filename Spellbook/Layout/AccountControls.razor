@@ -15,7 +15,7 @@
     {
         <p role="alert">Your account session expired. Local guest decks remain available in this browser.</p>
         <button type="button" disabled="@(!Boundary.IsSignInConfigured || signOutInProgress || signInInProgress)" @onclick="StartSignIn">
-            @(Boundary.IsSignInConfigured ? "Sign in again" : "Sign in (unavailable)")
+            @(signOutNavigationPending ? "Retry sign-out" : (Boundary.IsSignInConfigured ? "Sign in again" : "Sign in (unavailable)"))
         </button>
     }
     else
@@ -30,7 +30,7 @@
             <p>Optional account sign-in uses managed OIDC Authorization Code + PKCE (no client secrets, no custom password store) and is disabled until an identity provider is approved and configured.</p>
         }
         <button type="button" disabled="@(!Boundary.IsSignInConfigured || signOutInProgress || signInInProgress)" @onclick="StartSignIn">
-            @(Boundary.IsSignInConfigured ? "Sign in" : "Sign in (unavailable)")
+            @(signOutNavigationPending ? "Retry sign-out" : (Boundary.IsSignInConfigured ? "Sign in" : "Sign in (unavailable)"))
         </button>
     }
     @if (!string.IsNullOrEmpty(signInError))
@@ -51,6 +51,10 @@
     private AccountSessionBoundary? subscribedBoundary;
     private bool signOutInProgress;
     private bool signInInProgress;
+    private bool signOutNavigationPending;
+    private Uri? pendingLogoutUri;
+    private string? pendingReturnPath;
+    private bool pendingOnSignedOut;
     private string? signInError;
     private AccountSessionBoundary Boundary =>
         Session
@@ -88,6 +92,31 @@
         signInInProgress = true;
         try
         {
+            if (signOutNavigationPending)
+            {
+                if (!await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait))
+                {
+                    signInError = "Sign-out cleanup is still finishing. Keep this page open and retry; no navigation occurred.";
+                    return;
+                }
+
+                var logoutUri = pendingLogoutUri;
+                var returnPath = pendingReturnPath ?? "/";
+                var notifySignedOut = pendingOnSignedOut;
+                signOutNavigationPending = false;
+                pendingLogoutUri = null;
+                pendingReturnPath = null;
+                pendingOnSignedOut = false;
+                signInError = null;
+                if (notifySignedOut)
+                    await OnSignedOut.InvokeAsync(returnPath);
+                else if (logoutUri is not null)
+                    Navigation.NavigateTo(logoutUri.AbsoluteUri, forceLoad: true);
+                else
+                    Navigation.NavigateTo(returnPath);
+                return;
+            }
+
             if (Boundary.LastCrossTabSignalError is not null &&
                 !await Boundary.RetryCrossTabSignOutAsync())
             {
@@ -95,7 +124,11 @@
                 return;
             }
 
-            await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
+            if (!await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait))
+            {
+                signInError = "Sign-out cleanup is still finishing. Keep this page open and retry; no authorization navigation occurred.";
+                return;
+            }
 
             signInError = null;
             PkceAuthRequest? request;
@@ -139,7 +172,15 @@
                 signInError = "Signed out in this tab, but other tabs could not be notified. Free browser storage or enable cookies, then retry sign-in or sign-out before continuing.";
                 return;
             }
-            await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
+            if (!await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait))
+            {
+                signOutNavigationPending = true;
+                pendingLogoutUri = logoutUri;
+                pendingReturnPath = returnPath;
+                pendingOnSignedOut = OnSignedOut.HasDelegate;
+                signInError = "Signed out locally, but cleanup is still finishing. Keep this page open and retry sign-out before continuing.";
+                return;
+            }
             if (OnSignedOut.HasDelegate)
                 await OnSignedOut.InvokeAsync(returnPath);
             else if (logoutUri is not null)

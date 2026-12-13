@@ -1361,14 +1361,19 @@ public sealed class LiveAuthClientTests
         {
             clock.Advance(TimeSpan.FromSeconds(2));
             await signOutNavigation.WaitAsync(TimeSpan.FromSeconds(2));
-            TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
-
+            TestChecks.AreEqual(uriBeforeSignOut, navigation.Uri);
+            TestChecks.Contains(
+                "cleanup is still finishing",
+                controls.Find("[role=alert]").TextContent);
+            TestChecks.Contains("Retry sign-out", controls.Find("button").TextContent);
             releaseRefresh.TrySetResult(CreateResponse(
                 HttpStatusCode.OK,
                 CreateRefreshTokenResponseJson(
                     clock.GetUtcNow(),
                     refreshToken: "refresh-token-2")));
             TestChecks.IsFalse(await pendingRefresh);
+            await revocationsFinished.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await controls.Find("button").ClickAsync();
         }
 
         await revocationsFinished.Task.WaitAsync(TimeSpan.FromSeconds(2));
