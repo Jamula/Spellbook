@@ -345,6 +345,15 @@ public sealed class AccountSessionCleanupTests
             return ValueTask.CompletedTask;
         }
 
+        public ValueTask DiscardAsync(
+            PkceAuthRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            if (stored?.State == request.State)
+                stored = null;
+            return ValueTask.CompletedTask;
+        }
+
         public ValueTask RevokeAsync(CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();

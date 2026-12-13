@@ -407,6 +407,13 @@ test('browser auth transaction store persists single-use entries and durably inv
   localStorage.setItem(signOutGenKey, '1');
   assert.equal(store.take(txKey, genKey, signOutGenKey), null);
 
+  store.save(txKey, '{"state":"newer-attempt"}', genKey, signOutGenKey);
+  store.discard(txKey, '{"state":"stale-attempt"}');
+  assert.equal(store.take(txKey, genKey, signOutGenKey), '{"state":"newer-attempt"}');
+  store.save(txKey, '{"state":"stale-attempt"}', genKey, signOutGenKey);
+  store.discard(txKey, '{"state":"stale-attempt"}');
+  assert.equal(store.take(txKey, genKey, signOutGenKey), null);
+
   assert.throws(
     () => store.save(
       txKey,

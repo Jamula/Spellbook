@@ -202,25 +202,49 @@ public sealed class AccountSessionBoundary
             return null;
         }
 
+        var expectedConfiguration = configuration;
+        var expectedAttemptGeneration = signInAttemptGeneration;
         var signOutMarker = sessionSignal is null
             ? null
             : await sessionSignal.GetSignOutMarkerAsync(cancellationToken);
+        if (!IsSignInAttemptCurrent(
+                expectedConfiguration,
+                expectedAttemptGeneration))
+        {
+            return null;
+        }
+
         var request = PkceAuthFlow.CreateAuthorizationRequest(
-                configuration,
+                expectedConfiguration,
                 returnUrl,
                 timeProvider.GetUtcNow())
             with { SignOutMarker = signOutMarker };
 
-        signInAttemptGeneration++;
+        var savedAttemptGeneration = ++signInAttemptGeneration;
         if (transactionStore is not null)
         {
             await transactionStore.SaveAsync(request, cancellationToken);
+            if (!IsSignInAttemptCurrent(
+                    expectedConfiguration,
+                    savedAttemptGeneration))
+            {
+                await transactionStore.DiscardAsync(
+                    request,
+                    CancellationToken.None);
+                return null;
+            }
             pendingTransactionCleanup = false;
         }
 
         pendingRequest = request;
         return request;
     }
+
+    private bool IsSignInAttemptCurrent(
+        OidcClientConfiguration expectedConfiguration,
+        long expectedAttemptGeneration) =>
+        signInAttemptGeneration == expectedAttemptGeneration &&
+        Equals(configuration, expectedConfiguration);
 
     public void DeferProviderLogout(Uri? logoutUri, string returnPath)
     {

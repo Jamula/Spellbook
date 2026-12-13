@@ -40,5 +40,15 @@ window.spellbookAuthTransaction = {
   },
   clear(key) {
     sessionStorage.removeItem(key);
+  },
+  discard(key, value) {
+    const raw = sessionStorage.getItem(key);
+    if (!raw) return;
+    try {
+      const entry = JSON.parse(raw);
+      if (entry?.payload === value)
+        sessionStorage.removeItem(key);
+    } catch {
+    }
   }
 };

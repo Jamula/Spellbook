@@ -650,6 +650,15 @@ public sealed class AccountAuthTests
             return ValueTask.CompletedTask;
         }
 
+        public ValueTask DiscardAsync(
+            PkceAuthRequest value,
+            CancellationToken cancellationToken = default)
+        {
+            if (request?.State == value.State)
+                request = null;
+            return ValueTask.CompletedTask;
+        }
+
         public ValueTask RevokeAsync(CancellationToken cancellationToken = default)
         {
             currentGeneration++;

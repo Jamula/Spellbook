@@ -1580,6 +1580,49 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public async Task BeginSignInIsInvalidatedWhileReadingCrossTabSignOutMarker()
+    {
+        var signal = new BlockingMarkerSessionSignal();
+        var store = new MemoryTransactionStore();
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            transactionStore: store,
+            sessionSignal: signal);
+
+        var signIn = boundary.BeginSignInAsync("/settings").AsTask();
+        await signal.MarkerReadStarted.WaitAsync(TimeSpan.FromSeconds(2));
+        await boundary.SignOutAsync("/settings");
+        signal.ReleaseMarkerRead();
+
+        TestChecks.IsNull(await signIn);
+        TestChecks.IsNull(store.LastSaved);
+    }
+
+    [TestMethod]
+    public async Task StaleBeginSignInDiscardDoesNotRemoveNewerStoredAttempt()
+    {
+        var signal = new ControllableAccountSessionSignal();
+        var store = new GatedSaveTransactionStore();
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            transactionStore: store,
+            sessionSignal: signal);
+
+        var firstSignIn = boundary.BeginSignInAsync("/settings").AsTask();
+        await store.FirstSaveStarted.WaitAsync(TimeSpan.FromSeconds(2));
+        var second = await boundary.BeginSignInAsync("/settings");
+        store.ReleaseFirstSave();
+
+        TestChecks.IsNull(await firstSignIn);
+        Assert.IsNotNull(second);
+        var stored = await store.TakeAsync();
+        Assert.IsNotNull(stored);
+        TestChecks.AreEqual(second.State, stored.State);
+    }
+
+    [TestMethod]
     public async Task AccountControlsRestoresPersistedProviderLogoutIntentAfterReload()
     {
         using var context = new BunitContext();
@@ -2200,6 +2243,9 @@ public sealed class LiveAuthClientTests
         public ValueTask<PkceAuthRequest?> TakeAsync(CancellationToken cancellationToken = default) =>
             throw new Microsoft.JSInterop.JSException("sessionStorage denied");
         public ValueTask ClearAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+        public ValueTask DiscardAsync(
+            PkceAuthRequest request,
+            CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
         public ValueTask RevokeAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
     }
 
@@ -2342,6 +2388,89 @@ public sealed class LiveAuthClientTests
         }
     }
 
+    private sealed class BlockingMarkerSessionSignal : IAccountSessionSignal
+    {
+        private readonly TaskCompletionSource markerReadStarted =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource releaseMarkerRead =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task MarkerReadStarted => markerReadStarted.Task;
+
+        public Task SubscribeAsync(
+            Func<Task> onRemoteSignOut,
+            CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public ValueTask PublishSignOutAsync(
+            CancellationToken cancellationToken = default) =>
+            ValueTask.CompletedTask;
+
+        public async ValueTask<string> GetSignOutMarkerAsync(
+            CancellationToken cancellationToken = default)
+        {
+            markerReadStarted.TrySetResult();
+            await releaseMarkerRead.Task.WaitAsync(cancellationToken);
+            return "marker";
+        }
+
+        public void ReleaseMarkerRead() => releaseMarkerRead.TrySetResult();
+    }
+
+    private sealed class GatedSaveTransactionStore : IPkceAuthRequestStore
+    {
+        private readonly TaskCompletionSource firstSaveStarted =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource releaseFirstSave =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int saveCount;
+        private PkceAuthRequest? stored;
+
+        public Task FirstSaveStarted => firstSaveStarted.Task;
+
+        public async ValueTask SaveAsync(
+            PkceAuthRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            stored = request;
+            if (Interlocked.Increment(ref saveCount) == 1)
+            {
+                firstSaveStarted.TrySetResult();
+                await releaseFirstSave.Task.WaitAsync(cancellationToken);
+            }
+        }
+
+        public ValueTask<PkceAuthRequest?> TakeAsync(
+            CancellationToken cancellationToken = default)
+        {
+            var result = stored;
+            stored = null;
+            return ValueTask.FromResult(result);
+        }
+
+        public ValueTask ClearAsync(
+            CancellationToken cancellationToken = default)
+        {
+            stored = null;
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask DiscardAsync(
+            PkceAuthRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            if (stored?.State == request.State)
+                stored = null;
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask RevokeAsync(
+            CancellationToken cancellationToken = default) =>
+            ValueTask.CompletedTask;
+
+        public void ReleaseFirstSave() => releaseFirstSave.TrySetResult();
+    }
+
     private sealed class UnboundedLengthStream(byte[] data) : Stream
     {
         private int position;
@@ -2384,6 +2513,14 @@ public sealed class LiveAuthClientTests
             stored = null;
             return ValueTask.CompletedTask;
         }
+        public ValueTask DiscardAsync(
+            PkceAuthRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            if (stored?.State == request.State)
+                stored = null;
+            return ValueTask.CompletedTask;
+        }
         public ValueTask RevokeAsync(CancellationToken cancellationToken = default)
         {
             stored = null;
@@ -2422,6 +2559,15 @@ public sealed class LiveAuthClientTests
         public ValueTask ClearAsync(CancellationToken cancellationToken = default)
         {
             stored = null;
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask DiscardAsync(
+            PkceAuthRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            if (stored?.State == request.State)
+                stored = null;
             return ValueTask.CompletedTask;
         }
 

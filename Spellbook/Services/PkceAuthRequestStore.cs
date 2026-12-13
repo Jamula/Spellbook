@@ -8,6 +8,9 @@ public interface IPkceAuthRequestStore
     ValueTask SaveAsync(PkceAuthRequest request, CancellationToken cancellationToken = default);
     ValueTask<PkceAuthRequest?> TakeAsync(CancellationToken cancellationToken = default);
     ValueTask ClearAsync(CancellationToken cancellationToken = default);
+    ValueTask DiscardAsync(
+        PkceAuthRequest request,
+        CancellationToken cancellationToken = default);
     ValueTask RevokeAsync(CancellationToken cancellationToken = default);
 }
 
@@ -67,6 +70,19 @@ public sealed class BrowserPkceAuthRequestStore(IJSRuntime js) : IPkceAuthReques
 
     public ValueTask ClearAsync(CancellationToken cancellationToken = default) =>
         js.InvokeVoidAsync("spellbookAuthTransaction.clear", cancellationToken, StorageKey);
+
+    public ValueTask DiscardAsync(
+        PkceAuthRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var serialized = JsonSerializer.Serialize(request);
+        return js.InvokeVoidAsync(
+            "spellbookAuthTransaction.discard",
+            cancellationToken,
+            StorageKey,
+            serialized);
+    }
 
     public ValueTask RevokeAsync(CancellationToken cancellationToken = default) =>
         js.InvokeVoidAsync("spellbookAuthTransaction.revoke", cancellationToken, GenerationKey);
