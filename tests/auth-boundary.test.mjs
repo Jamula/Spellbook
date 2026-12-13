@@ -1052,7 +1052,7 @@ test('cross-tab sign-out coordinates asynchronously discovered peers', async () 
     /could not complete sign-out cleanup/i);
 });
 
-test('cross-tab sign-out fails closed for stale peer presence', async () => {
+test('cross-tab sign-out expires stale peer presence recoverably', async () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const values = new Map([
     ['spellbook.auth.session.presence.v1.terminated-tab', String(Date.now() - 5000)]
@@ -1093,15 +1093,13 @@ test('cross-tab sign-out fails closed for stale peer presence', async () => {
     invokeMethodAsync: async () => {}
   });
 
-  await assert.rejects(
-    () => window.spellbookAuthSession.publishSignOut(),
-    /did not acknowledge sign-out cleanup/i);
+  await window.spellbookAuthSession.publishSignOut();
   assert.equal(
     values.has('spellbook.auth.session.presence.v1.terminated-tab'),
-    true);
+    false);
 });
 
-test('cross-tab sign-out keeps BFCache pages in peer membership', () => {
+test('cross-tab sign-out removes BFCache pages from live peers and restores them on pageshow', () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const values = new Map();
   const listeners = new Map();
@@ -1139,6 +1137,8 @@ test('cross-tab sign-out keeps BFCache pages in peer membership', () => {
       'spellbook.auth.session.presence.v1.'));
   assert.equal(presenceKeys().length, 1);
   listeners.get('pagehide')({ persisted: true });
+  assert.equal(presenceKeys().length, 0);
+  listeners.get('pageshow')({ persisted: true });
   assert.equal(presenceKeys().length, 1);
   listeners.get('pagehide')({ persisted: false });
   assert.equal(presenceKeys().length, 0);
@@ -1256,17 +1256,124 @@ test('provider logout intent clear is generation-conditional', async () => {
   await window.spellbookAuthSession.publishSignOut();
   const oldMarker =
     window.spellbookAuthSession.getSignOutGeneration();
+  const newerMarker =
+    `${(Date.now() + 1000).toString(36)}-newer-marker`;
   values.set(
     'spellbook.auth.session.sign-out-generation.v1',
-    'newer-marker');
+    newerMarker);
   values.set(
     'spellbook.auth.session.provider-logout-pending.v1',
-    'newer-marker');
+    newerMarker);
 
   assert.equal(
     await window.spellbookAuthSession.clearPendingProviderLogout(oldMarker),
     false);
   assert.equal(window.spellbookAuthSession.hasPendingProviderLogout(), true);
+});
+
+test('cross-tab sign-out uses one canonical marker across storage fallback', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map([
+    ['spellbook.auth.session.sign-out-generation.v1', 'old-marker'],
+    ['spellbook.auth.session.provider-logout-pending.v1', 'old-marker']
+  ]);
+  const cookieJar = new Map();
+  const window = {
+    addEventListener() {
+    }
+  };
+  const document = {};
+  Object.defineProperty(document, 'cookie', {
+    get() {
+      return [...cookieJar].map(([name, value]) => `${name}=${value}`).join('; ');
+    },
+    set(value) {
+      const [pair] = value.split(';', 1);
+      const [name, next] = pair.split('=');
+      if (value.toLowerCase().includes('max-age=0'))
+        cookieJar.delete(name);
+      else
+        cookieJar.set(name, next);
+    }
+  });
+  const localStorage = {
+    getItem(key) {
+      return values.has(key) ? values.get(key) : null;
+    },
+    setItem() {
+      throw new Error('QuotaExceededError');
+    },
+    removeItem(key) {
+      values.delete(key);
+    }
+  };
+  class FakeBroadcastChannel {
+    postMessage() {
+    }
+    close() {
+    }
+  }
+  const context = vm.createContext({
+    window,
+    document,
+    localStorage,
+    location: { protocol: 'https:' },
+    BroadcastChannel: FakeBroadcastChannel,
+    console,
+    Date,
+    Math,
+    setTimeout,
+    clearTimeout
+  });
+  vm.runInContext(script, context);
+
+  await window.spellbookAuthSession.publishSignOut();
+  const generation =
+    window.spellbookAuthSession.getSignOutGeneration();
+  assert.notEqual(generation, 'old-marker');
+  assert.equal(generation.includes('|'), false);
+  assert.equal(
+    await window.spellbookAuthSession.clearPendingProviderLogout(
+      generation),
+    true);
+  assert.equal(window.spellbookAuthSession.hasPendingProviderLogout(), false);
+});
+
+test('browser sign-out fails closed when Web Locks are unavailable', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map();
+  const window = {
+    addEventListener() {
+    }
+  };
+  const localStorage = {
+    getItem(key) {
+      return values.has(key) ? values.get(key) : null;
+    },
+    setItem(key, value) {
+      values.set(key, String(value));
+    },
+    removeItem(key) {
+      values.delete(key);
+    }
+  };
+  const context = vm.createContext({
+    window,
+    document: { cookie: '' },
+    localStorage,
+    navigator: {},
+    console,
+    Date,
+    Math,
+    setTimeout,
+    clearTimeout
+  });
+  vm.runInContext(script, context);
+
+  await assert.rejects(
+    () => window.spellbookAuthSession.publishSignOut(),
+    /requires Web Locks/i);
+  assert.equal(window.spellbookAuthSession.hasPendingProviderLogout(), false);
 });
 
 test('local provider logout publication state survives a retry reload', async () => {

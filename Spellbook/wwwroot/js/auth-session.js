@@ -11,6 +11,7 @@
   const cleanupAckKeyPrefix = 'spellbook.auth.session.cleanup-ack.v1.';
   const cleanupWaitMilliseconds = 1250;
   const peerHeartbeatMilliseconds = 500;
+  const peerExpiryMilliseconds = 1500;
   const logoutIntentLockName = 'spellbook.auth.session.provider-logout-lock.v1';
   const tabId = createMarker();
   const signOutHandlers = [];
@@ -48,7 +49,23 @@
   }
 
   function readMarker() {
-    return readDurableMarkers().join('|');
+    return readDurableMarkers()
+      .sort(compareMarkers)
+      .at(-1) ?? '';
+  }
+
+  function compareMarkers(left, right) {
+    const getTimestamp = marker => {
+      const match = /^([0-9a-z]+)-/.exec(marker);
+      if (!match) return 0;
+      const parsed = Number.parseInt(match[1], 36);
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+    return getTimestamp(left) - getTimestamp(right);
+  }
+
+  function createSignOutMarker() {
+    return `${Date.now().toString(36)}-${createMarker()}`;
   }
 
   function recordLocalProviderLogoutPublication(marker, completed) {
@@ -154,9 +171,7 @@
     if (generations.length === 0)
       return true;
     if (expectedSignOutGeneration === '' ||
-        generations.some(
-          generation => generation !== expectedSignOutGeneration) ||
-        !readDurableMarkers().includes(expectedSignOutGeneration)) {
+        expectedSignOutGeneration !== readMarker()) {
       return false;
     }
     try {
@@ -177,6 +192,9 @@
         logoutIntentLockName,
         action);
     }
+    if (typeof globalThis.navigator !== 'undefined')
+      throw new Error(
+        'Cross-tab sign-out coordination requires Web Locks.');
     return action();
   }
 
@@ -254,17 +272,27 @@
   }
 
   function refreshPeerMembership() {
+    const now = Date.now();
     try {
       for (let index = 0; index < localStorage.length; index += 1) {
         const key = localStorage.key(index);
         if (!key?.startsWith(presenceKeyPrefix)) continue;
         const peerId = key.slice(presenceKeyPrefix.length);
         const seenAt = Number(localStorage.getItem(key) || '0');
-        if (seenAt > 0) {
+        if (seenAt > 0 &&
+            now - seenAt <= peerExpiryMilliseconds) {
           markPeer(peerId, seenAt);
+        } else {
+          peers.delete(peerId);
+          localStorage.removeItem(key);
+          index -= 1;
         }
       }
     } catch {
+    }
+    for (const [peerId, seenAt] of peers) {
+      if (now - seenAt > peerExpiryMilliseconds)
+        peers.delete(peerId);
     }
   }
 
@@ -337,7 +365,8 @@
       peers: expectedPeers,
       results: new Map(),
       resolveWhenReady() {
-        if ([...this.peers].every(
+        if (this.discoveryComplete &&
+            [...this.peers].every(
               peerId => this.results.get(peerId) === true)) {
           this.resolve();
         }
@@ -355,10 +384,16 @@
         rejectPromise(error);
       }
     };
+    cleanup.discoveryComplete = false;
     pendingCleanup = cleanup;
     timeout = setTimeout(() => {
       if (pendingCleanup !== cleanup) return;
       refreshPeerMembership();
+      for (const peerId of cleanup.peers) {
+        if (!peers.has(peerId))
+          cleanup.peers.delete(peerId);
+      }
+      cleanup.discoveryComplete = true;
       if ([...cleanup.peers].every(
           peerId => cleanup.results.get(peerId) === true)) {
         cleanup.resolve();
@@ -467,10 +502,7 @@
         storageListenerInstalled = true;
       }
       if (!pagehideListenerInstalled) {
-        window.addEventListener('pagehide', event => {
-          if (!event.persisted)
-            leavePresence();
-        });
+        window.addEventListener('pagehide', leavePresence);
         pagehideListenerInstalled = true;
       }
       if (!resumeListenerInstalled) {
@@ -502,7 +534,7 @@
     async publishSignOut() {
       if (pendingCleanup !== null)
         throw new Error('Cross-tab sign-out cleanup is already in progress.');
-      const marker = createMarker();
+      const marker = createSignOutMarker();
       locallyPublishedMarkers.add(marker);
       publishPresence(true);
       const cleanupWait = beginCleanupWait(marker);
@@ -511,12 +543,18 @@
         throw new Error(
           'The local sign-out publication could not be persisted.');
       }
-      const { intentStored, persisted, storageStored } =
-        await withLogoutIntentLock(() => {
+      let persistedState;
+      try {
+        persistedState = await withLogoutIntentLock(() => {
           const intentStored = setLogoutIntent(marker);
           const persistedState = persistMarker(marker);
           return { intentStored, ...persistedState };
         });
+      } catch (error) {
+        cleanupWait.cancel();
+        throw error;
+      }
+      const { intentStored, persisted, storageStored } = persistedState;
       if (!intentStored) {
         cleanupWait.cancel();
         throw new Error('Cross-tab sign-out could not be durably published.');
