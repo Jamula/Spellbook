@@ -5,19 +5,30 @@
   const logoutIntentKey = 'spellbook.auth.session.provider-logout-pending.v1';
   const storageProbeKey = 'spellbook.auth.session.persistence-probe.v1';
   const cookieProbeName = 'spellbook-auth-persistence-probe';
+  const presenceKeyPrefix = 'spellbook.auth.session.presence.v1.';
+  const cleanupAckKeyPrefix = 'spellbook.auth.session.cleanup-ack.v1.';
+  const cleanupWaitMilliseconds = 1250;
+  const tabId = createMarker();
   const signOutHandlers = [];
   const locallyPublishedMarkers = new Set();
+  const peers = new Set();
   let channel = null;
+  let pendingCleanup = null;
   let storageListenerInstalled = false;
   let resumeListenerInstalled = false;
+  let pagehideListenerInstalled = false;
 
   function readCookieMarker() {
     if (typeof document === 'undefined') return '';
-    const match = (document.cookie || '')
-      .split(';')
-      .map(value => value.trim())
-      .find(value => value.startsWith(`${cookieName}=`));
-    return match?.slice(cookieName.length + 1) ?? '';
+    try {
+      const match = (document.cookie || '')
+        .split(';')
+        .map(value => value.trim())
+        .find(value => value.startsWith(`${cookieName}=`));
+      return match?.slice(cookieName.length + 1) ?? '';
+    } catch {
+      return '';
+    }
   }
 
   function readDurableMarkers() {
@@ -42,11 +53,12 @@
       storageStored = localStorage.getItem(generationKey) === marker;
     } catch {
     }
-    if (typeof document !== 'undefined') {
+    if (typeof document !== 'undefined') try {
       const secure = typeof location !== 'undefined' &&
         location.protocol === 'https:' ? '; Secure' : '';
       document.cookie =
         `${cookieName}=${marker}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
+    } catch {
     }
     const persisted = readDurableMarkers().includes(marker);
     return { persisted, storageStored };
@@ -60,11 +72,12 @@
       storageStored = localStorage.getItem(logoutIntentKey) === marker;
     } catch {
     }
-    if (typeof document !== 'undefined') {
+    if (typeof document !== 'undefined') try {
       const secure = typeof location !== 'undefined' &&
         location.protocol === 'https:' ? '; Secure' : '';
       document.cookie =
         `spellbook-auth-provider-logout-pending=${marker}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
+    } catch {
     }
     return storageStored || hasLogoutIntent();
   }
@@ -75,11 +88,16 @@
       storagePending = localStorage.getItem(logoutIntentKey) === 'pending';
     } catch {
     }
-    const cookiePending = typeof document !== 'undefined' &&
-      (document.cookie || '')
-        .split(';')
-        .map(value => value.trim())
-        .includes('spellbook-auth-provider-logout-pending=pending');
+    let cookiePending = false;
+    if (typeof document !== 'undefined') {
+      try {
+        cookiePending = (document.cookie || '')
+          .split(';')
+          .map(value => value.trim())
+          .includes('spellbook-auth-provider-logout-pending=pending');
+      } catch {
+      }
+    }
     return storagePending || cookiePending;
   }
 
@@ -88,9 +106,10 @@
       localStorage.removeItem(logoutIntentKey);
     } catch {
     }
-    if (typeof document !== 'undefined') {
+    if (typeof document !== 'undefined') try {
       document.cookie =
         'spellbook-auth-provider-logout-pending=; Path=/; Max-Age=0; SameSite=Lax';
+    } catch {
     }
     return !hasLogoutIntent();
   }
@@ -133,6 +152,113 @@
     return randomValue;
   }
 
+  function publishPresence(replyRequested) {
+    try {
+      localStorage.setItem(presenceKeyPrefix + tabId, String(Date.now()));
+    } catch {
+    }
+    if (channel !== null) {
+      try {
+        channel.postMessage({ type: 'presence', tabId, reply: replyRequested });
+      } catch {
+      }
+    }
+  }
+
+  function leavePresence() {
+    try {
+      localStorage.removeItem(presenceKeyPrefix + tabId);
+    } catch {
+    }
+    if (channel !== null) {
+      try {
+        channel.postMessage({ type: 'leave', tabId });
+      } catch {
+      }
+    }
+  }
+
+  function handleCleanupAck(message) {
+    if (!pendingCleanup ||
+        message.marker !== pendingCleanup.marker ||
+        !pendingCleanup.peers.has(message.tabId)) return;
+    pendingCleanup.results.set(message.tabId, message.succeeded === true);
+    if (pendingCleanup.results.get(message.tabId) === false) {
+      pendingCleanup.reject(
+        new Error('A browser tab could not complete sign-out cleanup.'));
+      return;
+    }
+    if ([...pendingCleanup.peers].every(
+        peerId => pendingCleanup.results.get(peerId) === true)) {
+      pendingCleanup.resolve();
+    }
+  }
+
+  function acknowledgeCleanup(marker, succeeded) {
+    const acknowledgement = {
+      type: 'sign-out-ack',
+      marker,
+      tabId,
+      succeeded
+    };
+    if (channel !== null) {
+      try {
+        channel.postMessage(acknowledgement);
+      } catch {
+      }
+    }
+    try {
+      localStorage.setItem(
+        `${cleanupAckKeyPrefix}${createMarker()}`,
+        JSON.stringify(acknowledgement));
+    } catch {
+    }
+  }
+
+  function beginCleanupWait(marker) {
+    const expectedPeers = new Set(peers);
+    if (expectedPeers.size === 0)
+      return { promise: Promise.resolve(), cancel() {} };
+
+    let resolvePromise;
+    let rejectPromise;
+    let timeout;
+    const promise = new Promise((resolve, reject) => {
+      resolvePromise = resolve;
+      rejectPromise = reject;
+    });
+    const cleanup = {
+      marker,
+      peers: expectedPeers,
+      results: new Map(),
+      resolve() {
+        clearTimeout(timeout);
+        if (pendingCleanup === cleanup)
+          pendingCleanup = null;
+        resolvePromise();
+      },
+      reject(error) {
+        clearTimeout(timeout);
+        if (pendingCleanup === cleanup)
+          pendingCleanup = null;
+        rejectPromise(error);
+      }
+    };
+    timeout = setTimeout(
+      () => cleanup.reject(
+        new Error('A browser tab did not acknowledge sign-out cleanup.')),
+      cleanupWaitMilliseconds);
+    pendingCleanup = cleanup;
+    return {
+      promise,
+      cancel() {
+        clearTimeout(timeout);
+        if (pendingCleanup === cleanup)
+          pendingCleanup = null;
+      }
+    };
+  }
+
   window.spellbookAuthSession = {
     subscribe(target) {
       const persistence = getPersistenceCapabilities();
@@ -143,10 +269,27 @@
         try {
           channel = new BroadcastChannel(channelName);
           channel.onmessage = event => {
+            if (event.data?.type === 'presence') {
+              const peerId = String(event.data.tabId || '');
+              if (!peerId || peerId === tabId) return;
+              peers.add(peerId);
+              if (event.data.reply === true)
+                publishPresence(false);
+              return;
+            }
+            if (event.data?.type === 'leave') {
+              peers.delete(String(event.data.tabId || ''));
+              return;
+            }
+            if (event.data?.type === 'sign-out-ack') {
+              handleCleanupAck(event.data);
+              return;
+            }
             if (event.data?.type !== 'sign-out') return;
             const marker = String(event.data.marker || '');
             signOutHandlers.forEach(handler => handler(marker));
           };
+          publishPresence(true);
         } catch {
         }
       }
@@ -160,18 +303,52 @@
             locallyPublishedMarkers.has(marker)) return;
         handledMarkers.add(marker);
         Promise.resolve(target.invokeMethodAsync('HandleRemoteSignOutAsync'))
-          .catch(() => console.error('Could not process a cross-tab account sign-out event.'));
+          .then(
+            () => acknowledgeCleanup(marker, true),
+            () => {
+              acknowledgeCleanup(marker, false);
+              console.error('Could not process a cross-tab account sign-out event.');
+            });
       };
       signOutHandlers.push(handleSignOut);
       if (!storageListenerInstalled) {
         window.addEventListener('storage', event => {
-          if (event.key !== generationKey || event.newValue === null) return;
-          signOutHandlers.forEach(handler => handler(String(event.newValue)));
+          if (event.key?.startsWith(presenceKeyPrefix)) {
+            const peerId = event.key.slice(presenceKeyPrefix.length);
+            if (!peerId || peerId === tabId) return;
+            if (event.newValue === null) {
+              peers.delete(peerId);
+            } else if (!peers.has(peerId)) {
+              peers.add(peerId);
+              publishPresence(false);
+            }
+            return;
+          }
+          if (event.key?.startsWith(cleanupAckKeyPrefix)) {
+            if (event.newValue === null) return;
+            try {
+              handleCleanupAck(JSON.parse(event.newValue));
+            } catch {
+            }
+            try {
+              localStorage.removeItem(event.key);
+            } catch {
+            }
+            return;
+          }
+          if (event.key === generationKey && event.newValue !== null)
+            signOutHandlers.forEach(handler => handler(String(event.newValue)));
         });
+        publishPresence(true);
         storageListenerInstalled = true;
+      }
+      if (!pagehideListenerInstalled) {
+        window.addEventListener('pagehide', leavePresence);
+        pagehideListenerInstalled = true;
       }
       if (!resumeListenerInstalled) {
         const reconcileMarkers = () => {
+          publishPresence(true);
           const markers = readDurableMarkers();
           signOutHandlers.forEach(handler => {
             markers.forEach(marker => handler(marker));
@@ -188,11 +365,16 @@
         resumeListenerInstalled = true;
       }
     },
-    publishSignOut() {
+    async publishSignOut() {
       const marker = createMarker();
       locallyPublishedMarkers.add(marker);
-      const { persisted, storageStored } = persistMarker(marker);
+      const cleanupWait = beginCleanupWait(marker);
       const intentStored = setLogoutIntent();
+      if (!intentStored) {
+        cleanupWait.cancel();
+        throw new Error('Cross-tab sign-out could not be durably published.');
+      }
+      const { persisted, storageStored } = persistMarker(marker);
       let broadcastStored = false;
       if (typeof BroadcastChannel === 'function') {
         try {
@@ -207,8 +389,11 @@
         } catch {
         }
       }
-      if (!persisted || !intentStored || (!broadcastStored && !storageStored))
+      if (!persisted || (!broadcastStored && !storageStored)) {
+        cleanupWait.cancel();
         throw new Error('Cross-tab sign-out could not be durably published.');
+      }
+      await cleanupWait.promise;
     },
     getSignOutGeneration() {
       return readMarker();

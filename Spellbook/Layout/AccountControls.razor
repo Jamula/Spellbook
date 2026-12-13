@@ -80,7 +80,11 @@
             await configClient.EnsureLoadedAsync(Boundary);
         }
 
-        await Boundary.RestorePendingProviderLogoutAsync();
+        if (!await Boundary.RestorePendingProviderLogoutAsync(
+                new Uri(Navigation.Uri)))
+        {
+            signInError = "Provider logout completed, but its recovery state could not be cleared. Reload to retry.";
+        }
     }
 
     private async Task StartSignIn()
@@ -94,6 +98,13 @@
             if (!await Boundary.EnsureCrossTabSubscriptionAsync())
             {
                 signInError = "Could not subscribe to cross-tab account sign-out events. Enable browser storage and cookies, then try again.";
+                return;
+            }
+
+            if (!await Boundary.RestorePendingProviderLogoutAsync(
+                    new Uri(Navigation.Uri)))
+            {
+                signInError = "Provider logout completed, but its recovery state could not be cleared. Reload to retry.";
                 return;
             }
 
@@ -119,9 +130,10 @@
                 }
 
                 var notifySignedOut = pendingOnSignedOut;
-                var pendingLogout = Boundary.TakePendingProviderLogout()
+                var pendingLogout = Boundary.PendingProviderLogout
                     ?? throw new InvalidOperationException("Pending provider logout disappeared.");
-                if (!await Boundary.ClearPendingProviderLogoutAsync())
+                if (notifySignedOut &&
+                    !await Boundary.ClearPendingProviderLogoutAsync())
                 {
                     Boundary.DeferProviderLogout(
                         pendingLogout.LogoutUri,
@@ -132,7 +144,10 @@
                 pendingOnSignedOut = false;
                 signInError = null;
                 if (notifySignedOut)
+                {
+                    Boundary.TakePendingProviderLogout();
                     await OnSignedOut.InvokeAsync(pendingLogout.ReturnPath);
+                }
                 else if (pendingLogout.LogoutUri is not null)
                     Navigation.NavigateTo(
                         pendingLogout.LogoutUri.AbsoluteUri,
@@ -200,8 +215,8 @@
         try
         {
             signInError = null;
-            var logoutUri = Boundary.BuildLogoutUri();
             var returnPath = await Boundary.SignOutAsync("/settings");
+            var logoutUri = await Boundary.BuildLogoutUriAsync();
             if (Boundary.LastCrossTabSignalError is not null)
             {
                 signInError = "Signed out in this tab, but other tabs could not be notified. Free browser storage or enable cookies, then retry sign-in or sign-out before continuing.";
@@ -241,13 +256,8 @@
             }
             else if (logoutUri is not null)
             {
-                if (!await Boundary.ClearPendingProviderLogoutAsync())
-                {
-                    Boundary.DeferProviderLogout(logoutUri, returnPath);
-                    pendingOnSignedOut = false;
-                    signInError = "Could not clear provider logout recovery state. Keep this page open and retry.";
-                    return;
-                }
+                Boundary.DeferProviderLogout(logoutUri, returnPath);
+                pendingOnSignedOut = false;
                 Navigation.NavigateTo(logoutUri.AbsoluteUri, forceLoad: true);
             }
             else

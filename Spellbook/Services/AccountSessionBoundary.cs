@@ -4,10 +4,13 @@ namespace Spellbook.Services;
 
 public sealed class AccountSessionBoundary
 {
+    private const string ProviderLogoutCompletionFragmentPrefix =
+        "spellbook-provider-logout-complete=";
     private const string GuestDefaultMessage = "Using Spellbook in guest mode. Decks stay in this browser.";
     private const string UnconfiguredMessage = "Account sign-in is unavailable in this release. Your local decks remain available in guest mode.";
     private const string ExpiredMessage = "Your session expired. Sign in again to access account features; local decks remain untouched.";
     private const string SignedOutMessage = "Signed out. Private account state was cleared; local guest decks were not deleted.";
+    private static readonly TimeSpan RemoteSignOutCleanupWait = TimeSpan.FromSeconds(1);
 
     private OidcClientConfiguration? configuration;
     private readonly TimeProvider timeProvider;
@@ -124,13 +127,33 @@ public sealed class AccountSessionBoundary
         return current.Status == AccountSessionStatus.Authenticated ? accessToken : null;
     }
 
-    public Uri? BuildLogoutUri()
+    public Uri? BuildLogoutUri(string? completionMarker = null)
     {
         if (configuration is null)
             return null;
 
-        var query = $"client_id={Uri.EscapeDataString(configuration.ClientId)}&returnTo={Uri.EscapeDataString(configuration.PostLogoutRedirectUri.AbsoluteUri)}";
+        var returnUri = configuration.PostLogoutRedirectUri;
+        if (!string.IsNullOrWhiteSpace(completionMarker))
+        {
+            var returnBuilder = new UriBuilder(returnUri)
+            {
+                Fragment =
+                    $"{ProviderLogoutCompletionFragmentPrefix}{Uri.EscapeDataString(completionMarker)}"
+            };
+            returnUri = returnBuilder.Uri;
+        }
+
+        var query = $"client_id={Uri.EscapeDataString(configuration.ClientId)}&returnTo={Uri.EscapeDataString(returnUri.AbsoluteUri)}";
         return new Uri($"{configuration.Authority}/v2/logout?{query}", UriKind.Absolute);
+    }
+
+    public async ValueTask<Uri?> BuildLogoutUriAsync(
+        CancellationToken cancellationToken = default)
+    {
+        var completionMarker = sessionSignal is null
+            ? null
+            : await sessionSignal.GetSignOutMarkerAsync(cancellationToken);
+        return BuildLogoutUri(completionMarker);
     }
 
     public Exception? LastCleanupError { get; private set; }
@@ -206,23 +229,39 @@ public sealed class AccountSessionBoundary
             SafeReturnUrl.Normalize(returnPath));
     }
 
-    public async Task RestorePendingProviderLogoutAsync()
+    public async Task<bool> RestorePendingProviderLogoutAsync(
+        Uri? providerLogoutReturnUri = null)
     {
         if (sessionSignal is null ||
             !await sessionSignal.HasPendingProviderLogoutAsync())
-            return;
+            return true;
 
-        DeferProviderLogout(BuildLogoutUri(), "/settings");
+        var completionMarker = await sessionSignal.GetSignOutMarkerAsync();
+        if (IsProviderLogoutCompletion(
+                providerLogoutReturnUri,
+                completionMarker))
+        {
+            return await ClearPendingProviderLogoutAsync();
+        }
+
+        DeferProviderLogout(
+            BuildLogoutUri(completionMarker),
+            "/settings");
+        return true;
     }
 
     public async Task<bool> ClearPendingProviderLogoutAsync()
     {
         if (sessionSignal is null)
+        {
+            pendingProviderLogout = null;
             return true;
+        }
 
         try
         {
             await sessionSignal.ClearPendingProviderLogoutAsync();
+            pendingProviderLogout = null;
             LastCrossTabSignalError = null;
             return true;
         }
@@ -587,9 +626,18 @@ public sealed class AccountSessionBoundary
 
         if (!await EnsureCrossTabSubscriptionAsync())
             return false;
-        if (lastCrossTabPublishSucceeded != true)
+        var published = lastCrossTabPublishSucceeded == true ||
             await PublishCrossTabSignOutAsync();
-        return LastCrossTabSignalError is null;
+        if (!published)
+            return false;
+        if (pendingProviderLogout is { } pending)
+        {
+            pendingProviderLogout = pending with
+            {
+                LogoutUri = await BuildLogoutUriAsync()
+            };
+        }
+        return true;
     }
 
     public async Task<bool> EnsureCrossTabSubscriptionAsync()
@@ -633,6 +681,14 @@ public sealed class AccountSessionBoundary
             "/",
             CancellationToken.None,
             publishCrossTab: false);
+        await RestorePendingProviderLogoutAsync();
+        var cleanupResult =
+            await WaitForSignOutRevocationAsync(RemoteSignOutCleanupWait);
+        if (cleanupResult != SignOutCleanupResult.Completed)
+        {
+            throw new InvalidOperationException(
+                $"Remote sign-out cleanup did not complete: {cleanupResult}.");
+        }
     }
 
     public async Task<SignOutCleanupResult> WaitForSignOutRevocationAsync(
@@ -720,6 +776,32 @@ public sealed class AccountSessionBoundary
             pendingCodeExchangeTasks.Remove(completion.Task);
             completion.TrySetResult();
         }
+    }
+
+    private bool IsProviderLogoutCompletion(
+        Uri? returnUri,
+        string completionMarker)
+    {
+        if (configuration is null ||
+            returnUri is null ||
+            string.IsNullOrWhiteSpace(completionMarker))
+        {
+            return false;
+        }
+
+        var returnWithoutFragment = new UriBuilder(returnUri)
+        {
+            Fragment = string.Empty
+        }.Uri;
+        if (returnWithoutFragment != configuration.PostLogoutRedirectUri)
+            return false;
+
+        var fragment = Uri.UnescapeDataString(
+            returnUri.Fragment.TrimStart('#'));
+        return string.Equals(
+            fragment,
+            $"{ProviderLogoutCompletionFragmentPrefix}{completionMarker}",
+            StringComparison.Ordinal);
     }
 
     private sealed class PendingCodeExchangeTracker(

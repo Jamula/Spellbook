@@ -1585,7 +1585,8 @@ public sealed class LiveAuthClientTests
         using var context = new BunitContext();
         var signal = new ControllableAccountSessionSignal
         {
-            PendingProviderLogoutIntent = true
+            PendingProviderLogoutIntent = true,
+            SignOutMarker = "provider-logout-marker"
         };
         var boundary = new AccountSessionBoundary(
             CreateRefreshConfig(),
@@ -1599,9 +1600,54 @@ public sealed class LiveAuthClientTests
         TestChecks.Contains("Retry sign-out", controls.Find("button").TextContent);
         await controls.Find("button").ClickAsync();
 
+        TestChecks.AreEqual(0, signal.ClearPendingProviderLogoutCount);
+        TestChecks.IsTrue(signal.PendingProviderLogoutIntent);
+        Assert.IsNotNull(boundary.PendingProviderLogout);
+        TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
+
+        var logoutUri = new Uri(navigation.Uri);
+        var returnTo = logoutUri.Query
+            .TrimStart('?')
+            .Split('&')
+            .Select(pair => pair.Split('=', 2))
+            .Where(pair => pair.Length == 2 && pair[0] == "returnTo")
+            .Select(pair => Uri.UnescapeDataString(pair[1]))
+            .Single();
+        navigation.NavigateTo(returnTo);
+        controls.Dispose();
+        var restoredControls = context.Render<AccountControls>(parameters =>
+            parameters.Add(component => component.Session, boundary));
+
         TestChecks.AreEqual(1, signal.ClearPendingProviderLogoutCount);
         TestChecks.IsFalse(signal.PendingProviderLogoutIntent);
         TestChecks.IsNull(boundary.PendingProviderLogout);
+        TestChecks.Contains("Sign in", restoredControls.Find("button").TextContent);
+    }
+
+    [TestMethod]
+    public async Task AccountControlsRestoresProviderLogoutIntentRaisedAfterMount()
+    {
+        using var context = new BunitContext();
+        var signal = new ControllableAccountSessionSignal();
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        PkceAuthRequest? startedRequest = null;
+        var controls = context.Render<AccountControls>(parameters => parameters
+            .Add(component => component.Session, boundary)
+            .Add(component => component.OnSignInRequested, request =>
+                startedRequest = request));
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+
+        signal.PendingProviderLogoutIntent = true;
+        signal.SignOutMarker = "remote-sign-out-marker";
+        await controls.Find("button").ClickAsync();
+
+        TestChecks.IsNull(startedRequest);
+        Assert.IsNotNull(boundary.PendingProviderLogout);
+        TestChecks.AreEqual(1, signal.PublishCount);
+        TestChecks.AreEqual(0, signal.ClearPendingProviderLogoutCount);
         TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
     }
 
@@ -1638,7 +1684,7 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
-    public void LoginCallbackCompletesPersistedProviderLogoutBeforeTokenExchange()
+    public void LoginCallbackReplaysPersistedProviderLogoutBeforeTokenExchange()
     {
         using var context = new BunitContext();
         var signal = new ControllableAccountSessionSignal
@@ -1664,9 +1710,10 @@ public sealed class LiveAuthClientTests
         context.Render<LoginCallback>();
 
         TestChecks.IsFalse(tokenCalled);
-        TestChecks.AreEqual(1, signal.ClearPendingProviderLogoutCount);
-        TestChecks.IsFalse(signal.PendingProviderLogoutIntent);
-        TestChecks.IsNull(boundary.PendingProviderLogout);
+        TestChecks.AreEqual(1, signal.PublishCount);
+        TestChecks.AreEqual(0, signal.ClearPendingProviderLogoutCount);
+        TestChecks.IsTrue(signal.PendingProviderLogoutIntent);
+        Assert.IsNotNull(boundary.PendingProviderLogout);
         TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
     }
 
@@ -1733,6 +1780,92 @@ public sealed class LiveAuthClientTests
             form.Contains("token=refresh-token-a", StringComparison.Ordinal)));
         TestChecks.IsTrue(revocationForms.Any(form =>
             form.Contains("token=refresh-token-b", StringComparison.Ordinal)));
+        Assert.IsNotNull(tabB.PendingProviderLogout);
+    }
+
+    [TestMethod]
+    public async Task CrossTabSignOutPublishesRemoteRevocationFailureForRetry()
+    {
+        var config = CreateRefreshConfig();
+        var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+        var hub = new CrossTabAuthSessionHub();
+        var signalA = hub.CreateEndpoint();
+        var signalB = hub.CreateEndpoint();
+        var failRemoteRevocation = true;
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (request, _) =>
+            {
+                var form = await request.Content!.ReadAsStringAsync();
+                if (failRemoteRevocation &&
+                    form.Contains("token=refresh-token-b", StringComparison.Ordinal))
+                {
+                    return CreateResponse(HttpStatusCode.ServiceUnavailable);
+                }
+
+                return CreateResponse(HttpStatusCode.OK);
+            })),
+            new FixedTimeProvider(BaseTime));
+        var tabA = new AccountSessionBoundary(
+            config,
+            new FixedTimeProvider(BaseTime),
+            tokenClient: tokenClient,
+            sessionSignal: signalA);
+        var tabB = new AccountSessionBoundary(
+            config,
+            new FixedTimeProvider(BaseTime),
+            tokenClient: tokenClient,
+            sessionSignal: signalB);
+        tabA.CompleteSignIn(
+            identity,
+            BaseTime.AddMinutes(10),
+            refreshToken: "refresh-token-a");
+        tabB.CompleteSignIn(
+            identity,
+            BaseTime.AddMinutes(10),
+            refreshToken: "refresh-token-b");
+
+        await tabA.SignOutAsync("/settings");
+
+        Assert.IsNotNull(tabA.LastCrossTabSignalError);
+        Assert.IsNotNull(tabB.PendingProviderLogout);
+
+        failRemoteRevocation = false;
+        TestChecks.IsTrue(await tabA.RetryCrossTabSignOutAsync());
+        TestChecks.AreEqual(
+            SignOutCleanupResult.Completed,
+            await tabB.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2)));
+    }
+
+    [TestMethod]
+    public async Task AccountControlsRetriesProviderRecoveryClearAfterSuccessfulPublish()
+    {
+        using var context = new BunitContext();
+        var signal = new ControllableAccountSessionSignal
+        {
+            RemainingClearFailures = 1
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        boundary.CompleteSignIn(
+            AccountIdentity.Create(Issuer, "auth0|alice", "Alice"),
+            BaseTime.AddMinutes(10));
+        string? signedOutPath = null;
+        var controls = context.Render<AccountControls>(parameters => parameters
+            .Add(component => component.Session, boundary)
+            .Add(component => component.OnSignedOut, path => signedOutPath = path));
+
+        await controls.Find("button").ClickAsync();
+        TestChecks.IsNull(signedOutPath);
+        TestChecks.AreEqual(1, signal.PublishCount);
+        TestChecks.AreEqual(1, signal.ClearPendingProviderLogoutCount);
+
+        await controls.Find("button").ClickAsync();
+        TestChecks.AreEqual("/settings", signedOutPath);
+        TestChecks.AreEqual(1, signal.PublishCount);
+        TestChecks.AreEqual(2, signal.ClearPendingProviderLogoutCount);
+        TestChecks.IsFalse(signal.PendingProviderLogoutIntent);
     }
 
     [TestMethod]
@@ -2080,6 +2213,9 @@ public sealed class LiveAuthClientTests
     private sealed class CrossTabAuthSessionHub
     {
         private readonly List<CrossTabAuthSessionEndpoint> endpoints = [];
+        private int publishCount;
+        public bool PendingProviderLogoutIntent { get; set; }
+        public string SignOutMarker { get; private set; } = "initial-marker";
 
         public IAccountSessionSignal CreateEndpoint()
         {
@@ -2090,6 +2226,8 @@ public sealed class LiveAuthClientTests
 
         public async Task PublishAsync(CrossTabAuthSessionEndpoint source)
         {
+            PendingProviderLogoutIntent = true;
+            SignOutMarker = $"cross-tab-marker-{++publishCount}";
             var callbacks = endpoints
                 .Where(endpoint => !ReferenceEquals(endpoint, source))
                 .Select(endpoint => endpoint.NotifyRemoteSignOutAsync())
@@ -2114,6 +2252,21 @@ public sealed class LiveAuthClientTests
         public async ValueTask PublishSignOutAsync(CancellationToken cancellationToken = default) =>
             await hub.PublishAsync(this);
 
+        public ValueTask<bool> HasPendingProviderLogoutAsync(
+            CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(hub.PendingProviderLogoutIntent);
+
+        public ValueTask ClearPendingProviderLogoutAsync(
+            CancellationToken cancellationToken = default)
+        {
+            hub.PendingProviderLogoutIntent = false;
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask<string> GetSignOutMarkerAsync(
+            CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(hub.SignOutMarker);
+
         public Task NotifyRemoteSignOutAsync() =>
             callback?.Invoke() ?? Task.CompletedTask;
     }
@@ -2123,6 +2276,7 @@ public sealed class LiveAuthClientTests
         public bool FailSubscribe { get; set; }
         public bool FailPublish { get; set; }
         public bool PendingProviderLogoutIntent { get; set; }
+        public int RemainingClearFailures { get; set; }
         public string SignOutMarker { get; set; } = "";
         public int SubscribeCount { get; private set; }
         public int PublishCount { get; private set; }
@@ -2143,6 +2297,8 @@ public sealed class LiveAuthClientTests
             PublishCount++;
             if (FailPublish)
                 throw new Microsoft.JSInterop.JSException("sign-out marker unavailable");
+            PendingProviderLogoutIntent = true;
+            SignOutMarker = $"published-marker-{PublishCount}";
             return ValueTask.CompletedTask;
         }
 
@@ -2154,6 +2310,12 @@ public sealed class LiveAuthClientTests
             CancellationToken cancellationToken = default)
         {
             ClearPendingProviderLogoutCount++;
+            if (RemainingClearFailures > 0)
+            {
+                RemainingClearFailures--;
+                throw new Microsoft.JSInterop.JSException(
+                    "provider logout recovery unavailable");
+            }
             PendingProviderLogoutIntent = false;
             return ValueTask.CompletedTask;
         }

@@ -417,7 +417,7 @@ test('browser auth transaction store persists single-use entries and durably inv
   assert.equal(sessionStorage.getItem(txKey), null);
 });
 
-test('cross-tab auth sign-out publishes only a token-free event marker', () => {
+test('cross-tab auth sign-out publishes only a token-free event marker', async () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const values = new Map();
   const tabs = [];
@@ -455,7 +455,15 @@ test('cross-tab auth sign-out publishes only a token-free event marker', () => {
         }
       }
     };
-    const context = vm.createContext({ window, localStorage, console, Date, Math });
+    const context = vm.createContext({
+      window,
+      localStorage,
+      console,
+      Date,
+      Math,
+      setTimeout,
+      clearTimeout
+    });
     vm.runInContext(script, context);
     tab.api = window.spellbookAuthSession;
     tabs.push(tab);
@@ -469,7 +477,7 @@ test('cross-tab auth sign-out publishes only a token-free event marker', () => {
   tabA.api.subscribe({ invokeMethodAsync: async () => { signOutA += 1; } });
   tabB.api.subscribe({ invokeMethodAsync: async () => { signOutB += 1; } });
 
-  tabA.api.publishSignOut();
+  await tabA.api.publishSignOut();
   assert.equal(signOutA, 0);
   assert.equal(signOutB, 1);
   assert.equal(
@@ -489,9 +497,19 @@ test('cross-tab auth sign-out publishes only a token-free event marker', () => {
   for (const listener of tabB.listeners.get('pageshow') ?? [])
     listener();
   assert.equal(signOutB, 2);
+
+  const tabC = createTab();
+  tabC.api.subscribe({
+    invokeMethodAsync: async () => {
+      throw new Error('cleanup failed');
+    }
+  });
+  await assert.rejects(
+    () => tabA.api.publishSignOut(),
+    /could not complete sign-out cleanup/i);
 });
 
-test('cross-tab auth sign-out survives exhausted localStorage and invalidates redirected PKCE', () => {
+test('cross-tab auth sign-out survives exhausted localStorage and invalidates redirected PKCE', async () => {
   const signalScript = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const transactionScript = readFileSync(new URL('../Spellbook/wwwroot/js/auth-transaction.js', import.meta.url), 'utf8');
   const channels = [];
@@ -576,7 +594,9 @@ test('cross-tab auth sign-out survives exhausted localStorage and invalidates re
       BroadcastChannel: FakeBroadcastChannel,
       console,
       Date,
-      Math
+      Math,
+      setTimeout,
+      clearTimeout
     });
     vm.runInContext(signalScript, context);
     vm.runInContext(transactionScript, context);
@@ -603,7 +623,7 @@ test('cross-tab auth sign-out survives exhausted localStorage and invalidates re
     pkceKey,
     signOutKey);
 
-  tabA.spellbookAuthSession.publishSignOut();
+  await tabA.spellbookAuthSession.publishSignOut();
   assert.equal(signOutA, 0);
   assert.equal(signOutB, 1);
   assert.equal(
@@ -615,7 +635,7 @@ test('cross-tab auth sign-out survives exhausted localStorage and invalidates re
     null);
 });
 
-test('cross-tab auth sign-out falls back when BroadcastChannel publishing throws', () => {
+test('cross-tab auth sign-out falls back when BroadcastChannel publishing throws', async () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const values = new Map();
   const cookieJar = new Map();
@@ -680,12 +700,12 @@ test('cross-tab auth sign-out falls back when BroadcastChannel publishing throws
   });
   vm.runInContext(script, context);
 
-  assert.doesNotThrow(() => window.spellbookAuthSession.publishSignOut());
+  await window.spellbookAuthSession.publishSignOut();
   assert.ok(values.get('spellbook.auth.session.sign-out-generation.v1'));
   assert.ok(cookieJar.has('spellbook-auth-signout-generation'));
 });
 
-test('cross-tab auth subscription falls back when BroadcastChannel construction throws', () => {
+test('cross-tab auth subscription falls back when BroadcastChannel construction throws', async () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const values = new Map();
   const window = {
@@ -733,7 +753,7 @@ test('cross-tab auth subscription falls back when BroadcastChannel construction 
   assert.doesNotThrow(() => window.spellbookAuthSession.subscribe({
     invokeMethodAsync: async () => {}
   }));
-  assert.doesNotThrow(() => window.spellbookAuthSession.publishSignOut());
+  await window.spellbookAuthSession.publishSignOut();
   assert.ok(values.get('spellbook.auth.session.sign-out-generation.v1'));
 });
 
@@ -833,6 +853,53 @@ test('cross-tab auth subscription rejects cookie-only persistence without an eve
       invokeMethodAsync: async () => {}
     }),
     /event transport/);
+});
+
+test('cross-tab auth falls back to localStorage when browser cookies throw', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map();
+  const window = {
+    addEventListener() {
+    }
+  };
+  const document = {};
+  Object.defineProperty(document, 'cookie', {
+    get() {
+      throw new DOMException('Cookies disabled', 'SecurityError');
+    },
+    set() {
+      throw new DOMException('Cookies disabled', 'SecurityError');
+    }
+  });
+  const localStorage = {
+    getItem(key) {
+      return values.has(key) ? values.get(key) : null;
+    },
+    setItem(key, value) {
+      values.set(key, String(value));
+    },
+    removeItem(key) {
+      values.delete(key);
+    }
+  };
+  const context = vm.createContext({
+    window,
+    document,
+    localStorage,
+    DOMException,
+    console,
+    Date,
+    Math
+  });
+  vm.runInContext(script, context);
+
+  assert.doesNotThrow(() => window.spellbookAuthSession.subscribe({
+    invokeMethodAsync: async () => {}
+  }));
+  await window.spellbookAuthSession.publishSignOut();
+  assert.equal(window.spellbookAuthSession.hasPendingProviderLogout(), true);
+  assert.doesNotThrow(() => window.spellbookAuthSession.clearPendingProviderLogout());
+  assert.equal(window.spellbookAuthSession.hasPendingProviderLogout(), false);
 });
 
 test('interleaved storage and BroadcastChannel sign-outs are handled once per marker', () => {

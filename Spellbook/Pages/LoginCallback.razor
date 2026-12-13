@@ -19,6 +19,7 @@ else
 }
 
 @code {
+    private static readonly TimeSpan SignOutRevocationWait = TimeSpan.FromSeconds(1);
     private string? errorMessage;
 
     protected override async Task OnInitializedAsync()
@@ -49,16 +50,37 @@ else
             return;
         }
 
-        await boundary.RestorePendingProviderLogoutAsync();
-        if (boundary.PendingProviderLogout is { } pendingLogout)
+        if (!await boundary.RestorePendingProviderLogoutAsync(
+                new Uri(Navigation.Uri)))
         {
-            if (!await boundary.ClearPendingProviderLogoutAsync())
+            errorMessage = "Provider logout completed, but its recovery state could not be cleared. Keep this page open and reload to retry.";
+            return;
+        }
+
+        if (boundary.PendingProviderLogout is not null)
+        {
+            if (!await boundary.RetryCrossTabSignOutAsync())
             {
-                errorMessage = "Pending provider logout recovery could not be cleared. Keep this page open and reload to retry.";
+                errorMessage = "Pending provider logout could not be published to other browser tabs. Keep this page open and reload to retry.";
                 return;
             }
 
-            boundary.TakePendingProviderLogout();
+            var cleanupResult =
+                await boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
+            if (cleanupResult == SignOutCleanupResult.TimedOut)
+            {
+                errorMessage = "Pending provider logout is still cleaning up. Keep this page open and reload to retry.";
+                return;
+            }
+            if (cleanupResult == SignOutCleanupResult.Failed)
+            {
+                errorMessage = "Pending provider logout cleanup failed. Keep this page open and reload to retry.";
+                return;
+            }
+
+            var pendingLogout = boundary.PendingProviderLogout
+                ?? throw new InvalidOperationException(
+                    "Pending provider logout disappeared.");
             if (pendingLogout.LogoutUri is not null)
             {
                 Navigation.NavigateTo(
