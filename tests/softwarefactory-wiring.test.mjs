@@ -221,6 +221,11 @@ const workflowSteps = job => {
   assert.ok(itemIndexes.length > 0, `Job "${job.id}" must contain at least one step`);
   return itemIndexes.map((start, index) => {
     const stepLines = lines.slice(start, itemIndexes[index + 1] ?? end);
+    assert.match(
+      stepLines[0],
+      new RegExp(`^ {${sequenceIndent}}- (?![ \\t])`),
+      `Job "${job.id}" must use one space after the step indicator`
+    );
     const body = `${stepLines.join('\n')}\n`;
     const firstStepContent = [
       stepLines[0].replace(new RegExp(`^ {${sequenceIndent}}-[ \\t]*`), ''),
@@ -305,7 +310,7 @@ const indentedBlock = (body, key, indent, allowScalarIndicator = false) => {
     const line = lines[end];
     if (
       line.trim() === '' ||
-      /^[ \t]*#/.test(line) ||
+      (!allowScalarIndicator && /^[ \t]*#/.test(line)) ||
       line.search(/\S/) > indent
     ) {
       end += 1;
@@ -501,35 +506,48 @@ const proposedTreeRef = '${{ github.event.pull_request.head.sha || github.sha }}
 const isConsumerCheckoutRepository = repository =>
   repository === null ||
   repository.toLowerCase() === policy.repository.toLowerCase() ||
-  repository === '${{ github.repository }}';
+  /^\$\{\{\s*github\.repository\s*\}\}$/.test(repository);
 
 const assertConsumerCheckoutTargetsProposal = (job, label, expectedRef = proposedTreeRef) => {
-  const consumerCheckouts = workflowSteps(job).filter(step => {
-    if (!isCheckoutStep(step.body)) return false;
+  const checkouts = workflowSteps(job).filter(step => isCheckoutStep(step.body)).map(step => {
     const inputs = indentedBlock(step.body, 'with', stepFieldIndent(step));
     assert.ok(inputs, `${label} checkout must define explicit with inputs`);
-    const repository = scalarValue(
+    const repository = protectedScalarValue(
       inputs,
       'repository',
-      stepFieldIndent(step) + 2
+      stepFieldIndent(step) + 2,
+      `${label} checkout`
     );
-    return isConsumerCheckoutRepository(repository);
+    assert.ok(
+      repository === null || isConsumerCheckoutRepository(repository) ||
+        /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository),
+      `${label} checkout repository must be a literal or github.repository`
+    );
+    const path = protectedScalarValue(inputs, 'path', stepFieldIndent(step) + 2, `${label} checkout`) ?? '.';
+    assert.match(path, /^(?:\.|[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)$/, `${label} checkout path must be literal`);
+    const parts = path === '.' ? [] : path.split('/');
+    assert.ok(parts.every(part => part !== '.' && part !== '..'), `${label} checkout path must not traverse`);
+    return {step, inputs, repository, parts};
   });
+  const consumerCheckouts = checkouts.filter(({repository}) => isConsumerCheckoutRepository(repository));
   assert.equal(
     consumerCheckouts.length,
     1,
     `${label} must check out exactly one consumer tree`
   );
-  const inputs = indentedBlock(
-    consumerCheckouts[0].body,
-    'with',
-    stepFieldIndent(consumerCheckouts[0])
-  );
+  const {step, inputs, parts} = consumerCheckouts[0];
+  for (const checkout of checkouts.filter(candidate => candidate !== consumerCheckouts[0])) {
+    const shared = Math.min(parts.length, checkout.parts.length);
+    assert.ok(
+      !parts.slice(0, shared).every((part, index) => part === checkout.parts[index]),
+      `${label} checkout destinations must not overlap the consumer tree`
+    );
+  }
   assert.equal(
     protectedScalarValue(
       inputs,
       'ref',
-      stepFieldIndent(consumerCheckouts[0]) + 2,
+      stepFieldIndent(step) + 2,
       `${label} consumer checkout`
     ),
     expectedRef,
@@ -1178,7 +1196,7 @@ ${repositories.map((repository, index) => `      - name: Checkout ${index}
 `
   });
 
-  for (const repository of ['jamula/spellbook', '${{ github.repository }}']) {
+  for (const repository of ['jamula/spellbook', '${{ github.repository }}', '${{github.repository}}']) {
     assert.doesNotThrow(
       () => assertConsumerCheckoutTargetsProposal(
         checkoutJob([repository]),
@@ -1194,6 +1212,58 @@ ${repositories.map((repository, index) => `      - name: Checkout ${index}
     ),
     /exactly one consumer tree/
   );
+
+  const consumer = `      - uses: actions/checkout@0123456789abcdef
+        with:
+          path: consumer
+          ref: ${proposedTreeRef}
+`;
+  const external = (repository, path) => `      - uses: actions/checkout@0123456789abcdef
+        with:
+          repository: ${repository}
+          path: ${path}
+          ref: main
+`;
+  const job = extra => ({id: 'build', body: `    steps:\n${consumer}${extra}`});
+  assert.doesNotThrow(() => assertConsumerCheckoutTargetsProposal(job(external('other/repo', 'factory')), 'fixture'));
+  for (const path of ['.', 'consumer', 'consumer/nested']) {
+    assert.throws(
+      () => assertConsumerCheckoutTargetsProposal(job(external('other/repo', path)), 'fixture'),
+      /must not overlap/
+    );
+  }
+  assert.throws(
+    () => assertConsumerCheckoutTargetsProposal(job(external('${{ inputs.repo }}', 'factory')), 'fixture'),
+    /repository must be a literal/
+  );
+  assert.throws(
+    () => assertConsumerCheckoutTargetsProposal(job(external('other/repo', '${{ inputs.path }}')), 'fixture'),
+    /path must be literal/
+  );
+  assert.throws(
+    () => workflowSteps(job(`      -   name: Extra checkout
+          uses: actions/checkout@0123456789abcdef
+          with:
+            ref: main
+            persist-credentials: true
+`)),
+    /one space after the step indicator/
+  );
+});
+
+test('block script extraction excludes dedented YAML comments', () => {
+  const job = {id: 'script', body: `    steps:
+      - name: Script
+        run: |
+          echo first
+          # shell comment
+          echo second
+        # YAML comment
+      # another YAML comment
+      - run: echo next
+`};
+  const [step] = workflowSteps(job);
+  assert.equal(stepRun(step), 'echo first\n# shell comment\necho second');
 });
 
 test('workflow parsing feeds unnamed checkout steps to the credential guard', () => {
