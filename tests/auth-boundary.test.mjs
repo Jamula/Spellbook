@@ -1101,6 +1101,49 @@ test('cross-tab sign-out fails closed for stale peer presence', async () => {
     true);
 });
 
+test('cross-tab sign-out keeps BFCache pages in peer membership', () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map();
+  const listeners = new Map();
+  const window = {
+    addEventListener(type, listener) {
+      listeners.set(type, listener);
+    }
+  };
+  const localStorage = {
+    getItem(key) {
+      return values.has(key) ? values.get(key) : null;
+    },
+    setItem(key, value) {
+      values.set(key, String(value));
+    },
+    removeItem(key) {
+      values.delete(key);
+    }
+  };
+  const context = vm.createContext({
+    window,
+    document: { cookie: '' },
+    localStorage,
+    console,
+    Date,
+    Math
+  });
+  vm.runInContext(script, context);
+  window.spellbookAuthSession.subscribe({
+    invokeMethodAsync: async () => {}
+  });
+
+  const presenceKeys = () => [...values.keys()]
+    .filter(key => key.startsWith(
+      'spellbook.auth.session.presence.v1.'));
+  assert.equal(presenceKeys().length, 1);
+  listeners.get('pagehide')({ persisted: true });
+  assert.equal(presenceKeys().length, 1);
+  listeners.get('pagehide')({ persisted: false });
+  assert.equal(presenceKeys().length, 0);
+});
+
 test('cross-tab sign-out rejects overlapping publication', async () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const values = new Map();

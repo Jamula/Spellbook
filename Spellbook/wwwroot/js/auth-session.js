@@ -467,7 +467,10 @@
         storageListenerInstalled = true;
       }
       if (!pagehideListenerInstalled) {
-        window.addEventListener('pagehide', leavePresence);
+        window.addEventListener('pagehide', event => {
+          if (!event.persisted)
+            leavePresence();
+        });
         pagehideListenerInstalled = true;
       }
       if (!resumeListenerInstalled) {
