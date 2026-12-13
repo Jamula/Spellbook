@@ -1695,6 +1695,34 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public async Task AccountControlsDoesNotSignInWhenRemoteLogoutCompletesBeforeRetry()
+    {
+        using var context = new BunitContext();
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingProviderLogoutIntent = true,
+            SignOutMarker = "remote-marker"
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        PkceAuthRequest? startedRequest = null;
+        var controls = context.Render<AccountControls>(parameters => parameters
+            .Add(component => component.Session, boundary)
+            .Add(component => component.OnSignInRequested, request =>
+                startedRequest = request));
+
+        TestChecks.Contains("Retry sign-out", controls.Find("button").TextContent);
+        signal.PendingProviderLogoutIntent = false;
+        await controls.Find("button").ClickAsync();
+
+        TestChecks.IsNull(startedRequest);
+        TestChecks.IsNull(boundary.PendingProviderLogout);
+        TestChecks.Contains("Sign in", controls.Find("button").TextContent);
+    }
+
+    [TestMethod]
     public void LoginCallbackRequiresCrossTabSubscriptionBeforeTokenExchange()
     {
         using var context = new BunitContext();

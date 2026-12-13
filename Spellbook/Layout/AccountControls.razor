@@ -101,12 +101,16 @@
                 return;
             }
 
+            var wasRetryingLogout = Boundary.PendingProviderLogout is not null;
             if (!await Boundary.RestorePendingProviderLogoutAsync(
                     new Uri(Navigation.Uri)))
             {
                 signInError = "Provider logout completed, but its recovery state could not be cleared. Reload to retry.";
                 return;
             }
+
+            if (wasRetryingLogout && Boundary.PendingProviderLogout is null)
+                return;
 
             if (Boundary.PendingProviderLogout is not null)
             {

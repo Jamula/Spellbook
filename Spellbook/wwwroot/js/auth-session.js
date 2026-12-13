@@ -367,7 +367,7 @@
             }
             if (event.data?.type !== 'sign-out') return;
             const marker = String(event.data.marker || '');
-            signOutHandlers.forEach(handler => handler(marker));
+            signOutHandlers.forEach(handler => handler(marker, true));
           };
           publishPresence(true);
         } catch {
@@ -376,10 +376,12 @@
       if (!persistence.storageWorks && channel === null)
         throw new Error('No cross-tab sign-out event transport is available.');
 
-      const handledMarkers = new Set(readDurableMarkers());
-      const handleSignOut = marker => {
+      const initialMarkers = new Set(readDurableMarkers());
+      const handledMarkers = new Set();
+      const handleSignOut = (marker, replay = false) => {
         if (!marker ||
             handledMarkers.has(marker) ||
+            (!replay && initialMarkers.has(marker)) ||
             locallyPublishedMarkers.has(marker)) return;
         handledMarkers.add(marker);
         Promise.resolve(target.invokeMethodAsync('HandleRemoteSignOutAsync'))
@@ -454,6 +456,8 @@
       }
     },
     async publishSignOut() {
+      if (pendingCleanup !== null)
+        throw new Error('Cross-tab sign-out cleanup is already in progress.');
       const marker = createMarker();
       locallyPublishedMarkers.add(marker);
       publishPresence(true);
