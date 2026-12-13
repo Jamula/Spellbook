@@ -763,6 +763,8 @@ if [ "$status" -ne 0 ]; then
 fi
 exit "$status"`,
   pwaMetadata: `test -s release-site/site/manifest.webmanifest
+test -s release-site/site/service-worker.js
+test -s release-site/site/service-worker-assets.js
 test -s release-site/site/icons/spellbook.svg
 test -s release-site/site/icons/spellbook-192.png
 test -s release-site/site/icons/spellbook-512.png

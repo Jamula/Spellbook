@@ -1,5 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { webkit, devices } from 'playwright';
 import { buildUnplayableHevcMov } from '../helpers/playable-mov.mjs';
@@ -9,7 +10,15 @@ const appOrigin = new URL(origin).origin;
 const sampleCardImagePng = readFileSync('Spellbook/wwwroot/icons/spellbook-192.png');
 const sampleIosMovBytes = readFileSync('tests/fixtures/synthetic-ios-sample.mov');
 const browser = await webkit.launch({ headless: true });
-after(async () => browser.close());
+const cleanupServers = [];
+after(async () => {
+  await browser.close();
+  await Promise.all(cleanupServers.map(stopServer));
+});
+
+function createTestContext(options) {
+  return browser.newContext({ ...options, serviceWorkers: 'block' });
+}
 
 async function openAppReady(page) {
   await page.goto('/', { waitUntil: 'domcontentloaded' });
@@ -25,9 +34,75 @@ async function openAppReady(page) {
   }
 }
 
+async function waitForServer(url, child) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (hasExited(child)) {
+      throw new Error(`Static server exited with code ${child.exitCode ?? 'unknown'} and signal ${child.signalCode ?? 'none'}.`);
+    }
+    try {
+      if ((await fetch(url)).ok) return;
+    } catch {
+      // The child may still be binding its loopback port.
+    }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  throw new Error(`Static server did not become ready at ${url}.`);
+}
+
+async function stopServer(child) {
+  if (hasExited(child)) return;
+  await new Promise(resolve => {
+    child.once('exit', resolve);
+    child.kill();
+  });
+}
+
+function hasExited(child) {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+function startStaticServer(port, { workerless = false, failReplacementShell = false } = {}) {
+  return spawn(process.execPath, ['tests/browser/serve-static.mjs'], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+      SPELLBOOK_STATIC_ROOT: process.env.SPELLBOOK_STATIC_ROOT ?? 'publish/wwwroot',
+      SPELLBOOK_TEST_WORKERLESS: workerless ? '1' : '0',
+      SPELLBOOK_TEST_WORKERLESS_FAIL_REPLACEMENT: failReplacementShell ? '1' : '0'
+    },
+    stdio: 'ignore'
+  });
+}
+
+function navigateFrame(page, path) {
+  return page.evaluate(pathname => new Promise((resolve, reject) => {
+    const frame = document.createElement('iframe');
+    const timeout = setTimeout(() => {
+      frame.remove();
+      reject(new Error(`Frame navigation timed out for ${pathname}`));
+    }, 30000);
+    frame.hidden = true;
+    frame.addEventListener('load', () => {
+      clearTimeout(timeout);
+      const deployment = frame.contentDocument
+        ?.querySelector('meta[name="spellbook-test-deployment"]')
+        ?.getAttribute('content') ?? null;
+      frame.remove();
+      resolve(deployment);
+    }, { once: true });
+    frame.addEventListener('error', () => {
+      clearTimeout(timeout);
+      frame.remove();
+      reject(new Error(`Frame navigation failed for ${pathname}`));
+    }, { once: true });
+    frame.src = pathname;
+    document.body.append(frame);
+  }), path);
+}
+
 
 test('mobile WebKit loads Spellbook with PWA metadata and local icon', async () => {
-  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin });
+  const context = await createTestContext({ ...devices['iPhone 13'], baseURL: origin });
   const page = await context.newPage();
   try {
     const response = await page.goto('/', { waitUntil: 'domcontentloaded' });
@@ -64,8 +139,96 @@ test('mobile WebKit loads Spellbook with PWA metadata and local icon', async () 
   }
 });
 
+test('iPhone WebKit loads the installed app shell offline and preserves local edits', async () => {
+  const offlineOrigin = 'http://127.0.0.1:4181';
+  let server = startStaticServer(4181);
+  let context;
+  try {
+    await waitForServer(offlineOrigin, server);
+    context = await browser.newContext({ ...devices['iPhone 13'], baseURL: offlineOrigin });
+    const page = await context.newPage();
+    await page.goto('/', { waitUntil: 'domcontentloaded' });
+    await page.getByRole('button', { name: 'Create deck' }).waitFor({ timeout: 30000 });
+    const workerUrl = await page.evaluate(async () => {
+      const registration = await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise((_, reject) => setTimeout(
+          () => reject(new Error('Service worker did not become ready.')), 60000))
+      ]);
+      if (!navigator.serviceWorker.controller) {
+        await Promise.race([
+          new Promise(resolve => navigator.serviceWorker.addEventListener(
+            'controllerchange', resolve, { once: true })),
+          new Promise((_, reject) => setTimeout(
+            () => reject(new Error('Service worker did not control the page.')), 30000))
+        ]);
+      }
+      return registration.active?.scriptURL;
+    });
+    assert.equal(new URL(workerUrl).pathname, '/service-worker.js');
+
+    await page.getByRole('textbox', { name: 'New deck name' }).fill('Offline WebKit deck');
+    await page.getByRole('button', { name: 'Create deck' }).click();
+    await page.getByRole('heading', { name: 'Offline WebKit deck', level: 1 }).waitFor();
+
+    const apiPage = await context.newPage();
+    const apiResponse = await apiPage.goto('/api/feedback-media/synthetic.mov', {
+      waitUntil: 'commit'
+    });
+    assert.equal(apiResponse.status(), 404);
+    await apiPage.close();
+
+    await stopServer(server);
+    await page.reload({ waitUntil: 'commit', timeout: 30000 });
+    await page.getByRole('heading', { name: 'Offline WebKit deck', level: 1 }).waitFor({ timeout: 30000 });
+    await context.setOffline(true);
+    await page.getByRole('combobox', { name: 'Card name' }).fill('Offline WebKit card');
+    await page.getByRole('button', { name: 'Add', exact: true }).click();
+    await page.getByText('Offline WebKit card', { exact: true }).first().waitFor();
+    assert.match(await page.evaluate(() => localStorage.getItem('spellbook.decks.v1')), /Offline WebKit card/);
+
+    await context.setOffline(false);
+    server = startStaticServer(4181, { workerless: true, failReplacementShell: true });
+    await waitForServer(offlineOrigin, server);
+    assert.equal(await navigateFrame(page, '/rollback-failure'), null);
+    assert.equal(await page.evaluate(() => navigator.serviceWorker.getRegistrations().then(items => items.length)), 1);
+    assert.equal(await page.locator('meta[name="spellbook-test-deployment"]').count(), 0);
+    assert.notEqual(await page.evaluate(() => caches.keys().then(names => names.length)), 0);
+    await stopServer(server);
+
+    server = startStaticServer(4181, { workerless: true });
+    await waitForServer(offlineOrigin, server);
+    assert.deepEqual(
+      await Promise.all([
+        navigateFrame(page, '/rollback-success-one'),
+        navigateFrame(page, '/rollback-success-two')
+      ]),
+      ['workerless', 'workerless']
+    );
+    assert.equal(await page.evaluate(() => navigator.serviceWorker.getRegistrations().then(items => items.length)), 0);
+    assert.equal(await page.evaluate(() => caches.keys().then(names => names.length)), 0);
+    assert.match(
+      await page.evaluate(() => fetch('/js/storage.js', { cache: 'no-store' }).then(response => response.text())),
+      /spellbook-test-deployment: workerless/
+    );
+    const deckUrl = page.url();
+    await page.close();
+    const workerlessPage = await context.newPage();
+    await workerlessPage.goto(deckUrl, { waitUntil: 'commit', timeout: 30000 });
+    await workerlessPage.getByText('Offline WebKit card', { exact: true }).first().waitFor({ timeout: 30000 });
+    assert.equal(await workerlessPage.evaluate(() => navigator.serviceWorker.controller), null);
+  } finally {
+    if (hasExited(server)) {
+      server = startStaticServer(4181);
+      await waitForServer(offlineOrigin, server);
+    }
+    await context?.close();
+    cleanupServers.push(server);
+  }
+});
+
 test('iPhone WebKit creates a deck, edits a card and persists after reload', async () => {
-  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin });
+  const context = await createTestContext({ ...devices['iPhone 13'], baseURL: origin });
   const page = await context.newPage();
   try {
     await page.route('https://api.scryfall.com/**', route => {
@@ -129,7 +292,7 @@ test('iPhone WebKit creates a deck, edits a card and persists after reload', asy
 });
 
 test('iPhone WebKit can find deck-list interchange under Settings Import', async () => {
-  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin });
+  const context = await createTestContext({ ...devices['iPhone 13'], baseURL: origin });
   const page = await context.newPage();
   try {
     await openAppReady(page);
@@ -239,7 +402,7 @@ test('iPhone WebKit can find deck-list interchange under Settings Import', async
 });
 
 test('iPhone WebKit opens in-app feedback modal without navigation or private data', async () => {
-  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin });
+  const context = await createTestContext({ ...devices['iPhone 13'], baseURL: origin });
   const page = await context.newPage();
   try {
     await openAppReady(page);
@@ -271,7 +434,7 @@ test('iPhone WebKit opens in-app feedback modal without navigation or private da
 });
 
 test('iPhone WebKit keeps selected photo local and requires editable card-name confirmation', async () => {
-  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin });
+  const context = await createTestContext({ ...devices['iPhone 13'], baseURL: origin });
   const page = await context.newPage();
   try {
     await openAppReady(page);
@@ -298,7 +461,7 @@ test('iPhone WebKit keeps selected photo local and requires editable card-name c
 });
 
 test('stack edge estimate is low-confidence when visible edges are present and unavailable otherwise', async () => {
-  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin });
+  const context = await createTestContext({ ...devices['iPhone 13'], baseURL: origin });
   const page = await context.newPage();
   try {
     await openAppReady(page);
@@ -321,7 +484,7 @@ test('stack edge estimate is low-confidence when visible edges are present and u
 });
 
 test('iPhone WebKit scrolls a long autocomplete list and selects the last result by keyboard', async () => {
-  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin });
+  const context = await createTestContext({ ...devices['iPhone 13'], baseURL: origin });
   const page = await context.newPage();
   try {
     const cards = Array.from({ length: 10 }, (_, i) => ({
@@ -380,7 +543,7 @@ for (const profile of [
   { name: 'desktop', options: { viewport: { width: 1280, height: 800 } } }
 ]) {
   test(`${profile.name} WebKit toggles list and visual modes with inline images, fallback rows, unsaved edits, and scroll context`, async () => {
-    const context = await browser.newContext({ ...profile.options, baseURL: origin });
+    const context = await createTestContext({ ...profile.options, baseURL: origin });
     const page = await context.newPage();
     const deckId = '11111111-2222-3333-4444-555555555555';
     const deck = {
@@ -658,7 +821,7 @@ test('desktop and iPhone WebKit render mana symbols, malformed fallbacks, and ac
     ['desktop', { viewport: { width: 1280, height: 800 }, baseURL: origin }],
     ['iPhone', { ...devices['iPhone 13'], baseURL: origin }]
   ]) {
-    const context = await browser.newContext(contextOptions);
+    const context = await createTestContext(contextOptions);
     const page = await context.newPage();
     try {
       await page.addInitScript(data => {
@@ -722,7 +885,7 @@ test('desktop and iPhone WebKit render mana symbols, malformed fallbacks, and ac
 });
 
 test('iPhone WebKit Settings JSON backup/restore round-trips dated export, legacy import, touch targets and file picker', async () => {
-  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin, acceptDownloads: true });
+  const context = await createTestContext({ ...devices['iPhone 13'], baseURL: origin, acceptDownloads: true });
   const page = await context.newPage();
   try {
     await openAppReady(page);
@@ -837,7 +1000,7 @@ test('iPhone WebKit Settings JSON backup/restore round-trips dated export, legac
 });
 
 test('iPhone WebKit Settings preserves decks on negative inputs and storage errors, supports recovery and share/download', async () => {
-  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin, acceptDownloads: true });
+  const context = await createTestContext({ ...devices['iPhone 13'], baseURL: origin, acceptDownloads: true });
   const page = await context.newPage();
   try {
     await openAppReady(page);
@@ -1060,7 +1223,7 @@ test('iPhone WebKit direct navigation to feedback-media endpoint decodes and pla
   await new Promise(resolve => mediaServer.listen(0, '127.0.0.1', resolve));
   const mediaOrigin = `http://127.0.0.1:${mediaServer.address().port}`;
 
-  const context = await browser.newContext({ ...devices['iPhone 13'] });
+  const context = await createTestContext({ ...devices['iPhone 13'] });
   const page = await context.newPage();
   const cspConsoleErrors = [];
   page.on('console', msg => {
@@ -1144,7 +1307,7 @@ test('iPhone WebKit direct navigation to feedback-media endpoint decodes and pla
 test('iPhone WebKit enabled feedback modal supports video selection, replace, remove, consent, failure recovery, and sanitized submit', async () => {
   const mp4Clip1 = Buffer.from(buildPlayableMp4(1.5));
   const mp4Clip2 = Buffer.from(buildPlayableMp4(2.0));
-  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin });
+  const context = await createTestContext({ ...devices['iPhone 13'], baseURL: origin });
   const page = await context.newPage();
 
   // Stub Cloudflare Turnstile so the modal runs cleanly offline against mocked /api/feedback.
@@ -1305,7 +1468,7 @@ test('iPhone WebKit enabled feedback modal supports video selection, replace, re
 test('iPhone WebKit scans a local iOS .MOV clip without uploading video bytes and flags uncertain or unplayable outcomes', async () => {
   const http = await import('node:http');
   const hevcMovBytes = Buffer.from(buildUnplayableHevcMov(1.5));
-  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin });
+  const context = await createTestContext({ ...devices['iPhone 13'], baseURL: origin });
   const page = await context.newPage();
 
   // Keep OCR deterministic and offline in CI while still executing the real WebKit video
