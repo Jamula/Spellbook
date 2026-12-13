@@ -466,3 +466,114 @@ test('cross-tab auth sign-out publishes only a token-free event marker', () => {
   assert.equal(values.get('spellbook.auth.session.sign-out-generation.v1'), '1');
   assert.equal(values.has('spellbook.auth.session.sign-out.v1'), false);
 });
+
+test('cross-tab auth sign-out survives exhausted localStorage and invalidates redirected PKCE', () => {
+  const signalScript = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const transactionScript = readFileSync(new URL('../Spellbook/wwwroot/js/auth-transaction.js', import.meta.url), 'utf8');
+  const channels = [];
+  const cookieJar = { value: '' };
+
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.closed = false;
+      channels.push(this);
+    }
+    postMessage(data) {
+      for (const channel of channels) {
+        if (channel !== this &&
+            channel.name === this.name &&
+            !channel.closed) {
+          channel.onmessage?.({ data });
+        }
+      }
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  function createTab() {
+    const listeners = new Map();
+    const sessionValues = new Map();
+    const window = {
+      addEventListener(type, listener) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(listener);
+      }
+    };
+    const document = {};
+    Object.defineProperty(document, 'cookie', {
+      get() {
+        return cookieJar.value;
+      },
+      set(value) {
+        cookieJar.value = value.split(';', 1)[0];
+      }
+    });
+    const localStorage = {
+      getItem() {
+        return null;
+      },
+      setItem() {
+        throw new Error('QuotaExceededError');
+      },
+      removeItem() {
+        throw new Error('QuotaExceededError');
+      }
+    };
+    const sessionStorage = {
+      getItem(key) {
+        return sessionValues.has(key) ? sessionValues.get(key) : null;
+      },
+      setItem(key, value) {
+        sessionValues.set(key, String(value));
+      },
+      removeItem(key) {
+        sessionValues.delete(key);
+      }
+    };
+    const context = vm.createContext({
+      window,
+      document,
+      localStorage,
+      sessionStorage,
+      location: { protocol: 'https:' },
+      BroadcastChannel: FakeBroadcastChannel,
+      console,
+      Date,
+      Math
+    });
+    vm.runInContext(signalScript, context);
+    vm.runInContext(transactionScript, context);
+    return window;
+  }
+
+  const tabA = createTab();
+  const tabB = createTab();
+  let signOutA = 0;
+  let signOutB = 0;
+  tabA.spellbookAuthSession.subscribe({
+    invokeMethodAsync: async () => { signOutA += 1; }
+  });
+  tabB.spellbookAuthSession.subscribe({
+    invokeMethodAsync: async () => { signOutB += 1; }
+  });
+
+  const txKey = 'spellbook.pkce.transaction.v1';
+  const pkceKey = 'spellbook.pkce.generation.v1';
+  const signOutKey = 'spellbook.auth.session.sign-out-generation.v1';
+  tabB.spellbookAuthTransaction.save(
+    txKey,
+    '{"state":"before-sign-out"}',
+    pkceKey,
+    signOutKey);
+
+  tabA.spellbookAuthSession.publishSignOut();
+  assert.equal(signOutA, 0);
+  assert.equal(signOutB, 1);
+  assert.equal(tabB.spellbookAuthSession.getSignOutGeneration(), 1);
+  assert.equal(
+    tabB.spellbookAuthTransaction.take(txKey, pkceKey, signOutKey),
+    null);
+});

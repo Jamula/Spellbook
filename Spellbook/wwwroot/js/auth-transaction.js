@@ -1,7 +1,9 @@
 window.spellbookAuthTransaction = {
   save(key, value, generationKey, signOutGenerationKey) {
     const generation = Number(sessionStorage.getItem(generationKey) || '0');
-    const signOutGeneration = Number(localStorage.getItem(signOutGenerationKey) || '0');
+    const signOutGeneration =
+      window.spellbookAuthSession?.getSignOutGeneration?.() ??
+      Number(localStorage.getItem(signOutGenerationKey) || '0');
     sessionStorage.setItem(
       key,
       JSON.stringify({ generation, signOutGeneration, payload: value }));
@@ -14,6 +16,7 @@ window.spellbookAuthTransaction = {
       const entry = JSON.parse(raw);
       const current = Number(sessionStorage.getItem(generationKey) || '0');
       const currentSignOutGeneration =
+        window.spellbookAuthSession?.getSignOutGeneration?.() ??
         Number(localStorage.getItem(signOutGenerationKey) || '0');
       if (!entry ||
           entry.generation !== current ||
