@@ -381,7 +381,8 @@
       const handleSignOut = (marker, replay = false) => {
         if (!marker ||
             handledMarkers.has(marker) ||
-            (!replay && initialMarkers.has(marker)) ||
+            (initialMarkers.has(marker) &&
+              (!replay || !hasLogoutIntent())) ||
             locallyPublishedMarkers.has(marker)) return;
         handledMarkers.add(marker);
         Promise.resolve(target.invokeMethodAsync('HandleRemoteSignOutAsync'))

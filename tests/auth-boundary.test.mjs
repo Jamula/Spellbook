@@ -1121,7 +1121,8 @@ test('concurrent cross-tab publications reject without stranding the first calle
 test('a subscriber cleans up a replayed marker present at subscription', async () => {
     const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
     const values = new Map([
-      ['spellbook.auth.session.sign-out-generation.v1', 'current-marker']
+      ['spellbook.auth.session.sign-out-generation.v1', 'current-marker'],
+      ['spellbook.auth.session.provider-logout-pending.v1', 'pending']
     ]);
     let channel;
     class FakeBroadcastChannel {
@@ -1147,3 +1148,30 @@ test('a subscriber cleans up a replayed marker present at subscription', async (
     assert.equal(cleanups, 1);
     assert.ok([...values.values()].some(value => value.includes('"succeeded":true')));
   });
+
+test('a delayed completed logout replay does not clear a new subscriber', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map([
+    ['spellbook.auth.session.sign-out-generation.v1', 'completed-marker']
+  ]);
+  let channel;
+  class FakeBroadcastChannel {
+    constructor() { channel = this; }
+    postMessage() {}
+  }
+  const window = { addEventListener() {} };
+  const localStorage = {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: key => values.delete(key)
+  };
+  vm.runInContext(script, vm.createContext({
+    window, localStorage, BroadcastChannel: FakeBroadcastChannel, console, Date, Math
+  }));
+  let cleanups = 0;
+  window.spellbookAuthSession.subscribe({
+    invokeMethodAsync: async () => { cleanups += 1; }
+  });
+  channel.onmessage({ data: { type: 'sign-out', marker: 'completed-marker' } });
+  assert.equal(cleanups, 0);
+});
