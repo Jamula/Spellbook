@@ -1518,6 +1518,38 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public void LoginCallbackRequiresCrossTabSubscriptionBeforeTokenExchange()
+    {
+        using var context = new BunitContext();
+        var signal = new ControllableAccountSessionSignal
+        {
+            FailSubscribe = true
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        var tokenCalled = false;
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler((_, _) =>
+            {
+                tokenCalled = true;
+                return Task.FromResult(CreateResponse(HttpStatusCode.OK, "{}"));
+            })),
+            new FixedTimeProvider(BaseTime));
+        context.Services.AddSingleton(boundary);
+        context.Services.AddSingleton(tokenClient);
+
+        var page = context.Render<LoginCallback>();
+
+        TestChecks.Contains(
+            "Cross-tab account sign-out is unavailable",
+            page.Find("[role=alert]").TextContent);
+        TestChecks.IsFalse(tokenCalled);
+        TestChecks.AreEqual(2, signal.SubscribeCount);
+    }
+
+    [TestMethod]
     public async Task CrossTabSignOutClearsAndRevokesEachTabsOwnGrant()
     {
         var config = CreateRefreshConfig();

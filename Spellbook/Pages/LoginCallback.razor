@@ -43,6 +43,12 @@ else
             return;
         }
 
+        if (!await boundary.EnsureCrossTabSubscriptionAsync())
+        {
+            errorMessage = "Cross-tab account sign-out is unavailable, so this sign-in cannot be completed safely. Enable browser storage and cookies, then start sign-in again.";
+            return;
+        }
+
         var exchangeConfiguration = boundary.Configuration;
         var parameters = ParseCallbackParameters(Navigation.Uri);
         AuthCallbackResult validation;
