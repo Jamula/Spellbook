@@ -396,3 +396,61 @@ test('browser auth transaction store persists single-use entries and durably inv
   store.clear(txKey);
   assert.equal(store.take(txKey, genKey), null);
 });
+
+test('cross-tab auth sign-out publishes only a token-free event marker', () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map();
+  const tabs = [];
+
+  function createTab() {
+    const listeners = new Map();
+    const tab = { listeners };
+    const window = {
+      addEventListener(type, listener) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(listener);
+      }
+    };
+    const localStorage = {
+      getItem(key) {
+        return values.has(key) ? values.get(key) : null;
+      },
+      setItem(key, value) {
+        const next = String(value);
+        values.set(key, next);
+        for (const other of tabs) {
+          if (other === tab) continue;
+          for (const listener of other.listeners.get('storage') ?? []) {
+            listener({ key, newValue: next });
+          }
+        }
+      },
+      removeItem(key) {
+        values.delete(key);
+        for (const other of tabs) {
+          if (other === tab) continue;
+          for (const listener of other.listeners.get('storage') ?? []) {
+            listener({ key, newValue: null });
+          }
+        }
+      }
+    };
+    const context = vm.createContext({ window, localStorage, console, Date, Math });
+    vm.runInContext(script, context);
+    tab.api = window.spellbookAuthSession;
+    tabs.push(tab);
+    return tab;
+  }
+
+  const tabA = createTab();
+  const tabB = createTab();
+  let signOutA = 0;
+  let signOutB = 0;
+  tabA.api.subscribe({ invokeMethodAsync: async () => { signOutA += 1; } });
+  tabB.api.subscribe({ invokeMethodAsync: async () => { signOutB += 1; } });
+
+  tabA.api.publishSignOut();
+  assert.equal(signOutA, 0);
+  assert.equal(signOutB, 1);
+  assert.equal(values.size, 0);
+});

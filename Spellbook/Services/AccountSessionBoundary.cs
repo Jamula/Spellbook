@@ -14,6 +14,8 @@ public sealed class AccountSessionBoundary
     private readonly Action? onPrivateStateCleared;
     private readonly IPkceAuthRequestStore? transactionStore;
     private readonly OidcTokenClient? tokenClient;
+    private readonly IAccountSessionSignal? sessionSignal;
+    private readonly Task crossTabSubscriptionTask;
     private readonly SemaphoreSlim refreshGate = new(1, 1);
     private readonly object revocationSync = new();
     private readonly List<Task> signOutRevocationTasks = [];
@@ -37,7 +39,8 @@ public sealed class AccountSessionBoundary
         Action? onPrivateStateCleared = null,
         IPkceAuthRequestStore? transactionStore = null,
         bool storageEnabled = false,
-        OidcTokenClient? tokenClient = null)
+        OidcTokenClient? tokenClient = null,
+        IAccountSessionSignal? sessionSignal = null)
     {
         this.configuration = configuration;
         IsStorageEnabled = configuration is not null && storageEnabled;
@@ -45,6 +48,10 @@ public sealed class AccountSessionBoundary
         this.onPrivateStateCleared = onPrivateStateCleared;
         this.transactionStore = transactionStore;
         this.tokenClient = tokenClient;
+        this.sessionSignal = sessionSignal;
+        crossTabSubscriptionTask = sessionSignal is null
+            ? Task.CompletedTask
+            : SubscribeToCrossTabSignOutAsync();
     }
 
     public event Action? SessionChanged;
@@ -121,6 +128,8 @@ public sealed class AccountSessionBoundary
     public Exception? LastCleanupError { get; private set; }
 
     public Exception? LastNotificationError { get; private set; }
+
+    public Exception? LastCrossTabSignalError { get; private set; }
 
     public string? BackupUserIdentifier
     {
@@ -422,6 +431,17 @@ public sealed class AccountSessionBoundary
         string? returnUrl = null,
         CancellationToken cancellationToken = default)
     {
+        return await SignOutCoreAsync(
+            returnUrl,
+            cancellationToken,
+            publishCrossTab: true);
+    }
+
+    private async ValueTask<string> SignOutCoreAsync(
+        string? returnUrl,
+        CancellationToken cancellationToken,
+        bool publishCrossTab)
+    {
         var revocationConfiguration = configuration;
         var refreshTokenToRevoke = refreshToken;
         var revocationAccountKey = state.Identity?.AccountKey;
@@ -475,8 +495,43 @@ public sealed class AccountSessionBoundary
             }
         }
 
+        if (publishCrossTab && sessionSignal is not null)
+        {
+            await crossTabSubscriptionTask;
+            try
+            {
+                await sessionSignal.PublishSignOutAsync(CancellationToken.None);
+                LastCrossTabSignalError = null;
+            }
+            catch (Exception ex) when (ex is JSException or InvalidOperationException)
+            {
+                LastCrossTabSignalError = ex;
+            }
+        }
+
         NotifySessionChanged();
         return SafeReturnUrl.Normalize(returnUrl);
+    }
+
+    private async Task SubscribeToCrossTabSignOutAsync()
+    {
+        try
+        {
+            await sessionSignal!.SubscribeAsync(HandleRemoteSignOutAsync);
+            LastCrossTabSignalError = null;
+        }
+        catch (Exception ex) when (ex is JSException or InvalidOperationException)
+        {
+            LastCrossTabSignalError = ex;
+        }
+    }
+
+    private async Task HandleRemoteSignOutAsync()
+    {
+        await SignOutCoreAsync(
+            "/",
+            CancellationToken.None,
+            publishCrossTab: false);
     }
 
     public async Task WaitForSignOutRevocationAsync(

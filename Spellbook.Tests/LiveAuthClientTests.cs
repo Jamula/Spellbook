@@ -1432,6 +1432,71 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public async Task CrossTabSignOutClearsAndRevokesEachTabsOwnGrant()
+    {
+        var config = CreateRefreshConfig();
+        var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+        var hub = new CrossTabAuthSessionHub();
+        var signalA = hub.CreateEndpoint();
+        var signalB = hub.CreateEndpoint();
+        var revocationForms = new List<string>();
+        var revocationsFinished = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (request, cancellationToken) =>
+            {
+                var form = await request.Content!.ReadAsStringAsync(cancellationToken);
+                lock (revocationForms)
+                {
+                    revocationForms.Add(form);
+                    if (revocationForms.Count == 2)
+                        revocationsFinished.TrySetResult();
+                }
+                return CreateResponse(HttpStatusCode.OK);
+            })),
+            new FixedTimeProvider(BaseTime));
+        var clearsA = 0;
+        var clearsB = 0;
+        var tabA = new AccountSessionBoundary(
+            config,
+            new FixedTimeProvider(BaseTime),
+            () => clearsA++,
+            tokenClient: tokenClient,
+            sessionSignal: signalA);
+        var tabB = new AccountSessionBoundary(
+            config,
+            new FixedTimeProvider(BaseTime),
+            () => clearsB++,
+            tokenClient: tokenClient,
+            sessionSignal: signalB);
+        tabA.CompleteSignIn(
+            identity,
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-a",
+            refreshToken: "refresh-token-a");
+        tabB.CompleteSignIn(
+            identity,
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-b",
+            refreshToken: "refresh-token-b");
+
+        await tabA.SignOutAsync("/settings");
+        await revocationsFinished.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await tabA.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2));
+        await tabB.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2));
+
+        TestChecks.AreEqual(AccountSessionStatus.Guest, tabA.GetSession().Status);
+        TestChecks.AreEqual(AccountSessionStatus.Guest, tabB.GetSession().Status);
+        TestChecks.AreEqual(1, clearsA);
+        TestChecks.AreEqual(1, clearsB);
+        TestChecks.AreEqual(2, revocationForms.Count);
+        TestChecks.IsTrue(revocationForms.Any(form =>
+            form.Contains("token=refresh-token-a", StringComparison.Ordinal)));
+        TestChecks.IsTrue(revocationForms.Any(form =>
+            form.Contains("token=refresh-token-b", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
     public async Task LoginCallbackHandlesMissingServicesUnconfiguredErrorsAndSupersededAttempts()
     {
         // Query parser edge cases.
@@ -1734,6 +1799,47 @@ public sealed class LiveAuthClientTests
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
             handler(request, cancellationToken);
+    }
+
+    private sealed class CrossTabAuthSessionHub
+    {
+        private readonly List<CrossTabAuthSessionEndpoint> endpoints = [];
+
+        public IAccountSessionSignal CreateEndpoint()
+        {
+            var endpoint = new CrossTabAuthSessionEndpoint(this);
+            endpoints.Add(endpoint);
+            return endpoint;
+        }
+
+        public async Task PublishAsync(CrossTabAuthSessionEndpoint source)
+        {
+            var callbacks = endpoints
+                .Where(endpoint => !ReferenceEquals(endpoint, source))
+                .Select(endpoint => endpoint.NotifyRemoteSignOutAsync())
+                .ToArray();
+            await Task.WhenAll(callbacks);
+        }
+    }
+
+    private sealed class CrossTabAuthSessionEndpoint(CrossTabAuthSessionHub hub)
+        : IAccountSessionSignal
+    {
+        private Func<Task>? callback;
+
+        public Task SubscribeAsync(
+            Func<Task> onRemoteSignOut,
+            CancellationToken cancellationToken = default)
+        {
+            callback = onRemoteSignOut;
+            return Task.CompletedTask;
+        }
+
+        public async ValueTask PublishSignOutAsync(CancellationToken cancellationToken = default) =>
+            await hub.PublishAsync(this);
+
+        public Task NotifyRemoteSignOutAsync() =>
+            callback?.Invoke() ?? Task.CompletedTask;
     }
 
     private sealed class UnboundedLengthStream(byte[] data) : Stream
