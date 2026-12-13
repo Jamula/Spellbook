@@ -33,6 +33,7 @@ public sealed class AccountSessionBoundary
     private bool pendingTransactionCleanup;
     private long sessionGeneration;
     private long signInAttemptGeneration;
+    private PendingProviderLogoutRequest? pendingProviderLogout;
 
     public AccountSessionBoundary(
         OidcClientConfiguration? configuration = null,
@@ -55,6 +56,8 @@ public sealed class AccountSessionBoundary
             : SubscribeToCrossTabSignOutAsync();
     }
 
+    public sealed record PendingProviderLogoutRequest(Uri? LogoutUri, string ReturnPath);
+
     public event Action? SessionChanged;
 
     public bool IsSignInConfigured => configuration is not null;
@@ -62,6 +65,8 @@ public sealed class AccountSessionBoundary
     public bool IsStorageEnabled { get; private set; }
 
     public OidcClientConfiguration? Configuration => configuration;
+
+    public PendingProviderLogoutRequest? PendingProviderLogout => pendingProviderLogout;
 
     public void ApplyRuntimeConfig(RuntimeAuthConfig config)
     {
@@ -155,6 +160,16 @@ public sealed class AccountSessionBoundary
         CancellationToken cancellationToken = default)
     {
         var current = GetSession();
+        if (pendingProviderLogout is not null)
+        {
+            state = current with
+            {
+                Message = "Provider logout is still pending. Complete logout before starting another sign-in."
+            };
+            NotifySessionChanged();
+            return null;
+        }
+
         if (configuration is null)
         {
             state = current with { Message = UnconfiguredMessage };
@@ -176,6 +191,20 @@ public sealed class AccountSessionBoundary
 
         pendingRequest = request;
         return request;
+    }
+
+    public void DeferProviderLogout(Uri? logoutUri, string returnPath)
+    {
+        pendingProviderLogout = new PendingProviderLogoutRequest(
+            logoutUri,
+            SafeReturnUrl.Normalize(returnPath));
+    }
+
+    public PendingProviderLogoutRequest? TakePendingProviderLogout()
+    {
+        var pending = pendingProviderLogout;
+        pendingProviderLogout = null;
+        return pending;
     }
 
     public async ValueTask<AuthCallbackResult> ValidateCallbackAsync(
@@ -459,6 +488,7 @@ public sealed class AccountSessionBoundary
                 refreshTokenToRevoke,
                 revocationAccountKey);
         QueueRetainedRefreshGrantsForRevocation();
+        NotifySessionChanged();
 
         if (transactionStore is not null)
         {
@@ -483,7 +513,6 @@ public sealed class AccountSessionBoundary
             }
             catch (OperationCanceledException)
             {
-                NotifySessionChanged();
                 if (publishCrossTab)
                     await PublishCrossTabSignOutAsync();
                 throw;
@@ -501,7 +530,6 @@ public sealed class AccountSessionBoundary
         if (publishCrossTab)
             await PublishCrossTabSignOutAsync();
 
-        NotifySessionChanged();
         return SafeReturnUrl.Normalize(returnUrl);
     }
 

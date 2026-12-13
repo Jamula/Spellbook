@@ -15,7 +15,7 @@
     {
         <p role="alert">Your account session expired. Local guest decks remain available in this browser.</p>
         <button type="button" disabled="@(!Boundary.IsSignInConfigured || signOutInProgress || signInInProgress)" @onclick="StartSignIn">
-            @(signOutNavigationPending ? "Retry sign-out" : (Boundary.IsSignInConfigured ? "Sign in again" : "Sign in (unavailable)"))
+            @(Boundary.PendingProviderLogout is not null ? "Retry sign-out" : (Boundary.IsSignInConfigured ? "Sign in again" : "Sign in (unavailable)"))
         </button>
     }
     else
@@ -30,7 +30,7 @@
             <p>Optional account sign-in uses managed OIDC Authorization Code + PKCE (no client secrets, no custom password store) and is disabled until an identity provider is approved and configured.</p>
         }
         <button type="button" disabled="@(!Boundary.IsSignInConfigured || signOutInProgress || signInInProgress)" @onclick="StartSignIn">
-            @(signOutNavigationPending ? "Retry sign-out" : (Boundary.IsSignInConfigured ? "Sign in" : "Sign in (unavailable)"))
+            @(Boundary.PendingProviderLogout is not null ? "Retry sign-out" : (Boundary.IsSignInConfigured ? "Sign in" : "Sign in (unavailable)"))
         </button>
     }
     @if (!string.IsNullOrEmpty(signInError))
@@ -51,9 +51,6 @@
     private AccountSessionBoundary? subscribedBoundary;
     private bool signOutInProgress;
     private bool signInInProgress;
-    private bool signOutNavigationPending;
-    private Uri? pendingLogoutUri;
-    private string? pendingReturnPath;
     private bool pendingOnSignedOut;
     private string? signInError;
     private AccountSessionBoundary Boundary =>
@@ -98,7 +95,7 @@
                 return;
             }
 
-            if (signOutNavigationPending)
+            if (Boundary.PendingProviderLogout is not null)
             {
                 if (!await Boundary.RetryCrossTabSignOutAsync())
                 {
@@ -112,20 +109,19 @@
                     return;
                 }
 
-                var logoutUri = pendingLogoutUri;
-                var returnPath = pendingReturnPath ?? "/";
                 var notifySignedOut = pendingOnSignedOut;
-                signOutNavigationPending = false;
-                pendingLogoutUri = null;
-                pendingReturnPath = null;
+                var pendingLogout = Boundary.TakePendingProviderLogout()
+                    ?? throw new InvalidOperationException("Pending provider logout disappeared.");
                 pendingOnSignedOut = false;
                 signInError = null;
                 if (notifySignedOut)
-                    await OnSignedOut.InvokeAsync(returnPath);
-                else if (logoutUri is not null)
-                    Navigation.NavigateTo(logoutUri.AbsoluteUri, forceLoad: true);
+                    await OnSignedOut.InvokeAsync(pendingLogout.ReturnPath);
+                else if (pendingLogout.LogoutUri is not null)
+                    Navigation.NavigateTo(
+                        pendingLogout.LogoutUri.AbsoluteUri,
+                        forceLoad: true);
                 else
-                    Navigation.NavigateTo(returnPath);
+                    Navigation.NavigateTo(pendingLogout.ReturnPath);
                 return;
             }
 
@@ -182,17 +178,13 @@
             if (Boundary.LastCrossTabSignalError is not null)
             {
                 signInError = "Signed out in this tab, but other tabs could not be notified. Free browser storage or enable cookies, then retry sign-in or sign-out before continuing.";
-                signOutNavigationPending = true;
-                pendingLogoutUri = logoutUri;
-                pendingReturnPath = returnPath;
+                Boundary.DeferProviderLogout(logoutUri, returnPath);
                 pendingOnSignedOut = OnSignedOut.HasDelegate;
                 return;
             }
             if (!await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait))
             {
-                signOutNavigationPending = true;
-                pendingLogoutUri = logoutUri;
-                pendingReturnPath = returnPath;
+                Boundary.DeferProviderLogout(logoutUri, returnPath);
                 pendingOnSignedOut = OnSignedOut.HasDelegate;
                 signInError = "Signed out locally, but cleanup is still finishing. Keep this page open and retry sign-out before continuing.";
                 return;

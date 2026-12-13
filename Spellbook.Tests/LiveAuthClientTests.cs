@@ -1471,9 +1471,15 @@ public sealed class LiveAuthClientTests
             "other tabs could not be notified",
             controls.Find("[role=alert]").TextContent);
         TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        TestChecks.IsNull(await boundary.BeginSignInAsync());
+        controls.Dispose();
+
+        var remountedControls = context.Render<AccountControls>(parameters =>
+            parameters.Add(component => component.Session, boundary));
+        TestChecks.Contains("Retry sign-out", remountedControls.Find("button").TextContent);
 
         signal.FailPublish = false;
-        await controls.Find("button").ClickAsync();
+        await remountedControls.Find("button").ClickAsync();
         TestChecks.IsNull(startedRequest);
         TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
         TestChecks.AreEqual(2, signal.PublishCount);
@@ -1612,6 +1618,43 @@ public sealed class LiveAuthClientTests
             form.Contains("token=refresh-token-a", StringComparison.Ordinal)));
         TestChecks.IsTrue(revocationForms.Any(form =>
             form.Contains("token=refresh-token-b", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public async Task LocalSignOutNotifiesPrivateStateBeforeCrossTabPublicationCompletes()
+    {
+        var publishStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePublish = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var signal = new BlockingPublishSessionSignal(
+            publishStarted,
+            releasePublish);
+        var privateStateCleared = false;
+        var notificationObserved = false;
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            () => privateStateCleared = true,
+            sessionSignal: signal);
+        boundary.CompleteSignIn(
+            AccountIdentity.Create(Issuer, "auth0|alice", "Alice"),
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token",
+            refreshToken: "refresh-token");
+        boundary.SessionChanged += () =>
+        {
+            if (boundary.GetSession().Status == AccountSessionStatus.Guest)
+                notificationObserved = true;
+        };
+
+        var signOut = boundary.SignOutAsync().AsTask();
+        await publishStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        TestChecks.IsTrue(privateStateCleared);
+        TestChecks.IsTrue(notificationObserved);
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+
+        releasePublish.TrySetResult();
+        await signOut;
     }
 
     [TestMethod]
@@ -1983,6 +2026,23 @@ public sealed class LiveAuthClientTests
             if (FailPublish)
                 throw new Microsoft.JSInterop.JSException("sign-out marker unavailable");
             return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class BlockingPublishSessionSignal(
+        TaskCompletionSource publishStarted,
+        TaskCompletionSource releasePublish) : IAccountSessionSignal
+    {
+        public Task SubscribeAsync(
+            Func<Task> onRemoteSignOut,
+            CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public async ValueTask PublishSignOutAsync(
+            CancellationToken cancellationToken = default)
+        {
+            publishStarted.TrySetResult();
+            await releasePublish.Task;
         }
     }
 
