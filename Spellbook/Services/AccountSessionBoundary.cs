@@ -524,16 +524,22 @@ public sealed class AccountSessionBoundary
         if (sessionSignal is null)
             return true;
 
-        if (!crossTabSubscribed)
-        {
-            crossTabSubscriptionTask = SubscribeToCrossTabSignOutAsync();
-            await crossTabSubscriptionTask;
-            if (!crossTabSubscribed)
-                return false;
-        }
-
+        if (!await EnsureCrossTabSubscriptionAsync())
+            return false;
         await PublishCrossTabSignOutAsync();
         return LastCrossTabSignalError is null;
+    }
+
+    public async Task<bool> EnsureCrossTabSubscriptionAsync()
+    {
+        if (sessionSignal is null)
+            return true;
+        if (crossTabSubscribed)
+            return true;
+
+        crossTabSubscriptionTask = SubscribeToCrossTabSignOutAsync();
+        await crossTabSubscriptionTask;
+        return crossTabSubscribed;
     }
 
     private async Task<bool> PublishCrossTabSignOutAsync()
@@ -574,6 +580,7 @@ public sealed class AccountSessionBoundary
         if (tokenClient is null)
             return true;
 
+        QueueRetainedRefreshGrantsForRevocation();
         using var timeout = new CancellationTokenSource(maximumWait, timeProvider);
         using var linkedCancellation =
             CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
@@ -599,7 +606,10 @@ public sealed class AccountSessionBoundary
             }
             if (revocations.Length > 0)
                 await Task.WhenAll(revocations).WaitAsync(linkedCancellation.Token);
-            return true;
+            lock (revocationSync)
+            {
+                return retainedRefreshGrants.Count == 0;
+            }
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -714,7 +724,14 @@ public sealed class AccountSessionBoundary
             return;
         }
 
-        await tokenClient!.RevokeRefreshTokenAsync(revocationConfiguration, refreshTokenToRevoke);
+        var revoked = await tokenClient!.RevokeRefreshTokenAsync(
+            revocationConfiguration,
+            refreshTokenToRevoke);
+        if (!revoked)
+            RetainRefreshGrant(
+                revocationConfiguration,
+                refreshTokenToRevoke,
+                revocationAccountKey);
     }
 
     private void RetainRefreshGrant(

@@ -140,12 +140,19 @@ public sealed class OidcTokenClientRefreshRotationTests
         var configuration = CreateRefreshConfiguration();
         var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
         var revocationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseRevocation = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFailedRevocations = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var revocationAttempts = 0;
         var client = new OidcTokenClient(
             new HttpClient(new StubHandler(async (_, _) =>
             {
                 revocationStarted.TrySetResult();
-                return await releaseRevocation.Task;
+                if (Interlocked.Increment(ref revocationAttempts) <= 2)
+                {
+                    await releaseFailedRevocations.Task;
+                    return CreateEmptyResponse(HttpStatusCode.ServiceUnavailable);
+                }
+                return CreateEmptyResponse(HttpStatusCode.OK);
             })),
             new FixedTimeProvider(Now));
         var boundary = new AccountSessionBoundary(
@@ -168,12 +175,12 @@ public sealed class OidcTokenClientRefreshRotationTests
 
         TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
         TestChecks.IsNull(boundary.GetAccessToken());
-        var revocationDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var revocationResponse = new DisposalSignalingResponse(
-            HttpStatusCode.ServiceUnavailable,
-            revocationDisposed);
-        releaseRevocation.TrySetResult(revocationResponse);
-        await revocationDisposed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        releaseFailedRevocations.TrySetResult();
+        TestChecks.IsFalse(
+            await boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2)));
+        TestChecks.IsTrue(
+            await boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2)));
+        TestChecks.AreEqual(4, revocationAttempts);
     }
 
     [TestMethod]

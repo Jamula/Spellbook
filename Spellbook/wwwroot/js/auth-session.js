@@ -85,13 +85,16 @@
       const { persisted, storageStored } = persistMarker(marker);
       let broadcastStored = false;
       if (typeof BroadcastChannel === 'function') {
-        const publisher = channel ?? new BroadcastChannel(channelName);
         try {
-          publisher.postMessage({ type: 'sign-out', marker });
-          broadcastStored = true;
-        } finally {
-          if (publisher !== channel)
-            publisher.close();
+          const publisher = channel ?? new BroadcastChannel(channelName);
+          try {
+            publisher.postMessage({ type: 'sign-out', marker });
+            broadcastStored = true;
+          } finally {
+            if (publisher !== channel)
+              publisher.close();
+          }
+        } catch {
         }
       }
       if (!persisted || (!broadcastStored && !storageStored))

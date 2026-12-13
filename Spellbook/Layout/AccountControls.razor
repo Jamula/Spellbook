@@ -92,10 +92,15 @@
         signInInProgress = true;
         try
         {
+            if (!await Boundary.EnsureCrossTabSubscriptionAsync())
+            {
+                signInError = "Could not subscribe to cross-tab account sign-out events. Enable browser storage and cookies, then try again.";
+                return;
+            }
+
             if (signOutNavigationPending)
             {
-                if (Boundary.LastCrossTabSignalError is not null &&
-                    !await Boundary.RetryCrossTabSignOutAsync())
+                if (!await Boundary.RetryCrossTabSignOutAsync())
                 {
                     signInError = "Could not notify other browser tabs that you signed out. Free browser storage or enable cookies, then retry.";
                     return;

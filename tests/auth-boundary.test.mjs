@@ -588,3 +588,68 @@ test('cross-tab auth sign-out survives exhausted localStorage and invalidates re
     tabB.spellbookAuthTransaction.take(txKey, pkceKey, signOutKey),
     null);
 });
+
+test('cross-tab auth sign-out falls back when BroadcastChannel publishing throws', () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map();
+  let cookie = '';
+  const channels = [];
+
+  class ThrowingBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      channels.push(this);
+    }
+    postMessage() {
+      throw new Error('BroadcastChannel unavailable');
+    }
+    close() {
+    }
+  }
+
+  const storageListeners = [];
+  const window = {
+    addEventListener(type, listener) {
+      if (type === 'storage') storageListeners.push(listener);
+    }
+  };
+  const document = {};
+  Object.defineProperty(document, 'cookie', {
+    get() {
+      return cookie;
+    },
+    set(value) {
+      cookie = value.split(';', 1)[0];
+    }
+  });
+  const localStorage = {
+    getItem(key) {
+      return values.has(key) ? values.get(key) : null;
+    },
+    setItem(key, value) {
+      const next = String(value);
+      values.set(key, next);
+      for (const listener of storageListeners) {
+        listener({ key, newValue: next });
+      }
+    },
+    removeItem(key) {
+      values.delete(key);
+    }
+  };
+  const context = vm.createContext({
+    window,
+    document,
+    localStorage,
+    location: { protocol: 'https:' },
+    BroadcastChannel: ThrowingBroadcastChannel,
+    console,
+    Date,
+    Math
+  });
+  vm.runInContext(script, context);
+
+  assert.doesNotThrow(() => window.spellbookAuthSession.publishSignOut());
+  assert.ok(values.get('spellbook.auth.session.sign-out-generation.v1'));
+  assert.ok(cookie.includes('spellbook-auth-signout-generation='));
+});
