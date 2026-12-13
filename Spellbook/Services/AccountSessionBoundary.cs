@@ -17,6 +17,7 @@ public sealed class AccountSessionBoundary
     private readonly IAccountSessionSignal? sessionSignal;
     private Task crossTabSubscriptionTask;
     private bool crossTabSubscribed;
+    private bool? lastCrossTabPublishSucceeded;
     private readonly SemaphoreSlim refreshGate = new(1, 1);
     private readonly object revocationSync = new();
     private readonly List<Task> signOutRevocationTasks = [];
@@ -554,7 +555,8 @@ public sealed class AccountSessionBoundary
 
         if (!await EnsureCrossTabSubscriptionAsync())
             return false;
-        await PublishCrossTabSignOutAsync();
+        if (lastCrossTabPublishSucceeded != true)
+            await PublishCrossTabSignOutAsync();
         return LastCrossTabSignalError is null;
     }
 
@@ -565,7 +567,8 @@ public sealed class AccountSessionBoundary
         if (crossTabSubscribed)
             return true;
 
-        crossTabSubscriptionTask = SubscribeToCrossTabSignOutAsync();
+        if (crossTabSubscriptionTask.IsCompleted)
+            crossTabSubscriptionTask = SubscribeToCrossTabSignOutAsync();
         await crossTabSubscriptionTask;
         return crossTabSubscribed;
     }
@@ -579,12 +582,14 @@ public sealed class AccountSessionBoundary
         try
         {
             await sessionSignal.PublishSignOutAsync(CancellationToken.None);
+            lastCrossTabPublishSucceeded = true;
             if (crossTabSubscribed)
                 LastCrossTabSignalError = null;
             return crossTabSubscribed;
         }
         catch (Exception ex) when (ex is JSException or InvalidOperationException)
         {
+            lastCrossTabPublishSucceeded = false;
             LastCrossTabSignalError = ex;
             return false;
         }

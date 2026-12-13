@@ -1518,7 +1518,7 @@ public sealed class LiveAuthClientTests
         await controls.Find("button").ClickAsync();
 
         TestChecks.AreEqual(2, signal.SubscribeCount);
-        TestChecks.AreEqual(2, signal.PublishCount);
+        TestChecks.AreEqual(1, signal.PublishCount);
         TestChecks.IsNull(boundary.LastCrossTabSignalError);
         TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
     }

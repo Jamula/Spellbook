@@ -2,6 +2,8 @@
   const generationKey = 'spellbook.auth.session.sign-out-generation.v1';
   const channelName = 'spellbook.auth.session.v1';
   const cookieName = 'spellbook-auth-signout-generation';
+  const storageProbeKey = 'spellbook.auth.session.persistence-probe.v1';
+  const cookieProbeName = 'spellbook-auth-persistence-probe';
   const signOutHandlers = [];
   let channel = null;
   let storageListenerInstalled = false;
@@ -47,6 +49,34 @@
     return { persisted, storageStored };
   }
 
+  function canPersistMarker() {
+    let storageWorks = false;
+    try {
+      const probe = createMarker();
+      localStorage.setItem(storageProbeKey, probe);
+      storageWorks = localStorage.getItem(storageProbeKey) === probe;
+      localStorage.removeItem(storageProbeKey);
+    } catch {
+    }
+
+    let cookieWorks = false;
+    if (typeof document !== 'undefined') {
+      try {
+        const probe = createMarker();
+        document.cookie =
+          `${cookieProbeName}=${probe}; Path=/; Max-Age=60; SameSite=Lax`;
+        cookieWorks = (document.cookie || '')
+          .split(';')
+          .map(value => value.trim())
+          .includes(`${cookieProbeName}=${probe}`);
+        document.cookie = `${cookieProbeName}=; Path=/; Max-Age=0; SameSite=Lax`;
+      } catch {
+      }
+    }
+
+    return storageWorks || cookieWorks;
+  }
+
   function createMarker() {
     const randomValue = typeof globalThis.crypto?.randomUUID === 'function'
       ? globalThis.crypto.randomUUID()
@@ -56,6 +86,9 @@
 
   window.spellbookAuthSession = {
     subscribe(target) {
+      if (!canPersistMarker())
+        throw new Error('No durable sign-out marker store is available.');
+
       const handledMarkers = new Set(readDurableMarkers());
       const handleSignOut = marker => {
         if (!marker || handledMarkers.has(marker)) return;
@@ -72,12 +105,15 @@
         storageListenerInstalled = true;
       }
       if (typeof BroadcastChannel === 'function' && channel === null) {
-        channel = new BroadcastChannel(channelName);
-        channel.onmessage = event => {
-          if (event.data?.type !== 'sign-out') return;
-          const marker = String(event.data.marker || '');
-          signOutHandlers.forEach(handler => handler(marker));
-        };
+        try {
+          channel = new BroadcastChannel(channelName);
+          channel.onmessage = event => {
+            if (event.data?.type !== 'sign-out') return;
+            const marker = String(event.data.marker || '');
+            signOutHandlers.forEach(handler => handler(marker));
+          };
+        } catch {
+        }
       }
     },
     publishSignOut() {
