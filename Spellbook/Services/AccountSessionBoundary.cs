@@ -18,6 +18,7 @@ public sealed class AccountSessionBoundary
     private readonly object revocationSync = new();
     private readonly List<Task> signOutRevocationTasks = [];
     private readonly List<Task> pendingCodeExchangeTasks = [];
+    private readonly List<RetainedRefreshGrant> retainedRefreshGrants = [];
 
     private AuthSessionState state = new(AccountSessionStatus.Guest, null, null, GuestDefaultMessage);
     private PkceAuthRequest? pendingRequest;
@@ -277,6 +278,9 @@ public sealed class AccountSessionBoundary
         sessionGeneration++;
         this.signInAttemptGeneration++;
         pendingRequest = null;
+        var replacedRefreshToken = this.refreshToken;
+        var replacedIdentity = state.Identity;
+        var replacedConfiguration = configuration;
         this.accessToken = string.IsNullOrWhiteSpace(accessToken) ? null : accessToken.Trim();
         this.refreshToken = string.IsNullOrWhiteSpace(refreshToken) ? null : refreshToken;
         state = new AuthSessionState(
@@ -284,6 +288,17 @@ public sealed class AccountSessionBoundary
             identity,
             expiresAtUtc,
             $"Signed in as {identity.PublicLabel}.");
+        if (replacedConfiguration is not null &&
+            replacedIdentity is not null &&
+            string.Equals(replacedIdentity.AccountKey, identity.AccountKey, StringComparison.Ordinal) &&
+            replacedRefreshToken is not null &&
+            !string.Equals(replacedRefreshToken, refreshToken, StringComparison.Ordinal))
+        {
+            QueueRefreshTokenRevocation(
+                replacedConfiguration,
+                replacedRefreshToken,
+                replacedIdentity.AccountKey);
+        }
         ScheduleSessionTimer(expiresAtUtc);
         NotifySessionChanged();
         return state;
@@ -373,11 +388,13 @@ public sealed class AccountSessionBoundary
                 refreshed.ExpiresAtUtc is null ||
                 !string.Equals(refreshed.Identity.AccountKey, current.Identity.AccountKey, StringComparison.Ordinal))
             {
-                RevokeRejectedTokenGrant(
-                    currentConfig,
-                    refreshed,
-                    current.Identity.AccountKey);
-                ExpireAfterRefreshFailure();
+                if (refreshed.RefreshToken is { } rejectedRefreshToken)
+                    QueueRefreshTokenRevocation(
+                        currentConfig,
+                        rejectedRefreshToken,
+                        refreshed.RevocationAccountKey ?? current.Identity.AccountKey);
+                if (state.Status == AccountSessionStatus.Authenticated)
+                    ExpireAfterRefreshFailure();
                 return false;
             }
 
@@ -417,6 +434,7 @@ public sealed class AccountSessionBoundary
                 revocationConfiguration,
                 refreshTokenToRevoke,
                 revocationAccountKey);
+        QueueRetainedRefreshGrantsForRevocation();
 
         if (transactionStore is not null)
         {
@@ -599,10 +617,63 @@ public sealed class AccountSessionBoundary
                  StringComparison.Ordinal));
         refreshGate.Release();
         if (replacementSessionSharesGrant)
+        {
+            RetainRefreshGrant(
+                revocationConfiguration,
+                refreshTokenToRevoke,
+                revocationAccountKey);
             return;
+        }
 
         await tokenClient!.RevokeRefreshTokenAsync(revocationConfiguration, refreshTokenToRevoke);
     }
+
+    private void RetainRefreshGrant(
+        OidcClientConfiguration revocationConfiguration,
+        string refreshTokenToRevoke,
+        string? revocationAccountKey)
+    {
+        lock (revocationSync)
+        {
+            if (retainedRefreshGrants.Any(grant =>
+                    Equals(grant.Configuration, revocationConfiguration) &&
+                    string.Equals(
+                        grant.RefreshToken,
+                        refreshTokenToRevoke,
+                        StringComparison.Ordinal)))
+            {
+                return;
+            }
+
+            retainedRefreshGrants.Add(new RetainedRefreshGrant(
+                revocationConfiguration,
+                refreshTokenToRevoke,
+                revocationAccountKey));
+        }
+    }
+
+    private void QueueRetainedRefreshGrantsForRevocation()
+    {
+        RetainedRefreshGrant[] retained;
+        lock (revocationSync)
+        {
+            retained = [.. retainedRefreshGrants];
+            retainedRefreshGrants.Clear();
+        }
+
+        foreach (var grant in retained)
+        {
+            QueueRefreshTokenRevocation(
+                grant.Configuration,
+                grant.RefreshToken,
+                grant.RevocationAccountKey);
+        }
+    }
+
+    private sealed record RetainedRefreshGrant(
+        OidcClientConfiguration Configuration,
+        string RefreshToken,
+        string? RevocationAccountKey);
 
     public AuthorizedOwner RequireAuthorizedOwner(string? expectedOwnerKey = null)
     {
@@ -674,6 +745,7 @@ public sealed class AccountSessionBoundary
                 revocationConfiguration,
                 refreshTokenToRevoke,
                 revocationAccountKey);
+        QueueRetainedRefreshGrantsForRevocation();
         NotifySessionChanged();
     }
 
@@ -695,6 +767,7 @@ public sealed class AccountSessionBoundary
                 revocationConfiguration,
                 refreshTokenToRevoke,
                 revocationAccountKey);
+        QueueRetainedRefreshGrantsForRevocation();
         NotifySessionChanged();
     }
 

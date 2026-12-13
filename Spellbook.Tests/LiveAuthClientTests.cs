@@ -729,6 +729,81 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public async Task SuccessfulRefreshIsRevokedAfterAccountSwitchCleanupFailure()
+    {
+        var config = CreateRefreshConfig();
+        var alice = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+        var bob = AccountIdentity.Create(Issuer, "auth0|bob", "Bob");
+        var clock = new FakeTimeProvider(BaseTime);
+        var refreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRefresh = new TaskCompletionSource<HttpResponseMessage>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var revocationForms = new List<string>();
+        var revocationsFinished = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (request, cancellationToken) =>
+            {
+                if (request.RequestUri!.AbsolutePath.EndsWith(
+                    "/oauth/revoke",
+                    StringComparison.Ordinal))
+                {
+                    var form = await request.Content!.ReadAsStringAsync(cancellationToken);
+                    lock (revocationForms)
+                    {
+                        revocationForms.Add(form);
+                        if (revocationForms.Count == 2)
+                            revocationsFinished.TrySetResult();
+                    }
+                    return CreateResponse(HttpStatusCode.OK);
+                }
+
+                refreshStarted.TrySetResult();
+                return await releaseRefresh.Task;
+            })),
+            clock);
+        var cleanupFails = false;
+        var boundary = new AccountSessionBoundary(
+            config,
+            clock,
+            () =>
+            {
+                if (cleanupFails)
+                    throw new InvalidOperationException("private cleanup unavailable");
+            },
+            tokenClient: tokenClient);
+        boundary.CompleteSignIn(
+            alice,
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-alice",
+            refreshToken: "refresh-token-alice");
+
+        var pendingRefresh = boundary.RefreshSessionAsync();
+        await refreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        cleanupFails = true;
+        TestChecks.Throws<InvalidOperationException>(() =>
+            boundary.CompleteSignIn(
+                bob,
+                BaseTime.AddMinutes(20),
+                accessToken: "access-token-bob",
+                refreshToken: "refresh-token-bob"));
+        releaseRefresh.TrySetResult(CreateResponse(
+            HttpStatusCode.OK,
+            CreateRefreshTokenResponseJson(
+                clock.GetUtcNow(),
+                refreshToken: "refresh-token-alice-rotated")));
+
+        TestChecks.IsFalse(await pendingRefresh);
+        await revocationsFinished.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        TestChecks.IsTrue(revocationForms.Any(form =>
+            form.Contains("token=refresh-token-alice", StringComparison.Ordinal)));
+        TestChecks.IsTrue(revocationForms.Any(form =>
+            form.Contains("token=refresh-token-alice-rotated", StringComparison.Ordinal)));
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+        TestChecks.IsNull(boundary.GetAccessToken());
+    }
+
+    [TestMethod]
     public async Task RefreshResponseCannotCrossDeadlineWhenExpiryTimerHasNotRun()
     {
         var config = CreateRefreshConfig();

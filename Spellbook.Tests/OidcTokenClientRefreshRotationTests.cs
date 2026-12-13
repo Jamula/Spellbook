@@ -176,12 +176,14 @@ public sealed class OidcTokenClientRefreshRotationTests
     {
         var configuration = CreateRefreshConfiguration();
         var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
-        var revocationCount = 0;
+        var revocationForms = new List<string>();
         var client = new OidcTokenClient(
-            new HttpClient(new StubHandler((_, _) =>
+            new HttpClient(new StubHandler(async (request, cancellationToken) =>
             {
-                Interlocked.Increment(ref revocationCount);
-                return Task.FromResult(CreateEmptyResponse(HttpStatusCode.OK));
+                var form = await request.Content!.ReadAsStringAsync(cancellationToken);
+                lock (revocationForms)
+                    revocationForms.Add(form);
+                return CreateEmptyResponse(HttpStatusCode.OK);
             })),
             new FixedTimeProvider(Now));
         var boundary = new AccountSessionBoundary(
@@ -209,7 +211,15 @@ public sealed class OidcTokenClientRefreshRotationTests
 
         TestChecks.AreEqual(AccountSessionStatus.Authenticated, boundary.GetSession().Status);
         TestChecks.AreEqual("replacement-access-token", boundary.GetAccessToken());
-        TestChecks.AreEqual(0, revocationCount);
+        TestChecks.AreEqual(0, revocationForms.Count);
+
+        await boundary.SignOutAsync();
+        await boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2));
+        TestChecks.AreEqual(2, revocationForms.Count);
+        TestChecks.IsTrue(revocationForms.Any(form =>
+            form.Contains("token=stale-refresh-token", StringComparison.Ordinal)));
+        TestChecks.IsTrue(revocationForms.Any(form =>
+            form.Contains("token=replacement-refresh-token", StringComparison.Ordinal)));
     }
 
     [TestMethod]
@@ -217,12 +227,14 @@ public sealed class OidcTokenClientRefreshRotationTests
     {
         var configuration = CreateRefreshConfiguration();
         var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
-        var revocationCount = 0;
+        var revocationForms = new List<string>();
         var client = new OidcTokenClient(
-            new HttpClient(new StubHandler((_, _) =>
+            new HttpClient(new StubHandler(async (request, cancellationToken) =>
             {
-                Interlocked.Increment(ref revocationCount);
-                return Task.FromResult(CreateEmptyResponse(HttpStatusCode.OK));
+                var form = await request.Content!.ReadAsStringAsync(cancellationToken);
+                lock (revocationForms)
+                    revocationForms.Add(form);
+                return CreateEmptyResponse(HttpStatusCode.OK);
             })),
             new FixedTimeProvider(Now));
         var boundary = new AccountSessionBoundary(
@@ -252,7 +264,58 @@ public sealed class OidcTokenClientRefreshRotationTests
 
         TestChecks.AreEqual(AccountSessionStatus.Authenticated, boundary.GetSession().Status);
         TestChecks.AreEqual("replacement-access-token", boundary.GetAccessToken());
-        TestChecks.AreEqual(0, revocationCount);
+        TestChecks.AreEqual(0, revocationForms.Count);
+
+        await boundary.SignOutAsync();
+        await boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2));
+        TestChecks.AreEqual(2, revocationForms.Count);
+        TestChecks.IsTrue(revocationForms.Any(form =>
+            form.Contains("token=stale-refresh-token", StringComparison.Ordinal)));
+        TestChecks.IsTrue(revocationForms.Any(form =>
+            form.Contains("token=replacement-refresh-token", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public async Task SameAccountReauthenticationRetainsPriorGrantUntilSignOut()
+    {
+        var configuration = CreateRefreshConfiguration();
+        var identity = AccountIdentity.Create(Issuer, "auth0|alice", "Alice");
+        var revocationForms = new List<string>();
+        string? revocationForm = null;
+        var client = new OidcTokenClient(
+            new HttpClient(new StubHandler(async (request, cancellationToken) =>
+            {
+                revocationForm = await request.Content!.ReadAsStringAsync(cancellationToken);
+                lock (revocationForms)
+                    revocationForms.Add(revocationForm);
+                return CreateEmptyResponse(HttpStatusCode.OK);
+            })),
+            new FixedTimeProvider(Now));
+        var boundary = new AccountSessionBoundary(
+            configuration,
+            new FixedTimeProvider(Now),
+            tokenClient: client);
+        boundary.CompleteSignIn(
+            identity,
+            Now.AddMinutes(10),
+            accessToken: "access-token-old",
+            refreshToken: "refresh-token-old");
+        boundary.CompleteSignIn(
+            identity,
+            Now.AddMinutes(20),
+            accessToken: "access-token-new",
+            refreshToken: "refresh-token-new");
+
+        await boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2));
+        TestChecks.AreEqual(0, revocationForms.Count);
+
+        await boundary.SignOutAsync();
+        await boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2));
+        TestChecks.AreEqual(2, revocationForms.Count);
+        TestChecks.IsTrue(revocationForms.Any(form =>
+            form.Contains("token=refresh-token-old", StringComparison.Ordinal)));
+        TestChecks.IsTrue(revocationForms.Any(form =>
+            form.Contains("token=refresh-token-new", StringComparison.Ordinal)));
     }
 
     [TestMethod]
