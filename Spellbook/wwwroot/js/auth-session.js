@@ -49,7 +49,7 @@
     return { persisted, storageStored };
   }
 
-  function canPersistMarker() {
+  function getPersistenceCapabilities() {
     let storageWorks = false;
     try {
       const probe = createMarker();
@@ -74,7 +74,10 @@
       }
     }
 
-    return storageWorks || cookieWorks;
+    return {
+      storageWorks,
+      durable: storageWorks || cookieWorks
+    };
   }
 
   function createMarker() {
@@ -86,8 +89,23 @@
 
   window.spellbookAuthSession = {
     subscribe(target) {
-      if (!canPersistMarker())
+      const persistence = getPersistenceCapabilities();
+      if (!persistence.durable)
         throw new Error('No durable sign-out marker store is available.');
+
+      if (typeof BroadcastChannel === 'function' && channel === null) {
+        try {
+          channel = new BroadcastChannel(channelName);
+          channel.onmessage = event => {
+            if (event.data?.type !== 'sign-out') return;
+            const marker = String(event.data.marker || '');
+            signOutHandlers.forEach(handler => handler(marker));
+          };
+        } catch {
+        }
+      }
+      if (!persistence.storageWorks && channel === null)
+        throw new Error('No cross-tab sign-out event transport is available.');
 
       const handledMarkers = new Set(readDurableMarkers());
       const handleSignOut = marker => {
@@ -103,17 +121,6 @@
           signOutHandlers.forEach(handler => handler(String(event.newValue)));
         });
         storageListenerInstalled = true;
-      }
-      if (typeof BroadcastChannel === 'function' && channel === null) {
-        try {
-          channel = new BroadcastChannel(channelName);
-          channel.onmessage = event => {
-            if (event.data?.type !== 'sign-out') return;
-            const marker = String(event.data.marker || '');
-            signOutHandlers.forEach(handler => handler(marker));
-          };
-        } catch {
-        }
       }
     },
     publishSignOut() {

@@ -754,6 +754,56 @@ test('cross-tab auth subscription rejects when no event transport or durable mar
     /durable sign-out marker store/);
 });
 
+test('cross-tab auth subscription rejects cookie-only persistence without an event transport', () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  let cookie = '';
+  const window = {
+    addEventListener() {
+    }
+  };
+  const document = {};
+  Object.defineProperty(document, 'cookie', {
+    get() {
+      return cookie;
+    },
+    set(value) {
+      cookie = value.split(';', 1)[0];
+    }
+  });
+  const localStorage = {
+    getItem() {
+      return null;
+    },
+    setItem() {
+      throw new Error('QuotaExceededError');
+    },
+    removeItem() {
+      throw new Error('QuotaExceededError');
+    }
+  };
+  class ThrowingBroadcastChannel {
+    constructor() {
+      throw new Error('BroadcastChannel unavailable');
+    }
+  }
+  const context = vm.createContext({
+    window,
+    document,
+    localStorage,
+    BroadcastChannel: ThrowingBroadcastChannel,
+    console,
+    Date,
+    Math
+  });
+  vm.runInContext(script, context);
+
+  assert.throws(
+    () => window.spellbookAuthSession.subscribe({
+      invokeMethodAsync: async () => {}
+    }),
+    /event transport/);
+});
+
 test('interleaved storage and BroadcastChannel sign-outs are handled once per marker', () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   let storageListener;
