@@ -618,6 +618,8 @@ public sealed class LiveAuthClientTests
         var releaseResponse = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         var refreshForms = new List<string>();
         var revocationForms = new List<string>();
+        var revocationsFinished = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
         var tokenClient = new OidcTokenClient(
             new HttpClient(new StubHandler(async (request, cancellationToken) =>
             {
@@ -626,7 +628,12 @@ public sealed class LiveAuthClientTests
                     "/oauth/revoke",
                     StringComparison.Ordinal))
                 {
-                    revocationForms.Add(form);
+                    lock (revocationForms)
+                    {
+                        revocationForms.Add(form);
+                        if (revocationForms.Count == 2)
+                            revocationsFinished.TrySetResult();
+                    }
                     return CreateResponse(HttpStatusCode.OK);
                 }
 
@@ -696,15 +703,8 @@ public sealed class LiveAuthClientTests
             : CreateResponse(HttpStatusCode.BadRequest, """{"error":"invalid_grant"}"""));
 
         TestChecks.IsFalse(await pendingRefresh);
-        await Task.WhenAny(
-                Task.Run(async () =>
-                {
-                    while (revocationForms.Count == 0)
-                        await Task.Delay(10);
-                }),
-                Task.Delay(TimeSpan.FromSeconds(2)))
-            .WaitAsync(TimeSpan.FromSeconds(3));
-        TestChecks.IsTrue(revocationForms.Count > 0);
+        await revocationsFinished.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        TestChecks.AreEqual(2, revocationForms.Count);
         TestChecks.AreEqual(1, cleanupCalls);
         if (transition == "account-replacement")
         {
@@ -911,6 +911,8 @@ public sealed class LiveAuthClientTests
             TaskCreationOptions.RunContinuationsAsynchronously);
         var refreshForms = new List<string>();
         var revocationForms = new List<string>();
+        var revocationsFinished = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
         var tokenClient = new OidcTokenClient(
             new HttpClient(new StubHandler(async (request, cancellationToken) =>
             {
@@ -919,7 +921,12 @@ public sealed class LiveAuthClientTests
                     "/oauth/revoke",
                     StringComparison.Ordinal))
                 {
-                    revocationForms.Add(form);
+                    lock (revocationForms)
+                    {
+                        revocationForms.Add(form);
+                        if (revocationForms.Count == 2)
+                            revocationsFinished.TrySetResult();
+                    }
                     return CreateResponse(HttpStatusCode.OK);
                 }
 
@@ -981,14 +988,10 @@ public sealed class LiveAuthClientTests
         TestChecks.AreEqual(bob.AccountKey, boundary.RequireAuthorizedOwner().AccountKey);
         TestChecks.AreEqual("access-token-bob", boundary.GetAccessToken());
         TestChecks.AreEqual(1, cleared);
-        await Task.WhenAny(
-                Task.Run(async () =>
-                {
-                    while (revocationForms.Count == 0)
-                        await Task.Delay(10);
-                }),
-                Task.Delay(TimeSpan.FromSeconds(2)))
-            .WaitAsync(TimeSpan.FromSeconds(3));
+        await revocationsFinished.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        TestChecks.AreEqual(2, revocationForms.Count);
+        TestChecks.IsTrue(revocationForms.Any(form =>
+            form.Contains("token=refresh-token-alice", StringComparison.Ordinal)));
         TestChecks.IsTrue(revocationForms.Any(form =>
             form.Contains("token=refresh-token-alice-rotated", StringComparison.Ordinal)));
     }
