@@ -1474,9 +1474,47 @@ public sealed class LiveAuthClientTests
 
         signal.FailPublish = false;
         await controls.Find("button").ClickAsync();
-        Assert.IsNotNull(startedRequest);
+        TestChecks.IsNull(startedRequest);
+        TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
         TestChecks.AreEqual(2, signal.PublishCount);
         TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+    }
+
+    [TestMethod]
+    public async Task AccountControlsRetriesFailedCrossTabSubscriptionBeforeProviderLogout()
+    {
+        using var context = new BunitContext();
+        var signal = new ControllableAccountSessionSignal
+        {
+            FailSubscribe = true
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        boundary.CompleteSignIn(
+            AccountIdentity.Create(Issuer, "auth0|alice", "Alice"),
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token",
+            refreshToken: "refresh-token");
+        var controls = context.Render<AccountControls>(parameters =>
+            parameters.Add(component => component.Session, boundary));
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var uriBeforeSignOut = navigation.Uri;
+
+        await controls.Find("button").ClickAsync();
+        TestChecks.AreEqual(uriBeforeSignOut, navigation.Uri);
+        Assert.IsNotNull(boundary.LastCrossTabSignalError);
+        TestChecks.AreEqual(1, signal.SubscribeCount);
+        TestChecks.AreEqual(1, signal.PublishCount);
+
+        signal.FailSubscribe = false;
+        await controls.Find("button").ClickAsync();
+
+        TestChecks.AreEqual(2, signal.SubscribeCount);
+        TestChecks.AreEqual(2, signal.PublishCount);
+        TestChecks.IsNull(boundary.LastCrossTabSignalError);
+        TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
     }
 
     [TestMethod]
@@ -1892,13 +1930,20 @@ public sealed class LiveAuthClientTests
 
     private sealed class ControllableAccountSessionSignal : IAccountSessionSignal
     {
+        public bool FailSubscribe { get; set; }
         public bool FailPublish { get; set; }
+        public int SubscribeCount { get; private set; }
         public int PublishCount { get; private set; }
 
         public Task SubscribeAsync(
             Func<Task> onRemoteSignOut,
-            CancellationToken cancellationToken = default) =>
-            Task.CompletedTask;
+            CancellationToken cancellationToken = default)
+        {
+            SubscribeCount++;
+            if (FailSubscribe)
+                throw new Microsoft.JSInterop.JSException("sign-out subscription unavailable");
+            return Task.CompletedTask;
+        }
 
         public ValueTask PublishSignOutAsync(CancellationToken cancellationToken = default)
         {

@@ -94,6 +94,13 @@
         {
             if (signOutNavigationPending)
             {
+                if (Boundary.LastCrossTabSignalError is not null &&
+                    !await Boundary.RetryCrossTabSignOutAsync())
+                {
+                    signInError = "Could not notify other browser tabs that you signed out. Free browser storage or enable cookies, then retry.";
+                    return;
+                }
+
                 if (!await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait))
                 {
                     signInError = "Sign-out cleanup is still finishing. Keep this page open and retry; no navigation occurred.";
@@ -170,6 +177,10 @@
             if (Boundary.LastCrossTabSignalError is not null)
             {
                 signInError = "Signed out in this tab, but other tabs could not be notified. Free browser storage or enable cookies, then retry sign-in or sign-out before continuing.";
+                signOutNavigationPending = true;
+                pendingLogoutUri = logoutUri;
+                pendingReturnPath = returnPath;
+                pendingOnSignedOut = OnSignedOut.HasDelegate;
                 return;
             }
             if (!await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait))

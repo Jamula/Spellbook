@@ -15,7 +15,8 @@ public sealed class AccountSessionBoundary
     private readonly IPkceAuthRequestStore? transactionStore;
     private readonly OidcTokenClient? tokenClient;
     private readonly IAccountSessionSignal? sessionSignal;
-    private readonly Task crossTabSubscriptionTask;
+    private Task crossTabSubscriptionTask;
+    private bool crossTabSubscribed;
     private readonly SemaphoreSlim refreshGate = new(1, 1);
     private readonly object revocationSync = new();
     private readonly List<Task> signOutRevocationTasks = [];
@@ -509,6 +510,7 @@ public sealed class AccountSessionBoundary
         try
         {
             await sessionSignal!.SubscribeAsync(HandleRemoteSignOutAsync);
+            crossTabSubscribed = true;
             LastCrossTabSignalError = null;
         }
         catch (Exception ex) when (ex is JSException or InvalidOperationException)
@@ -519,8 +521,16 @@ public sealed class AccountSessionBoundary
 
     public async Task<bool> RetryCrossTabSignOutAsync()
     {
-        if (LastCrossTabSignalError is null)
+        if (sessionSignal is null)
             return true;
+
+        if (!crossTabSubscribed)
+        {
+            crossTabSubscriptionTask = SubscribeToCrossTabSignOutAsync();
+            await crossTabSubscriptionTask;
+            if (!crossTabSubscribed)
+                return false;
+        }
 
         await PublishCrossTabSignOutAsync();
         return LastCrossTabSignalError is null;
@@ -535,8 +545,9 @@ public sealed class AccountSessionBoundary
         try
         {
             await sessionSignal.PublishSignOutAsync(CancellationToken.None);
-            LastCrossTabSignalError = null;
-            return true;
+            if (crossTabSubscribed)
+                LastCrossTabSignalError = null;
+            return crossTabSubscribed;
         }
         catch (Exception ex) when (ex is JSException or InvalidOperationException)
         {

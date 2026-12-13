@@ -474,7 +474,10 @@ test('cross-tab auth sign-out survives exhausted localStorage and invalidates re
   const signalScript = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const transactionScript = readFileSync(new URL('../Spellbook/wwwroot/js/auth-transaction.js', import.meta.url), 'utf8');
   const channels = [];
-  const cookieJar = { value: '' };
+  const staleMarker = 'before-sign-out';
+  const cookieJar = {
+    value: `spellbook-auth-signout-generation=${staleMarker}`
+  };
 
   class FakeBroadcastChannel {
     constructor(name) {
@@ -515,8 +518,10 @@ test('cross-tab auth sign-out survives exhausted localStorage and invalidates re
       }
     });
     const localStorage = {
-      getItem() {
-        return null;
+      getItem(key) {
+        return key === 'spellbook.auth.session.sign-out-generation.v1'
+          ? staleMarker
+          : null;
       },
       setItem() {
         throw new Error('QuotaExceededError');

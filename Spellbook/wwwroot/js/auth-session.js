@@ -15,13 +15,19 @@
     return match?.slice(cookieName.length + 1) ?? '';
   }
 
-  function readMarker() {
+  function readDurableMarkers() {
     let storageMarker = '';
     try {
       storageMarker = localStorage.getItem(generationKey) || '';
     } catch {
     }
-    return storageMarker || readCookieMarker();
+    const cookieMarker = readCookieMarker();
+    return [...new Set([storageMarker, cookieMarker].filter(Boolean))]
+      .sort();
+  }
+
+  function readMarker() {
+    return readDurableMarkers().join('|');
   }
 
   function persistMarker(marker) {
@@ -37,7 +43,7 @@
       document.cookie =
         `${cookieName}=${marker}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
     }
-    const persisted = readMarker() === marker;
+    const persisted = readDurableMarkers().includes(marker);
     return { persisted, storageStored };
   }
 
