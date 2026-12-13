@@ -97,6 +97,7 @@ public sealed class AccountSessionBoundary
                     previousConfig,
                     previousRefreshToken,
                     previousAccountKey);
+            QueueRetainedRefreshGrantsForRevocation();
         }
 
         NotifySessionChanged();
@@ -265,6 +266,7 @@ public sealed class AccountSessionBoundary
                         previousConfig,
                         previousRefreshToken,
                         previousAccountKey);
+                QueueRetainedRefreshGrantsForRevocation();
                 NotifySessionChanged();
                 throw new InvalidOperationException("Private account state could not be cleared; sign-in is blocked.");
             }
@@ -273,6 +275,7 @@ public sealed class AccountSessionBoundary
                     previousConfig,
                     previousRefreshToken,
                     previousAccountKey);
+            QueueRetainedRefreshGrantsForRevocation();
         }
 
         sessionGeneration++;
