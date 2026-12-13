@@ -6,48 +6,54 @@
   let channel = null;
   let storageListenerInstalled = false;
 
-  function parseGeneration(value) {
-    const generation = Number(value || '0');
-    return Number.isFinite(generation) && generation >= 0 ? generation : 0;
-  }
-
-  function readCookieGeneration() {
-    if (typeof document === 'undefined') return 0;
+  function readCookieMarker() {
+    if (typeof document === 'undefined') return '';
     const match = (document.cookie || '')
       .split(';')
       .map(value => value.trim())
       .find(value => value.startsWith(`${cookieName}=`));
-    return parseGeneration(match?.slice(cookieName.length + 1));
+    return match?.slice(cookieName.length + 1) ?? '';
   }
 
-  function readGeneration() {
-    let storageGeneration = 0;
+  function readMarker() {
+    let storageMarker = '';
     try {
-      storageGeneration = parseGeneration(localStorage.getItem(generationKey));
+      storageMarker = localStorage.getItem(generationKey) || '';
     } catch {
     }
-    return Math.max(storageGeneration, readCookieGeneration());
+    return storageMarker || readCookieMarker();
   }
 
-  function persistGeneration(generation) {
+  function persistMarker(marker) {
+    let storageStored = false;
     try {
-      localStorage.setItem(generationKey, String(generation));
+      localStorage.setItem(generationKey, marker);
+      storageStored = localStorage.getItem(generationKey) === marker;
     } catch {
     }
     if (typeof document !== 'undefined') {
       const secure = typeof location !== 'undefined' &&
         location.protocol === 'https:' ? '; Secure' : '';
       document.cookie =
-        `${cookieName}=${generation}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
+        `${cookieName}=${marker}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
     }
+    const persisted = readMarker() === marker;
+    return { persisted, storageStored };
+  }
+
+  function createMarker() {
+    const randomValue = typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    return randomValue;
   }
 
   window.spellbookAuthSession = {
     subscribe(target) {
-      let lastGeneration = readGeneration();
-      const handleSignOut = generation => {
-        if (generation <= lastGeneration) return;
-        lastGeneration = generation;
+      let lastMarker = readMarker();
+      const handleSignOut = marker => {
+        if (!marker || marker === lastMarker) return;
+        lastMarker = marker;
         Promise.resolve(target.invokeMethodAsync('HandleRemoteSignOutAsync'))
           .catch(() => console.error('Could not process a cross-tab account sign-out event.'));
       };
@@ -55,8 +61,7 @@
       if (!storageListenerInstalled) {
         window.addEventListener('storage', event => {
           if (event.key !== generationKey || event.newValue === null) return;
-          const generation = parseGeneration(event.newValue);
-          signOutHandlers.forEach(handler => handler(generation));
+          signOutHandlers.forEach(handler => handler(String(event.newValue)));
         });
         storageListenerInstalled = true;
       }
@@ -64,23 +69,30 @@
         channel = new BroadcastChannel(channelName);
         channel.onmessage = event => {
           if (event.data?.type !== 'sign-out') return;
-          const generation = parseGeneration(event.data.generation);
-          signOutHandlers.forEach(handler => handler(generation));
+          const marker = String(event.data.marker || '');
+          signOutHandlers.forEach(handler => handler(marker));
         };
       }
     },
     publishSignOut() {
-      const nextGeneration = readGeneration() + 1;
-      persistGeneration(nextGeneration);
+      const marker = createMarker();
+      const { persisted, storageStored } = persistMarker(marker);
+      let broadcastStored = false;
       if (typeof BroadcastChannel === 'function') {
         const publisher = channel ?? new BroadcastChannel(channelName);
-        publisher.postMessage({ type: 'sign-out', generation: nextGeneration });
-        if (publisher !== channel)
-          publisher.close();
+        try {
+          publisher.postMessage({ type: 'sign-out', marker });
+          broadcastStored = true;
+        } finally {
+          if (publisher !== channel)
+            publisher.close();
+        }
       }
+      if (!persisted || (!broadcastStored && !storageStored))
+        throw new Error('Cross-tab sign-out could not be durably published.');
     },
     getSignOutGeneration() {
-      return readGeneration();
+      return readMarker();
     }
   };
 })();

@@ -483,6 +483,8 @@ public sealed class AccountSessionBoundary
             catch (OperationCanceledException)
             {
                 NotifySessionChanged();
+                if (publishCrossTab)
+                    await PublishCrossTabSignOutAsync();
                 throw;
             }
             catch (JSException ex)
@@ -495,19 +497,8 @@ public sealed class AccountSessionBoundary
             }
         }
 
-        if (publishCrossTab && sessionSignal is not null)
-        {
-            await crossTabSubscriptionTask;
-            try
-            {
-                await sessionSignal.PublishSignOutAsync(CancellationToken.None);
-                LastCrossTabSignalError = null;
-            }
-            catch (Exception ex) when (ex is JSException or InvalidOperationException)
-            {
-                LastCrossTabSignalError = ex;
-            }
-        }
+        if (publishCrossTab)
+            await PublishCrossTabSignOutAsync();
 
         NotifySessionChanged();
         return SafeReturnUrl.Normalize(returnUrl);
@@ -523,6 +514,34 @@ public sealed class AccountSessionBoundary
         catch (Exception ex) when (ex is JSException or InvalidOperationException)
         {
             LastCrossTabSignalError = ex;
+        }
+    }
+
+    public async Task<bool> RetryCrossTabSignOutAsync()
+    {
+        if (LastCrossTabSignalError is null)
+            return true;
+
+        await PublishCrossTabSignOutAsync();
+        return LastCrossTabSignalError is null;
+    }
+
+    private async Task<bool> PublishCrossTabSignOutAsync()
+    {
+        if (sessionSignal is null)
+            return true;
+
+        await crossTabSubscriptionTask;
+        try
+        {
+            await sessionSignal.PublishSignOutAsync(CancellationToken.None);
+            LastCrossTabSignalError = null;
+            return true;
+        }
+        catch (Exception ex) when (ex is JSException or InvalidOperationException)
+        {
+            LastCrossTabSignalError = ex;
+            return false;
         }
     }
 

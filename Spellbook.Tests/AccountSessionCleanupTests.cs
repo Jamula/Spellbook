@@ -99,7 +99,12 @@ public sealed class AccountSessionCleanupTests
     {
         var clock = new FixedTimeProvider(BaseTime);
         var store = new FaultyTransactionStore();
-        var boundary = new AccountSessionBoundary(CreateTestConfig(), clock, transactionStore: store);
+        var signal = new RecordingSessionSignal();
+        var boundary = new AccountSessionBoundary(
+            CreateTestConfig(),
+            clock,
+            transactionStore: store,
+            sessionSignal: signal);
         var alice = AccountIdentity.Create("https://auth.example.test/tenant", "sub-alice", "Alice");
         boundary.CompleteSignIn(alice, BaseTime.AddMinutes(15));
 
@@ -115,6 +120,7 @@ public sealed class AccountSessionCleanupTests
         TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
         TestChecks.AreEqual(1, notifications);
         TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner());
+        TestChecks.AreEqual(1, signal.PublishCount);
     }
 
     [TestMethod]
@@ -349,6 +355,21 @@ public sealed class AccountSessionCleanupTests
             }
 
             currentGeneration++;
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class RecordingSessionSignal : IAccountSessionSignal
+    {
+        public int PublishCount { get; private set; }
+        public Task SubscribeAsync(
+            Func<Task> onRemoteSignOut,
+            CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public ValueTask PublishSignOutAsync(CancellationToken cancellationToken = default)
+        {
+            PublishCount++;
             return ValueTask.CompletedTask;
         }
     }

@@ -463,7 +463,10 @@ test('cross-tab auth sign-out publishes only a token-free event marker', () => {
   tabA.api.publishSignOut();
   assert.equal(signOutA, 0);
   assert.equal(signOutB, 1);
-  assert.equal(values.get('spellbook.auth.session.sign-out-generation.v1'), '1');
+  assert.equal(
+    typeof values.get('spellbook.auth.session.sign-out-generation.v1'),
+    'string');
+  assert.ok(values.get('spellbook.auth.session.sign-out-generation.v1').length > 0);
   assert.equal(values.has('spellbook.auth.session.sign-out.v1'), false);
 });
 
@@ -572,7 +575,10 @@ test('cross-tab auth sign-out survives exhausted localStorage and invalidates re
   tabA.spellbookAuthSession.publishSignOut();
   assert.equal(signOutA, 0);
   assert.equal(signOutB, 1);
-  assert.equal(tabB.spellbookAuthSession.getSignOutGeneration(), 1);
+  assert.equal(
+    typeof tabB.spellbookAuthSession.getSignOutGeneration(),
+    'string');
+  assert.ok(tabB.spellbookAuthSession.getSignOutGeneration().length > 0);
   assert.equal(
     tabB.spellbookAuthTransaction.take(txKey, pkceKey, signOutKey),
     null);

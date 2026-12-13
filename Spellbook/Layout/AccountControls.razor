@@ -88,6 +88,13 @@
         signInInProgress = true;
         try
         {
+            if (Boundary.LastCrossTabSignalError is not null &&
+                !await Boundary.RetryCrossTabSignOutAsync())
+            {
+                signInError = "Could not notify other browser tabs that you signed out. Free browser storage or enable cookies, then try again.";
+                return;
+            }
+
             await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
 
             signInError = null;
@@ -127,6 +134,11 @@
             signInError = null;
             var logoutUri = Boundary.BuildLogoutUri();
             var returnPath = await Boundary.SignOutAsync("/settings");
+            if (Boundary.LastCrossTabSignalError is not null)
+            {
+                signInError = "Signed out in this tab, but other tabs could not be notified. Free browser storage or enable cookies, then retry sign-in or sign-out before continuing.";
+                return;
+            }
             await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
             if (OnSignedOut.HasDelegate)
                 await OnSignedOut.InvokeAsync(returnPath);

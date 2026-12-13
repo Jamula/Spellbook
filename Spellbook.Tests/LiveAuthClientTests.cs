@@ -1439,6 +1439,42 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public async Task AccountControlsDoesNotNavigateWhenCrossTabSignOutCannotBePublished()
+    {
+        using var context = new BunitContext();
+        var signal = new ControllableAccountSessionSignal();
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        boundary.CompleteSignIn(
+            AccountIdentity.Create(Issuer, "auth0|alice", "Alice"),
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token",
+            refreshToken: "refresh-token");
+        PkceAuthRequest? startedRequest = null;
+        var controls = context.Render<AccountControls>(parameters => parameters
+            .Add(component => component.Session, boundary)
+            .Add(component => component.OnSignInRequested, request => startedRequest = request));
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var uriBeforeSignOut = navigation.Uri;
+
+        signal.FailPublish = true;
+        await controls.Find("button").ClickAsync();
+        TestChecks.AreEqual(uriBeforeSignOut, navigation.Uri);
+        TestChecks.Contains(
+            "other tabs could not be notified",
+            controls.Find("[role=alert]").TextContent);
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+
+        signal.FailPublish = false;
+        await controls.Find("button").ClickAsync();
+        Assert.IsNotNull(startedRequest);
+        TestChecks.AreEqual(2, signal.PublishCount);
+        TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
+    }
+
+    [TestMethod]
     public async Task CrossTabSignOutClearsAndRevokesEachTabsOwnGrant()
     {
         var config = CreateRefreshConfig();
@@ -1847,6 +1883,25 @@ public sealed class LiveAuthClientTests
 
         public Task NotifyRemoteSignOutAsync() =>
             callback?.Invoke() ?? Task.CompletedTask;
+    }
+
+    private sealed class ControllableAccountSessionSignal : IAccountSessionSignal
+    {
+        public bool FailPublish { get; set; }
+        public int PublishCount { get; private set; }
+
+        public Task SubscribeAsync(
+            Func<Task> onRemoteSignOut,
+            CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public ValueTask PublishSignOutAsync(CancellationToken cancellationToken = default)
+        {
+            PublishCount++;
+            if (FailPublish)
+                throw new Microsoft.JSInterop.JSException("sign-out marker unavailable");
+            return ValueTask.CompletedTask;
+        }
     }
 
     private sealed class UnboundedLengthStream(byte[] data) : Stream
