@@ -475,9 +475,9 @@ test('cross-tab auth sign-out survives exhausted localStorage and invalidates re
   const transactionScript = readFileSync(new URL('../Spellbook/wwwroot/js/auth-transaction.js', import.meta.url), 'utf8');
   const channels = [];
   const staleMarker = 'before-sign-out';
-  const cookieJar = {
-    value: `spellbook-auth-signout-generation=${staleMarker}`
-  };
+  const cookieJar = new Map([
+    ['spellbook-auth-signout-generation', staleMarker]
+  ]);
 
   class FakeBroadcastChannel {
     constructor(name) {
@@ -511,10 +511,15 @@ test('cross-tab auth sign-out survives exhausted localStorage and invalidates re
     const document = {};
     Object.defineProperty(document, 'cookie', {
       get() {
-        return cookieJar.value;
+        return [...cookieJar].map(([name, value]) => `${name}=${value}`).join('; ');
       },
       set(value) {
-        cookieJar.value = value.split(';', 1)[0];
+        const [pair] = value.split(';', 1);
+        const [name, next] = pair.split('=');
+        if (value.toLowerCase().includes('max-age=0'))
+          cookieJar.delete(name);
+        else
+          cookieJar.set(name, next);
       }
     });
     const localStorage = {
@@ -592,7 +597,7 @@ test('cross-tab auth sign-out survives exhausted localStorage and invalidates re
 test('cross-tab auth sign-out falls back when BroadcastChannel publishing throws', () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const values = new Map();
-  let cookie = '';
+  const cookieJar = new Map();
   const channels = [];
 
   class ThrowingBroadcastChannel {
@@ -616,10 +621,15 @@ test('cross-tab auth sign-out falls back when BroadcastChannel publishing throws
   const document = {};
   Object.defineProperty(document, 'cookie', {
     get() {
-      return cookie;
+      return [...cookieJar].map(([name, value]) => `${name}=${value}`).join('; ');
     },
     set(value) {
-      cookie = value.split(';', 1)[0];
+      const [pair] = value.split(';', 1);
+      const [name, next] = pair.split('=');
+      if (value.toLowerCase().includes('max-age=0'))
+        cookieJar.delete(name);
+      else
+        cookieJar.set(name, next);
     }
   });
   const localStorage = {
@@ -651,7 +661,7 @@ test('cross-tab auth sign-out falls back when BroadcastChannel publishing throws
 
   assert.doesNotThrow(() => window.spellbookAuthSession.publishSignOut());
   assert.ok(values.get('spellbook.auth.session.sign-out-generation.v1'));
-  assert.ok(cookie.includes('spellbook-auth-signout-generation='));
+  assert.ok(cookieJar.has('spellbook-auth-signout-generation'));
 });
 
 test('cross-tab auth subscription falls back when BroadcastChannel construction throws', () => {
