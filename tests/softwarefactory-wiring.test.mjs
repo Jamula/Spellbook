@@ -374,6 +374,56 @@ const jobWithValue = (job, key) => {
   return inlineMappingScalar(withBlock, key, 6, `Job "${job.id}" with`);
 };
 
+const effectivePolicyPath = (callerJob, reusableWorkflow) => {
+  const on = indentedBlock(reusableWorkflow, 'on', 0);
+  assert.ok(on, 'Reusable workflow must define workflow_call inputs');
+  const workflowCall = indentedBlock(on, 'workflow_call', 2);
+  assert.ok(workflowCall, 'Reusable workflow must define workflow_call inputs');
+  const inputs = indentedBlock(workflowCall, 'inputs', 4);
+  assert.ok(inputs, 'Reusable workflow must define workflow_call inputs');
+  const pathInput = indentedBlock(inputs, 'policy_path', 6);
+  assert.ok(pathInput, 'Reusable workflow must define policy_path');
+  const defaultPath = protectedScalarValue(pathInput, 'default', 8, 'policy_path input');
+  assert.notEqual(defaultPath, null, 'Reusable workflow policy_path must have a default');
+  const effective = jobWithValue(callerJob, 'policy_path') ?? defaultPath;
+  assert.equal(effective, '.github/softwarefactory-policy.json', 'Caller must select the protected policy');
+  return effective;
+};
+
+const mockReadOnlyGh = (command, args, environment) => {
+  const normalizedQueries = [
+    'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){databaseId defaultBranchRef{name target{oid ... on Commit {statusCheckRollup{state}}}}}}',
+    'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){databaseId defaultBranchRef{name target{oid}}}}'
+  ].map(query => query.replace(/\s+/g, ''));
+  const [owner, name] = environment.REPO_SLUG.split('/');
+  if (command === 'gh' && args.length === 8 &&
+      args[0] === 'api' && args[1] === 'graphql' && args[2] === '-f' &&
+      args[3].startsWith('query=') &&
+      normalizedQueries.includes(args[3].slice(6).replace(/\s+/g, '')) &&
+      args[4] === '-f' && args[5] === `owner=${owner}` &&
+      args[6] === '-f' && args[7] === `name=${name}`) {
+    return JSON.stringify({
+      data: {repository: {
+        databaseId: Number(environment.REPO_ID),
+        defaultBranchRef: {name: 'main', target: {
+          oid: environment.MOCK_DEFAULT_BRANCH_OID,
+          statusCheckRollup: {state: 'SUCCESS'}
+        }}
+      }}
+    });
+  }
+  const encodedPath = environment.POLICY_PATH.split('/').map(encodeURIComponent).join('/');
+  if (command === 'gh' && args.length === 2 && args[0] === 'api' &&
+      args[1] === `repos/${owner}/${name}/contents/${encodedPath}?ref=${environment.MOCK_DEFAULT_BRANCH_OID}`) {
+    return JSON.stringify({
+      type: 'file',
+      encoding: 'base64',
+      content: Buffer.from(environment.MOCK_POLICY_JSON, 'utf8').toString('base64')
+    });
+  }
+  throw new Error(`MOCK_PROVIDER_BOUNDARY_REACHED: ${command} ${args.join(' ')}`);
+};
+
 const jobNeeds = job => {
   const entry = yamlMappingEntries(job.body, 'needs', 4);
   assert.ok(entry.length <= 1, `Job "${job.id}" needs must not be duplicated`);
@@ -1264,6 +1314,55 @@ test('block script extraction excludes dedented YAML comments', () => {
 `};
   const [step] = workflowSteps(job);
   assert.equal(stepRun(step), 'echo first\n# shell comment\necho second');
+});
+
+test('caller policy selection resolves the pinned default and rejects overrides', () => {
+  const reusable = `on:
+  workflow_call:
+    inputs:
+      policy_path:
+        default: '.github/softwarefactory-policy.json'
+`;
+  const caller = value => ({id: 'evaluate', body: `    with:
+      enabled: true
+${value ? `      policy_path: ${value}\n` : ''}`});
+  assert.equal(effectivePolicyPath(caller(), reusable), '.github/softwarefactory-policy.json');
+  assert.equal(effectivePolicyPath(caller('.github/softwarefactory-policy.json'), reusable), '.github/softwarefactory-policy.json');
+  assert.throws(() => effectivePolicyPath(caller('old.json'), reusable), /protected policy/);
+  assert.throws(() => effectivePolicyPath(caller(), reusable.replace('.github/softwarefactory-policy.json', 'old.json')), /protected policy/);
+  assert.throws(() => effectivePolicyPath(caller(), reusable.replace("        default: '.github/softwarefactory-policy.json'\n", '        type: string\n')), /must have a default/);
+});
+
+test('mock provider permits only exact read-only metadata and policy requests', () => {
+  const environment = {
+    REPO_SLUG: 'Jamula/Spellbook',
+    REPO_ID: '123',
+    POLICY_PATH: '.github/softwarefactory-policy.json',
+    MOCK_DEFAULT_BRANCH_OID: 'a'.repeat(40),
+    MOCK_POLICY_JSON: '{}'
+  };
+  const query = 'query=query($owner:String!,$name:String!){repository(owner:$owner,name:$name){databaseId defaultBranchRef{name target{oid}}}}';
+  const metadata = ['api', 'graphql', '-f', query, '-f', 'owner=Jamula', '-f', 'name=Spellbook'];
+  const automodeMetadata = [...metadata];
+  automodeMetadata[3] = `query=
+    query($owner: String!, $name: String!) {
+      repository(owner: $owner, name: $name) {
+        databaseId defaultBranchRef { name target { oid ... on Commit { statusCheckRollup { state } } } }
+      }
+    }`;
+  const contents = ['api', `repos/Jamula/Spellbook/contents/.github/softwarefactory-policy.json?ref=${'a'.repeat(40)}`];
+  assert.doesNotThrow(() => mockReadOnlyGh('gh', metadata, environment));
+  assert.doesNotThrow(() => mockReadOnlyGh('gh', automodeMetadata, environment));
+  assert.doesNotThrow(() => mockReadOnlyGh('gh', contents, environment));
+  for (const [command, args] of [
+    ['gh', [...metadata.slice(0, 3), 'query=mutation{deleteRepository}', ...metadata.slice(4)]],
+    ['gh', [...contents, '-X', 'PUT']],
+    ['gh', [...contents, '-f', 'content=x']],
+    ['gh', ['api', 'repos/Jamula/Spellbook/contents/.github/softwarefactory-policy.json']],
+    ['other', metadata]
+  ]) {
+    assert.throws(() => mockReadOnlyGh(command, args, environment), /MOCK_PROVIDER_BOUNDARY_REACHED/);
+  }
 });
 
 test('workflow parsing feeds unnamed checkout steps to the credential guard', () => {
@@ -2963,37 +3062,15 @@ test('the exact-pinned callers emit deterministic disabled receipts', {
       environmentKillSwitch: true
     }
   ];
-  const callerEnablementBaseline = Object.fromEntries(
-    callers.map(({workflow}) => [workflow, true])
-  );
   const factoryUrl = pathToFileURL(factoryDir).href.replace(/\/$/, '');
-  const mockGh = `const execFileSync = (_command, args) => {
-  const repositoryId = Number(process.env.REPO_ID);
-  const defaultBranchOid = process.env.MOCK_DEFAULT_BRANCH_OID;
-  if (args[1] === 'graphql') {
-    return JSON.stringify({
-      data: {
-        repository: {
-          databaseId: repositoryId,
-          defaultBranchRef: {
-            name: 'main',
-            target: {
-              oid: defaultBranchOid,
-              statusCheckRollup: {state: 'SUCCESS'}
-            }
-          }
-        }
-      }
-    });
+  const mockGh = `const mockReadOnlyGh = ${mockReadOnlyGh.toString()};
+const execFileSync = (command, args) => {
+  try {
+    return mockReadOnlyGh(command, args, process.env);
+  } catch (error) {
+    console.error(error.message);
+    process.exit(1);
   }
-  if (String(args[1] ?? '').includes('/contents/.github/softwarefactory-policy.json')) {
-    return JSON.stringify({
-      type: 'file',
-      encoding: 'base64',
-      content: Buffer.from(process.env.MOCK_POLICY_JSON, 'utf8').toString('base64')
-    });
-  }
-  throw new Error(\`MOCK_PROVIDER_BOUNDARY_REACHED: \${args.join(' ')}\`);
 };`;
 
   for (const caller of callers) {
@@ -3001,12 +3078,21 @@ test('the exact-pinned callers emit deterministic disabled receipts', {
       join(factoryDir, '.github/workflows', caller.workflow),
       'utf8'
     ).replace(/\r\n/g, '\n');
+    const policyPath = effectivePolicyPath(
+      reusableCallerJob(read(workflowPaths[caller.workflow]), caller.workflow),
+      callerWorkflow
+    );
     const step = workflowJobs(callerWorkflow)
       .flatMap(job => workflowSteps(job))
       .find(candidate => candidate.name === caller.step);
     assert.ok(step, `${caller.workflow} is missing its stop-path evaluator`);
     const environment = indentedBlock(step.body, 'env', stepFieldIndent(step));
     assert.ok(environment, `${caller.workflow} stop-path evaluator must bind its inputs`);
+    assert.equal(
+      protectedScalarValue(environment, 'POLICY_PATH', stepFieldIndent(step) + 2, `${caller.workflow} stop-path evaluator`),
+      '${{ inputs.policy_path }}',
+      `${caller.workflow} must source POLICY_PATH from inputs.policy_path`
+    );
     assert.equal(
       protectedScalarValue(
         environment,
@@ -3064,10 +3150,6 @@ test('the exact-pinned callers emit deterministic disabled receipts', {
           mode: scenario.mode,
           killSwitch: scenario.policyKillSwitch
         };
-        const scenarioCallers = {
-          ...callerEnablementBaseline,
-          [caller.workflow]: scenario.callerEnabled
-        };
         const child = spawnSync(process.execPath, [modulePath], {
           cwd: fixtureRoot,
           encoding: 'utf8',
@@ -3077,9 +3159,9 @@ test('the exact-pinned callers emit deterministic disabled receipts', {
             RUN_ID: '1',
             RUN_ATTEMPT: '1',
             FACTORY_REF: factorySha,
-            POLICY_PATH: '.github/softwarefactory-policy.json',
+            POLICY_PATH: policyPath,
             TARGET_REPO: 'Jamula/Spellbook',
-            CALLER_ENABLED: String(scenarioCallers[caller.workflow]),
+            CALLER_ENABLED: String(scenario.callerEnabled),
             COVERAGE_EVIDENCE_JSON: '',
             KILL_SWITCH: String(scenario.environmentKillSwitch),
             RECEIPT_DIR: receiptDir,
@@ -3113,17 +3195,6 @@ test('the exact-pinned callers emit deterministic disabled receipts', {
         assert.match(readFileSync(outputPath, 'utf8'), new RegExp(
           caller.output.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
         ));
-        if (scenario.name === 'caller-disabled') {
-          const peers = Object.entries(scenarioCallers)
-            .filter(([workflow]) => workflow !== caller.workflow);
-          const peerBaseline = Object.entries(callerEnablementBaseline)
-            .filter(([workflow]) => workflow !== caller.workflow);
-          assert.deepEqual(
-            Object.fromEntries(peers),
-            Object.fromEntries(peerBaseline),
-            `${caller.workflow} stop must not disable peer callers`
-          );
-        }
       } finally {
         rmSync(fixtureRoot, {recursive: true, force: true});
       }
