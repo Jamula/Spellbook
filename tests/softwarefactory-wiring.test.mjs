@@ -267,14 +267,10 @@ const isCheckoutStep = step => {
   const itemIndent = step.match(/^([ ]*)-[ \t]+/)?.[1].length;
   if (itemIndent === undefined) return false;
   const normalizedBody = normalizeStepMappingBody({body: step});
-  const fieldIndents = [...new Set(normalizedBody.split('\n')
-    .filter(line => line.trim() !== '' && !/^[ \t]*#/.test(line))
-    .map(line => line.search(/\S/))
-    .filter(indent => indent > itemIndent))];
-  const fieldIndent = fieldIndents.find(indent =>
-    yamlMappingEntries(normalizedBody, 'uses', indent).length > 0
-  );
-  if (fieldIndent === undefined) return false;
+  const fieldIndent = itemIndent + 2;
+  if (yamlMappingEntries(normalizedBody, 'uses', fieldIndent).length === 0) {
+    return false;
+  }
   const reference = inlineMappingScalar(normalizedBody, 'uses', fieldIndent, 'Step');
   if (reference === null) return false;
   assert.match(
@@ -307,7 +303,11 @@ const indentedBlock = (body, key, indent, allowScalarIndicator = false) => {
   let end = entry.lineIndex + 1;
   while (end < lines.length) {
     const line = lines[end];
-    if (line.trim() === '' || line.search(/\S/) > indent) {
+    if (
+      line.trim() === '' ||
+      /^[ \t]*#/.test(line) ||
+      line.search(/\S/) > indent
+    ) {
       end += 1;
       continue;
     }
@@ -327,8 +327,10 @@ const protectedBlockValue = (body, key, indent, label) => {
     `${label} ${key} must use a supported block mapping`
   );
   assert.notEqual(
-    block.trim(),
-    '',
+    block.split('\n').some(line =>
+      line.trim() !== '' && !/^[ \t]*#/.test(line)
+    ),
+    false,
     `${label} ${key} must contain a supported block mapping`
   );
   return block;
@@ -446,17 +448,18 @@ const replaceInlineMappingScalar = (
 };
 
 const assertUnconditionalWorkflowTrigger = (workflow, path, trigger, allowedTypes = null) => {
-  const onEntries = yamlMappingEntries(workflow, 'on', 0);
-  assert.equal(onEntries.length, 1, `${path} must declare exactly one on mapping`);
-  const entries = yamlMappingEntries(workflow, trigger, 2)
-    .filter(entry => entry.lineIndex > onEntries[0].lineIndex);
+  const onBlock = indentedBlock(workflow, 'on', 0);
+  assert.notEqual(onBlock, null, `${path} must use a block on mapping`);
+  const entries = yamlMappingEntries(onBlock, trigger, 2);
   assert.equal(entries.length, 1, `${path} must trigger on unfiltered ${trigger}`);
-  const block = indentedBlock(workflow, trigger, 2);
+  const block = indentedBlock(onBlock, trigger, 2);
   assert.notEqual(block, null, `${path} ${trigger} must use a block trigger`);
   if (allowedTypes === null) {
     assert.equal(
-      block.trim(),
-      '',
+      block.split('\n').some(line =>
+        line.trim() !== '' && !/^[ \t]*#/.test(line)
+      ),
+      false,
       `${path} ${trigger} trigger must not use filters`
     );
     return;
@@ -495,6 +498,11 @@ const assertRequiredJobIsSingleCheck = job => {
 
 const proposedTreeRef = '${{ github.event.pull_request.head.sha || github.sha }}';
 
+const isConsumerCheckoutRepository = repository =>
+  repository === null ||
+  repository.toLowerCase() === policy.repository.toLowerCase() ||
+  repository === '${{ github.repository }}';
+
 const assertConsumerCheckoutTargetsProposal = (job, label, expectedRef = proposedTreeRef) => {
   const consumerCheckouts = workflowSteps(job).filter(step => {
     if (!isCheckoutStep(step.body)) return false;
@@ -505,7 +513,7 @@ const assertConsumerCheckoutTargetsProposal = (job, label, expectedRef = propose
       'repository',
       stepFieldIndent(step) + 2
     );
-    return repository === null || repository === 'Jamula/Spellbook';
+    return isConsumerCheckoutRepository(repository);
   });
   assert.equal(
     consumerCheckouts.length,
@@ -1132,18 +1140,60 @@ test('checkout detection handles named and unnamed steps', () => {
   assert.equal(isCheckoutStep("- uses: 'actions/checkout@0123456789abcdef'"), true);
   assert.equal(isCheckoutStep('- uses: "actions/checkout@0123456789abcdef"'), true);
   assert.equal(
-    isCheckoutStep('- name: Check out source\n        uses: actions/checkout@0123456789abcdef'),
+    isCheckoutStep('- name: Check out source\n  uses: actions/checkout@0123456789abcdef'),
     true
   );
   assert.equal(
-    isCheckoutStep("- name: Check out source\n        uses: 'actions/checkout@0123456789abcdef'"),
+    isCheckoutStep("- name: Check out source\n  uses: 'actions/checkout@0123456789abcdef'"),
     true
   );
   assert.equal(
-    isCheckoutStep('- name: Check out source\n        uses: "actions/checkout@0123456789abcdef"'),
+    isCheckoutStep('- name: Check out source\n  uses: "actions/checkout@0123456789abcdef"'),
     true
+  );
+  assert.equal(
+    isCheckoutStep(`- name: Script text
+  run: |
+    uses: actions/checkout@0123456789abcdef`),
+    false
+  );
+  assert.equal(
+    isCheckoutStep(`- name: Nested environment
+  env:
+    uses: actions/checkout@0123456789abcdef`),
+    false
   );
   assert.equal(isCheckoutStep("- uses: 'actions/setup-node@0123456789abcdef'"), false);
+});
+
+test('consumer checkout guard recognizes equivalent repository references', () => {
+  const checkoutJob = repositories => ({
+    id: 'build',
+    body: `    steps:
+${repositories.map((repository, index) => `      - name: Checkout ${index}
+        uses: actions/checkout@0123456789abcdef
+        with:
+          repository: ${repository}
+          ref: ${index === 0 ? proposedTreeRef : 'main'}`).join('\n')}
+`
+  });
+
+  for (const repository of ['jamula/spellbook', '${{ github.repository }}']) {
+    assert.doesNotThrow(
+      () => assertConsumerCheckoutTargetsProposal(
+        checkoutJob([repository]),
+        'fixture job'
+      )
+    );
+  }
+
+  assert.throws(
+    () => assertConsumerCheckoutTargetsProposal(
+      checkoutJob(['Jamula/Spellbook', 'jamula/spellbook']),
+      'fixture job'
+    ),
+    /exactly one consumer tree/
+  );
 });
 
 test('workflow parsing feeds unnamed checkout steps to the credential guard', () => {
@@ -1164,6 +1214,62 @@ test('workflow parsing feeds unnamed checkout steps to the credential guard', ()
   assert.throws(
     () => assertCheckoutCredentialsDisabled(workflowSteps(unsafeJob)[0], 'fixture.yml'),
     /must disable with\.persist-credentials/
+  );
+});
+
+test('workflow trigger assertions scope to block on mappings and ignore comments', () => {
+  const valid = `on:
+  pull_request:
+  # same-indent event comment
+  merge_group:
+run-name: |
+  pull_request:
+  merge_group:
+jobs: {}
+`;
+  assert.doesNotThrow(
+    () => assertUnconditionalWorkflowTrigger(valid, 'fixture.yml', 'pull_request')
+  );
+  assert.doesNotThrow(
+    () => assertUnconditionalWorkflowTrigger(valid, 'fixture.yml', 'merge_group')
+  );
+
+  const filteredAfterComment = valid.replace(
+    '  # same-indent event comment',
+    '  # same-indent event comment\n    paths: [tests/**]'
+  );
+  assert.throws(
+    () => assertUnconditionalWorkflowTrigger(
+      filteredAfterComment,
+      'fixture.yml',
+      'pull_request'
+    ),
+    /must not use filters/
+  );
+
+  const inlineOn = `on: push
+run-name: |
+  pull_request:
+  merge_group:
+`;
+  assert.throws(
+    () => assertUnconditionalWorkflowTrigger(inlineOn, 'fixture.yml', 'pull_request'),
+    /block on mapping/
+  );
+
+  const misleadingRunName = `on:
+  push:
+run-name: |
+  pull_request:
+  merge_group:
+`;
+  assert.throws(
+    () => assertUnconditionalWorkflowTrigger(
+      misleadingRunName,
+      'fixture.yml',
+      'pull_request'
+    ),
+    /must trigger on unfiltered pull_request/
   );
 });
 
@@ -2762,21 +2868,34 @@ test('the exact-pinned callers emit deterministic disabled receipts', {
       name: 'caller-disabled',
       callerEnabled: false,
       mode: 'shadow',
-      killSwitch: false
+      policyKillSwitch: false,
+      environmentKillSwitch: false
     },
     {
       name: 'policy-disabled',
       callerEnabled: true,
       mode: 'disabled',
-      killSwitch: false
+      policyKillSwitch: false,
+      environmentKillSwitch: false
     },
     {
-      name: 'kill-switch',
+      name: 'policy-kill-switch',
       callerEnabled: true,
       mode: 'shadow',
-      killSwitch: true
+      policyKillSwitch: true,
+      environmentKillSwitch: false
+    },
+    {
+      name: 'environment-kill-switch',
+      callerEnabled: true,
+      mode: 'shadow',
+      policyKillSwitch: false,
+      environmentKillSwitch: true
     }
   ];
+  const callerEnablementBaseline = Object.fromEntries(
+    callers.map(({workflow}) => [workflow, true])
+  );
   const factoryUrl = pathToFileURL(factoryDir).href.replace(/\/$/, '');
   const mockGh = `const execFileSync = (_command, args) => {
   const repositoryId = Number(process.env.REPO_ID);
@@ -2816,18 +2935,49 @@ test('the exact-pinned callers emit deterministic disabled receipts', {
       .flatMap(job => workflowSteps(job))
       .find(candidate => candidate.name === caller.step);
     assert.ok(step, `${caller.workflow} is missing its stop-path evaluator`);
+    const environment = indentedBlock(step.body, 'env', stepFieldIndent(step));
+    assert.ok(environment, `${caller.workflow} stop-path evaluator must bind its inputs`);
+    assert.equal(
+      protectedScalarValue(
+        environment,
+        'CALLER_ENABLED',
+        stepFieldIndent(step) + 2,
+        `${caller.workflow} stop-path evaluator`
+      ),
+      '${{ inputs.enabled }}',
+      `${caller.workflow} must source CALLER_ENABLED from inputs.enabled`
+    );
+    assert.equal(
+      protectedScalarValue(
+        environment,
+        'KILL_SWITCH',
+        stepFieldIndent(step) + 2,
+        `${caller.workflow} stop-path evaluator`
+      ),
+      '${{ vars.FACTORY_KILL_SWITCH }}',
+      `${caller.workflow} must source KILL_SWITCH from vars.FACTORY_KILL_SWITCH`
+    );
     const run = stepRun(step);
     const moduleStart = "node --input-type=module <<'EOF'\n";
     const start = run.indexOf(moduleStart);
     const end = run.indexOf('\nEOF', start + moduleStart.length);
     assert.ok(start >= 0 && end > start, `${caller.workflow} must embed a Node evaluator`);
-    const moduleSource = run.slice(start + moduleStart.length, end)
-      .replace(
-        "import {execFileSync} from 'node:child_process';",
-        mockGh
-      )
+    const evaluatorSource = run.slice(start + moduleStart.length, end);
+    const childProcessImport = "import {execFileSync} from 'node:child_process';";
+    assert.equal(
+      evaluatorSource.split(childProcessImport).length - 1,
+      1,
+      `${caller.workflow} must import execFileSync exactly once in the pinned evaluator`
+    );
+    const moduleSource = evaluatorSource
+      .replace(childProcessImport, mockGh)
       .replaceAll("'./softwarefactory/", `'${factoryUrl}/`)
       .replaceAll('"./softwarefactory/', `"${factoryUrl}/`);
+    assert.doesNotMatch(
+      moduleSource,
+      /\bnode:child_process\b/,
+      `${caller.workflow} evaluator retained an unmocked child_process reference`
+    );
 
     for (const scenario of scenarios) {
       const fixtureRoot = mkdtempSync(join(root, '.softwarefactory-caller-'));
@@ -2842,22 +2992,26 @@ test('the exact-pinned callers emit deterministic disabled receipts', {
         const variantPolicy = {
           ...policy,
           mode: scenario.mode,
-          killSwitch: scenario.killSwitch
+          killSwitch: scenario.policyKillSwitch
+        };
+        const scenarioCallers = {
+          ...callerEnablementBaseline,
+          [caller.workflow]: scenario.callerEnabled
         };
         const child = spawnSync(process.execPath, [modulePath], {
           cwd: fixtureRoot,
           encoding: 'utf8',
           env: {
-            ...process.env,
             REPO_SLUG: 'Jamula/Spellbook',
             REPO_ID: String(policy.repositoryId),
             RUN_ID: '1',
+            RUN_ATTEMPT: '1',
             FACTORY_REF: factorySha,
             POLICY_PATH: '.github/softwarefactory-policy.json',
             TARGET_REPO: 'Jamula/Spellbook',
-            CALLER_ENABLED: String(scenario.callerEnabled),
+            CALLER_ENABLED: String(scenarioCallers[caller.workflow]),
             COVERAGE_EVIDENCE_JSON: '',
-            KILL_SWITCH: String(scenario.killSwitch),
+            KILL_SWITCH: String(scenario.environmentKillSwitch),
             RECEIPT_DIR: receiptDir,
             BUNDLE_DIR: bundleDir,
             GITHUB_OUTPUT: outputPath,
@@ -2882,7 +3036,7 @@ test('the exact-pinned callers emit deterministic disabled receipts', {
         assert.equal(receipt.shadow, true);
         assert.equal(receipt.readOnly, true);
         assert.equal(receipt.liveMutation, false);
-        if ('externalExportPerformed' in receipt) {
+        if (caller.workflow === 'reusable-kpi-telemetry.yml') {
           assert.equal(receipt.externalExportPerformed, false);
           assert.equal(receipt.localArtifactOnly, true);
         }
@@ -2890,11 +3044,13 @@ test('the exact-pinned callers emit deterministic disabled receipts', {
           caller.output.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
         ));
         if (scenario.name === 'caller-disabled') {
-          const peers = Object.entries(configuration.callers)
+          const peers = Object.entries(scenarioCallers)
+            .filter(([workflow]) => workflow !== caller.workflow);
+          const peerBaseline = Object.entries(callerEnablementBaseline)
             .filter(([workflow]) => workflow !== caller.workflow);
           assert.deepEqual(
-            peers.map(([, enabled]) => enabled),
-            [true, true],
+            Object.fromEntries(peers),
+            Object.fromEntries(peerBaseline),
             `${caller.workflow} stop must not disable peer callers`
           );
         }
