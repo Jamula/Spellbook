@@ -15,12 +15,19 @@ public sealed class BrowserPkceAuthRequestStore(IJSRuntime js) : IPkceAuthReques
 {
     private const string StorageKey = "spellbook.pkce.transaction.v1";
     private const string GenerationKey = "spellbook.pkce.generation.v1";
+    private const string SignOutGenerationKey = "spellbook.auth.session.sign-out-generation.v1";
 
     public ValueTask SaveAsync(PkceAuthRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
         var serialized = JsonSerializer.Serialize(request);
-        return js.InvokeVoidAsync("spellbookAuthTransaction.save", cancellationToken, StorageKey, serialized, GenerationKey);
+        return js.InvokeVoidAsync(
+            "spellbookAuthTransaction.save",
+            cancellationToken,
+            StorageKey,
+            serialized,
+            GenerationKey,
+            SignOutGenerationKey);
     }
 
     public async ValueTask<PkceAuthRequest?> TakeAsync(CancellationToken cancellationToken = default)
@@ -29,7 +36,8 @@ public sealed class BrowserPkceAuthRequestStore(IJSRuntime js) : IPkceAuthReques
             "spellbookAuthTransaction.take",
             cancellationToken,
             StorageKey,
-            GenerationKey);
+            GenerationKey,
+            SignOutGenerationKey);
         if (serialized is null)
             return null;
 

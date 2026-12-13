@@ -365,36 +365,47 @@ test('cross-origin mutating requests are blocked before token verification', asy
 test('browser auth transaction store persists single-use entries and durably invalidates prior generations on revoke', () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-transaction.js', import.meta.url), 'utf8');
   const backing = new Map();
+  const localBacking = new Map();
   const sessionStorage = {
     getItem: key => (backing.has(key) ? backing.get(key) : null),
     setItem: (key, value) => backing.set(key, String(value)),
     removeItem: key => backing.delete(key)
   };
-  const context = vm.createContext({ window: {}, sessionStorage });
+  const localStorage = {
+    getItem: key => (localBacking.has(key) ? localBacking.get(key) : null),
+    setItem: (key, value) => localBacking.set(key, String(value)),
+    removeItem: key => localBacking.delete(key)
+  };
+  const context = vm.createContext({ window: {}, sessionStorage, localStorage });
   vm.runInContext(script, context);
   const store = context.window.spellbookAuthTransaction;
 
   const txKey = 'spellbook.pkce.transaction.v1';
   const genKey = 'spellbook.pkce.generation.v1';
+  const signOutGenKey = 'spellbook.auth.session.sign-out-generation.v1';
 
-  store.save(txKey, '{"state":"s1"}', genKey);
-  assert.equal(store.take(txKey, genKey), '{"state":"s1"}');
-  assert.equal(store.take(txKey, genKey), null);
+  store.save(txKey, '{"state":"s1"}', genKey, signOutGenKey);
+  assert.equal(store.take(txKey, genKey, signOutGenKey), '{"state":"s1"}');
+  assert.equal(store.take(txKey, genKey, signOutGenKey), null);
 
   // Revoking invalidates an un-cleared transaction even across reload/fresh consumer.
-  store.save(txKey, '{"state":"stale"}', genKey);
+  store.save(txKey, '{"state":"stale"}', genKey, signOutGenKey);
   store.revoke(genKey);
-  assert.equal(store.take(txKey, genKey), null);
+  assert.equal(store.take(txKey, genKey, signOutGenKey), null);
 
   // Fresh save under the incremented generation succeeds, and corrupt JSON fails closed.
-  store.save(txKey, '{"state":"fresh"}', genKey);
-  assert.equal(store.take(txKey, genKey), '{"state":"fresh"}');
+  store.save(txKey, '{"state":"fresh"}', genKey, signOutGenKey);
+  assert.equal(store.take(txKey, genKey, signOutGenKey), '{"state":"fresh"}');
   sessionStorage.setItem(txKey, '{not-json');
-  assert.equal(store.take(txKey, genKey), null);
+  assert.equal(store.take(txKey, genKey, signOutGenKey), null);
 
-  store.save(txKey, '{"state":"cleared"}', genKey);
+  store.save(txKey, '{"state":"cleared"}', genKey, signOutGenKey);
   store.clear(txKey);
-  assert.equal(store.take(txKey, genKey), null);
+  assert.equal(store.take(txKey, genKey, signOutGenKey), null);
+
+  store.save(txKey, '{"state":"pre-sign-out"}', genKey, signOutGenKey);
+  localStorage.setItem(signOutGenKey, '1');
+  assert.equal(store.take(txKey, genKey, signOutGenKey), null);
 });
 
 test('cross-tab auth sign-out publishes only a token-free event marker', () => {
@@ -452,5 +463,6 @@ test('cross-tab auth sign-out publishes only a token-free event marker', () => {
   tabA.api.publishSignOut();
   assert.equal(signOutA, 0);
   assert.equal(signOutB, 1);
-  assert.equal(values.size, 0);
+  assert.equal(values.get('spellbook.auth.session.sign-out-generation.v1'), '1');
+  assert.equal(values.has('spellbook.auth.session.sign-out.v1'), false);
 });

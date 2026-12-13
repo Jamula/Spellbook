@@ -1,16 +1,24 @@
 window.spellbookAuthTransaction = {
-  save(key, value, generationKey) {
+  save(key, value, generationKey, signOutGenerationKey) {
     const generation = Number(sessionStorage.getItem(generationKey) || '0');
-    sessionStorage.setItem(key, JSON.stringify({ generation, payload: value }));
+    const signOutGeneration = Number(localStorage.getItem(signOutGenerationKey) || '0');
+    sessionStorage.setItem(
+      key,
+      JSON.stringify({ generation, signOutGeneration, payload: value }));
   },
-  take(key, generationKey) {
+  take(key, generationKey, signOutGenerationKey) {
     const raw = sessionStorage.getItem(key);
     sessionStorage.removeItem(key);
     if (!raw) return null;
     try {
       const entry = JSON.parse(raw);
       const current = Number(sessionStorage.getItem(generationKey) || '0');
-      if (!entry || entry.generation !== current || typeof entry.payload !== 'string') return null;
+      const currentSignOutGeneration =
+        Number(localStorage.getItem(signOutGenerationKey) || '0');
+      if (!entry ||
+          entry.generation !== current ||
+          entry.signOutGeneration !== currentSignOutGeneration ||
+          typeof entry.payload !== 'string') return null;
       return entry.payload;
     } catch {
       return null;

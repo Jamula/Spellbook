@@ -88,8 +88,7 @@
         signInInProgress = true;
         try
         {
-            if (CurrentSession.Status == AccountSessionStatus.Expired)
-                await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
+            await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
 
             signInError = null;
             PkceAuthRequest? request;

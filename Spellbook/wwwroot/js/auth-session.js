@@ -1,5 +1,6 @@
 (() => {
   const signalKey = 'spellbook.auth.session.sign-out.v1';
+  const generationKey = 'spellbook.auth.session.sign-out-generation.v1';
   const subscriptions = [];
 
   window.spellbookAuthSession = {
@@ -13,8 +14,10 @@
       subscriptions.push(listener);
     },
     publishSignOut() {
-      const eventId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      localStorage.setItem(signalKey, eventId);
+      const generation = Number(localStorage.getItem(generationKey) || '0');
+      const nextGeneration = generation + 1;
+      localStorage.setItem(generationKey, String(nextGeneration));
+      localStorage.setItem(signalKey, String(nextGeneration));
       localStorage.removeItem(signalKey);
     }
   };

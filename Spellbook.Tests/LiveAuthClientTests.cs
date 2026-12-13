@@ -1385,7 +1385,9 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
-    public async Task AccountControlsExpiredSignInWaitsForQueuedRevocationBeforeRedirect()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task AccountControlsSignInWaitsForQueuedRevocationBeforeRedirect(bool expired)
     {
         using var context = new BunitContext();
         var clock = new FakeTimeProvider(BaseTime);
@@ -1408,7 +1410,10 @@ public sealed class LiveAuthClientTests
             BaseTime.AddMinutes(1),
             accessToken: "access-token",
             refreshToken: "refresh-token");
-        clock.Advance(TimeSpan.FromMinutes(2));
+        if (expired)
+            clock.Advance(TimeSpan.FromMinutes(2));
+        else
+            await boundary.SignOutAsync();
         await revocationStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
 
         PkceAuthRequest? startedRequest = null;
@@ -1428,7 +1433,9 @@ public sealed class LiveAuthClientTests
 
         Assert.IsNotNull(startedRequest);
         TestChecks.IsFalse(controls.Find("button").HasAttribute("disabled"));
-        TestChecks.AreEqual(AccountSessionStatus.Expired, boundary.GetSession().Status);
+        TestChecks.AreEqual(
+            expired ? AccountSessionStatus.Expired : AccountSessionStatus.Guest,
+            boundary.GetSession().Status);
     }
 
     [TestMethod]
