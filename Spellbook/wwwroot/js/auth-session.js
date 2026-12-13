@@ -6,6 +6,7 @@
   const storageProbeKey = 'spellbook.auth.session.persistence-probe.v1';
   const cookieProbeName = 'spellbook-auth-persistence-probe';
   const signOutHandlers = [];
+  const locallyPublishedMarkers = new Set();
   let channel = null;
   let storageListenerInstalled = false;
   let resumeListenerInstalled = false;
@@ -154,7 +155,9 @@
 
       const handledMarkers = new Set(readDurableMarkers());
       const handleSignOut = marker => {
-        if (!marker || handledMarkers.has(marker)) return;
+        if (!marker ||
+            handledMarkers.has(marker) ||
+            locallyPublishedMarkers.has(marker)) return;
         handledMarkers.add(marker);
         Promise.resolve(target.invokeMethodAsync('HandleRemoteSignOutAsync'))
           .catch(() => console.error('Could not process a cross-tab account sign-out event.'));
@@ -187,6 +190,7 @@
     },
     publishSignOut() {
       const marker = createMarker();
+      locallyPublishedMarkers.add(marker);
       const { persisted, storageStored } = persistMarker(marker);
       const intentStored = setLogoutIntent();
       let broadcastStored = false;

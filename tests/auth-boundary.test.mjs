@@ -477,6 +477,18 @@ test('cross-tab auth sign-out publishes only a token-free event marker', () => {
     'string');
   assert.ok(values.get('spellbook.auth.session.sign-out-generation.v1').length > 0);
   assert.equal(values.has('spellbook.auth.session.sign-out.v1'), false);
+
+  for (const tab of [tabA, tabB]) {
+    for (const listener of tab.listeners.get('pageshow') ?? [])
+      listener();
+  }
+  assert.equal(signOutA, 0);
+  assert.equal(signOutB, 1);
+
+  values.set('spellbook.auth.session.sign-out-generation.v1', 'missed-marker');
+  for (const listener of tabB.listeners.get('pageshow') ?? [])
+    listener();
+  assert.equal(signOutB, 2);
 });
 
 test('cross-tab auth sign-out survives exhausted localStorage and invalidates redirected PKCE', () => {
