@@ -570,10 +570,9 @@
           presenceSuspended = true;
           const revision = ++presenceRevision;
           leavePresence();
-          const markers = readDurableMarkers();
-          const results = signOutHandlers.flatMap(handler =>
-            markers.map(marker =>
-              handler(marker, false, marker !== reconciledMarker)));
+          const marker = readMarker();
+          const results = signOutHandlers.map(handler =>
+            handler(marker, false, marker !== reconciledMarker));
           const completed = results.every(result => result === true);
           const reconciled = completed
             ? results

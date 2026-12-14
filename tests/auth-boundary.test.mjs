@@ -1215,6 +1215,86 @@ test('cross-tab sign-out keeps a resumed page non-public until its durable gener
   assert.equal(presenceKeys().length, 1);
 });
 
+test('cross-tab sign-out resumes a reauthenticated page with only the canonical durable generation', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const olderMarker = `${(Date.now() - 1000).toString(36)}-older`;
+  const canonicalMarker = `${Date.now().toString(36)}-canonical`;
+  const values = new Map([
+    [
+      'spellbook.auth.session.sign-out-generation.v1',
+      olderMarker
+    ]
+  ]);
+  const sessionValues = new Map([
+    [
+      'spellbook.auth.session.local-provider-logout-publication.v1',
+      JSON.stringify({
+        SignOutGeneration: canonicalMarker,
+        Completed: true
+      })
+    ]
+  ]);
+  const listeners = new Map();
+  const window = {
+    addEventListener(type, listener) {
+      listeners.set(type, listener);
+    }
+  };
+  const cookieJar = new Map([
+    ['spellbook-auth-signout-generation', canonicalMarker]
+  ]);
+  const document = {};
+  Object.defineProperty(document, 'cookie', {
+    get() {
+      return [...cookieJar]
+        .map(([name, value]) => `${name}=${value}`)
+        .join('; ');
+    },
+    set(value) {
+      const [pair] = value.split(';', 1);
+      const [name, next] = pair.split('=');
+      if (value.toLowerCase().includes('max-age=0'))
+        cookieJar.delete(name);
+      else
+        cookieJar.set(name, next);
+    }
+  });
+  const localStorage = {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: key => values.delete(key)
+  };
+  const sessionStorage = {
+    getItem: key => sessionValues.get(key) ?? null,
+    setItem: (key, value) => sessionValues.set(key, String(value)),
+    removeItem: key => sessionValues.delete(key)
+  };
+  vm.runInContext(script, vm.createContext({
+    window,
+    document,
+    localStorage,
+    sessionStorage,
+    console,
+    Date,
+    Math
+  }));
+  let cleanups = 0;
+  window.spellbookAuthSession.subscribe({
+    invokeMethodAsync: async () => {
+      cleanups += 1;
+    }
+  });
+
+  assert.equal(
+    window.spellbookAuthSession.getSignOutGeneration(),
+    canonicalMarker);
+  listeners.get('pagehide')({ persisted: true });
+  assert.equal(
+    await listeners.get('pageshow')({ persisted: true }),
+    true);
+  assert.equal(cleanups, 0);
+});
+
 test('cross-tab sign-out recovers from a peer that terminates during publication', async () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   let now = Date.now();
