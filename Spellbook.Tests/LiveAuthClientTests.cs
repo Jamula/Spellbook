@@ -1640,7 +1640,10 @@ public sealed class LiveAuthClientTests
         var signal = new ControllableAccountSessionSignal
         {
             PendingProviderLogoutIntent = true,
-            SignOutMarker = "provider-logout-marker"
+            SignOutMarker = "provider-logout-marker",
+            LocalPublication = new ProviderLogoutPublicationState(
+                "provider-logout-marker",
+                Completed: true)
         };
         var boundary = new AccountSessionBoundary(
             CreateRefreshConfig(),
@@ -1702,7 +1705,10 @@ public sealed class LiveAuthClientTests
         Assert.IsNotNull(boundary.PendingProviderLogout);
         TestChecks.AreEqual(0, signal.PublishCount);
         TestChecks.AreEqual(0, signal.ClearPendingProviderLogoutCount);
-        TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
+        TestChecks.AreEqual("http://localhost/", navigation.Uri);
+        TestChecks.Contains(
+            "Another browser tab is still completing the sign-out",
+            controls.Find("[role=alert]").TextContent);
     }
 
     [TestMethod]
@@ -1769,13 +1775,42 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public void AccountControlsKeepsGuestModeUsableWhenRecoveryStorageReadsThrow()
+    {
+        using var context = new BunitContext();
+        var signal = new ControllableAccountSessionSignal
+        {
+            FailRecoveryReads = true
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+
+        var controls = context.Render<AccountControls>(parameters =>
+            parameters.Add(component => component.Session, boundary));
+
+        TestChecks.AreEqual(
+            AccountSessionStatus.Guest,
+            boundary.GetSession().Status);
+        Assert.IsNotNull(boundary.LastCrossTabSignalError);
+        TestChecks.Contains(
+            "recovery state could not be cleared",
+            controls.Find("[role=alert]").TextContent);
+        TestChecks.IsFalse(controls.Find("button").HasAttribute("disabled"));
+    }
+
+    [TestMethod]
     public void LoginCallbackReplaysPersistedProviderLogoutBeforeTokenExchange()
     {
         using var context = new BunitContext();
         var signal = new ControllableAccountSessionSignal
         {
             PendingProviderLogoutIntent = true,
-            SignOutMarker = "persisted-marker"
+            SignOutMarker = "persisted-marker",
+            LocalPublication = new ProviderLogoutPublicationState(
+                "persisted-marker",
+                Completed: true)
         };
         var boundary = new AccountSessionBoundary(
             CreateRefreshConfig(),
@@ -2056,7 +2091,7 @@ public sealed class LiveAuthClientTests
             await boundary.ClearPendingProviderLogoutAsync("older-marker"));
         TestChecks.IsTrue(signal.PendingProviderLogoutIntent);
         Assert.IsNotNull(boundary.PendingProviderLogout);
-        TestChecks.AreEqual(1, signal.ClearPendingProviderLogoutCount);
+        TestChecks.AreEqual(0, signal.ClearPendingProviderLogoutCount);
     }
 
     [TestMethod]
@@ -2110,7 +2145,7 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
-    public async Task RestoreInterruptedRevocationRequestsExplicitProviderRecovery()
+    public async Task RestoreInterruptedRevocationBlocksProviderRecoveryWithoutGrant()
     {
         var signal = new ControllableAccountSessionSignal
         {
@@ -2124,16 +2159,13 @@ public sealed class LiveAuthClientTests
         TestChecks.IsTrue(await boundary.RestorePendingProviderLogoutAsync());
         Assert.IsNotNull(boundary.PendingProviderLogout);
         TestChecks.IsFalse(boundary.PendingProviderLogout.IsRemote);
-        Assert.IsNotNull(boundary.PendingProviderLogout.LogoutUri);
-        TestChecks.Contains(
-            $"{Authority}/v2/logout?",
-            boundary.PendingProviderLogout.LogoutUri.AbsoluteUri);
+        TestChecks.IsNull(boundary.PendingProviderLogout.LogoutUri);
         TestChecks.IsTrue(await boundary.RetryCrossTabSignOutAsync());
         TestChecks.AreEqual(0, signal.PublishCount);
     }
 
     [TestMethod]
-    public async Task InterruptedRevocationRecoveryCompletesAfterProviderReturn()
+    public async Task InterruptedRevocationRecoveryRemainsPendingAfterProviderReturn()
     {
         var signal = new ControllableAccountSessionSignal
         {
@@ -2148,14 +2180,15 @@ public sealed class LiveAuthClientTests
             "https://spellbook-ag4.pages.dev/settings" +
             "#spellbook-provider-logout-complete=interrupted-cleanup-recovery");
 
-        TestChecks.IsTrue(
+        TestChecks.IsFalse(
             await boundary.RestorePendingProviderLogoutAsync(providerReturn));
-        TestChecks.IsNull(boundary.PendingProviderLogout);
+        Assert.IsNotNull(boundary.PendingProviderLogout);
+        TestChecks.IsTrue(signal.PendingCleanup);
+        Assert.IsNotNull(boundary.LastCrossTabSignalError);
         TestChecks.IsTrue(await boundary.RetryCrossTabSignOutAsync());
-        TestChecks.AreEqual(1, signal.PublishCount);
-        TestChecks.IsFalse(signal.PendingCleanup);
+        TestChecks.AreEqual(0, signal.PublishCount);
         TestChecks.AreEqual(
-            SignOutCleanupResult.Completed,
+            SignOutCleanupResult.RecoveryRequired,
             await boundary.WaitForSignOutRevocationAsync(
                 TimeSpan.FromSeconds(2)));
     }
@@ -2178,7 +2211,7 @@ public sealed class LiveAuthClientTests
         TestChecks.IsTrue(await boundary.RestorePendingProviderLogoutAsync());
 
         Assert.IsNotNull(boundary.PendingProviderLogout);
-        Assert.IsNotNull(boundary.PendingProviderLogout.LogoutUri);
+        TestChecks.IsNull(boundary.PendingProviderLogout.LogoutUri);
         TestChecks.IsNull(boundary.PendingProviderLogout.SignOutGeneration);
         TestChecks.IsFalse(boundary.PendingProviderLogout.IsRemote);
         TestChecks.IsTrue(signal.PendingCleanup);
@@ -2215,7 +2248,7 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
-    public async Task ProviderLogoutCompletionIsExplicitInterruptedRevocationRecovery()
+    public async Task ProviderLogoutCompletionDoesNotClearUnrevokedGrantRecovery()
     {
         var signal = new ControllableAccountSessionSignal
         {
@@ -2231,13 +2264,14 @@ public sealed class LiveAuthClientTests
             "https://spellbook-ag4.pages.dev/settings" +
             "#spellbook-provider-logout-complete=interrupted-generation");
 
-        TestChecks.IsTrue(
+        TestChecks.IsFalse(
             await boundary.RestorePendingProviderLogoutAsync(returnUri));
 
-        TestChecks.IsFalse(signal.PendingProviderLogoutIntent);
-        TestChecks.IsFalse(signal.PendingCleanup);
+        TestChecks.IsTrue(signal.PendingProviderLogoutIntent);
+        TestChecks.IsTrue(signal.PendingCleanup);
+        Assert.IsNotNull(boundary.PendingProviderLogout);
         TestChecks.AreEqual(
-            SignOutCleanupResult.Completed,
+            SignOutCleanupResult.RecoveryRequired,
             await boundary.WaitForSignOutRevocationAsync(
                 TimeSpan.FromSeconds(2)));
     }
@@ -2802,6 +2836,7 @@ public sealed class LiveAuthClientTests
     {
         public bool FailSubscribe { get; set; }
         public bool FailPublish { get; set; }
+        public bool FailRecoveryReads { get; set; }
         public bool PendingProviderLogoutIntent { get; set; }
         public bool PendingCleanup { get; set; }
         public int RemainingClearFailures { get; set; }
@@ -2833,8 +2868,12 @@ public sealed class LiveAuthClientTests
         }
 
         public ValueTask<bool> HasPendingProviderLogoutAsync(
-            CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult(PendingProviderLogoutIntent);
+            CancellationToken cancellationToken = default)
+        {
+            if (FailRecoveryReads)
+                throw new Microsoft.JSInterop.JSException("sessionStorage denied");
+            return ValueTask.FromResult(PendingProviderLogoutIntent);
+        }
 
         public ValueTask<bool> ClearPendingProviderLogoutAsync(
             string expectedSignOutGeneration,
@@ -2863,8 +2902,12 @@ public sealed class LiveAuthClientTests
             ValueTask.FromResult(SignOutMarker);
 
         public ValueTask<ProviderLogoutPublicationState?> GetLocalProviderLogoutPublicationAsync(
-            CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult(LocalPublication);
+            CancellationToken cancellationToken = default)
+        {
+            if (FailRecoveryReads)
+                throw new Microsoft.JSInterop.JSException("sessionStorage denied");
+            return ValueTask.FromResult(LocalPublication);
+        }
 
         public ValueTask<bool> MarkPendingSignOutCleanupAsync(
             CancellationToken cancellationToken = default)
@@ -2874,8 +2917,12 @@ public sealed class LiveAuthClientTests
         }
 
         public ValueTask<bool> HasPendingSignOutCleanupAsync(
-            CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult(PendingCleanup);
+            CancellationToken cancellationToken = default)
+        {
+            if (FailRecoveryReads)
+                throw new Microsoft.JSInterop.JSException("sessionStorage denied");
+            return ValueTask.FromResult(PendingCleanup);
+        }
 
         public ValueTask<bool> ClearPendingSignOutCleanupAsync(
             CancellationToken cancellationToken = default)

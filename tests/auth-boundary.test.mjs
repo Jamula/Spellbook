@@ -1171,6 +1171,117 @@ test('cross-tab sign-out removes BFCache pages from live peers and restores them
   assert.equal(presenceKeys().length, 0);
 });
 
+test('cross-tab sign-out waits for suspended token-owning tabs to acknowledge cleanup', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map();
+  const tabs = [];
+
+  function createTab() {
+    const listeners = new Map();
+    const timers = [];
+    const tab = {
+      listeners,
+      timers,
+      suspended: false
+    };
+    const window = {
+      addEventListener(type, listener) {
+        listeners.set(type, listener);
+      }
+    };
+    const localStorage = {
+      get length() {
+        return values.size;
+      },
+      key(index) {
+        return [...values.keys()][index] ?? null;
+      },
+      getItem(key) {
+        return values.has(key) ? values.get(key) : null;
+      },
+      setItem(key, value) {
+        const next = String(value);
+        values.set(key, next);
+        for (const other of tabs) {
+          if (other === tab ||
+              (other.suspended &&
+               key ===
+                 'spellbook.auth.session.sign-out-generation.v1')) {
+            continue;
+          }
+          other.listeners.get('storage')?.({ key, newValue: next });
+        }
+      },
+      removeItem(key) {
+        values.delete(key);
+        for (const other of tabs) {
+          if (other !== tab)
+            other.listeners.get('storage')?.({ key, newValue: null });
+        }
+      }
+    };
+    vm.runInContext(script, vm.createContext({
+      window,
+      document: { cookie: '' },
+      localStorage,
+      console,
+      Date,
+      Math,
+      setTimeout(callback) {
+        timers.push(callback);
+        return timers.length;
+      },
+      clearTimeout(timer) {
+        timers[timer - 1] = null;
+      }
+    }));
+    tab.api = window.spellbookAuthSession;
+    tabs.push(tab);
+    return tab;
+  }
+
+  const publisher = createTab();
+  const suspended = createTab();
+  let publisherCleanups = 0;
+  let suspendedCleanups = 0;
+  publisher.api.subscribe({
+    invokeMethodAsync: async () => { publisherCleanups += 1; }
+  });
+  suspended.api.subscribe({
+    invokeMethodAsync: async () => { suspendedCleanups += 1; }
+  });
+
+  suspended.suspended = true;
+  suspended.listeners.get('pagehide')({ persisted: true });
+  assert.ok([...values.keys()].some(key =>
+    key.startsWith('spellbook.auth.session.suspended.v1.')));
+
+  const firstPublication = publisher.api.publishSignOut();
+  await new Promise(resolve => setImmediate(resolve));
+  publisher.timers.at(-1)?.();
+  await assert.rejects(
+    firstPublication,
+    /did not acknowledge sign-out cleanup/i);
+  assert.equal(suspendedCleanups, 0);
+
+  suspended.suspended = false;
+  assert.equal(
+    await suspended.listeners.get('pageshow')({ persisted: true }),
+    true);
+  assert.equal(suspendedCleanups, 1);
+  assert.equal(
+    [...values.keys()].some(key =>
+      key.startsWith('spellbook.auth.session.suspended.v1.')),
+    false);
+
+  const resumedPublication = publisher.api.publishSignOut();
+  await new Promise(resolve => setImmediate(resolve));
+  publisher.timers.at(-1)?.();
+  await resumedPublication;
+  assert.equal(suspendedCleanups, 2);
+  assert.equal(publisherCleanups, 0);
+});
+
 test('cross-tab sign-out keeps a resumed page non-public until its durable generation is reconciled', async () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const values = new Map();

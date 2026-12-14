@@ -8,6 +8,9 @@
   const storageProbeKey = 'spellbook.auth.session.persistence-probe.v1';
   const cookieProbeName = 'spellbook-auth-persistence-probe';
   const presenceKeyPrefix = 'spellbook.auth.session.presence.v1.';
+  const suspendedKeyPrefix = 'spellbook.auth.session.suspended.v1.';
+  const suspendedCookiePrefix =
+    'spellbook-auth-session-suspended-v1-';
   const cleanupAckKeyPrefix = 'spellbook.auth.session.cleanup-ack.v1.';
   const cleanupAckKey = `${cleanupAckKeyPrefix}current`;
   const peerHeartbeatMilliseconds = 500;
@@ -19,6 +22,7 @@
   const signOutHandlers = [];
   const locallyPublishedMarkers = new Set();
   const peers = new Map();
+  const suspendedPeers = new Set();
   let channel = null;
   let pendingCleanup = null;
   let heartbeatTimer = null;
@@ -281,9 +285,58 @@
     }
   }
 
+  function persistPeerSuspension(peerId) {
+    let storageStored = false;
+    try {
+      localStorage.setItem(suspendedKeyPrefix + peerId, '1');
+      storageStored =
+        localStorage.getItem(suspendedKeyPrefix + peerId) === '1';
+    } catch {
+    }
+    if (typeof document !== 'undefined') try {
+      const secure = typeof location !== 'undefined' &&
+        location.protocol === 'https:' ? '; Secure' : '';
+      document.cookie =
+        `${suspendedCookiePrefix}${peerId}=1; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
+    } catch {
+    }
+    return storageStored || readCookie(
+      `${suspendedCookiePrefix}${peerId}`) === '1';
+  }
+
+  function markPeerSuspended(peerId) {
+    if (!peerId || peerId === tabId) return;
+    suspendedPeers.add(peerId);
+    if (pendingCleanup) {
+      pendingCleanup.peers.add(peerId);
+      publishSignOutMarker(pendingCleanup.marker);
+    }
+  }
+
+  function confirmPeerSuspendedCleanup(peerId) {
+    if (!peerId) return;
+    suspendedPeers.delete(peerId);
+    try {
+      localStorage.removeItem(suspendedKeyPrefix + peerId);
+    } catch {
+    }
+    if (typeof document !== 'undefined') try {
+      document.cookie =
+        `${suspendedCookiePrefix}${peerId}=; Path=/; Max-Age=0; SameSite=Lax`;
+    } catch {
+    }
+  }
+
   function suspendPresence() {
     presenceSuspended = true;
     presenceRevision += 1;
+    persistPeerSuspension(tabId);
+    if (channel !== null) {
+      try {
+        channel.postMessage({ type: 'suspend', tabId });
+      } catch {
+      }
+    }
     leavePresence();
   }
 
@@ -301,18 +354,33 @@
     try {
       for (let index = 0; index < localStorage.length; index += 1) {
         const key = localStorage.key(index);
-        if (!key?.startsWith(presenceKeyPrefix)) continue;
-        const peerId = key.slice(presenceKeyPrefix.length);
-        const seenAt = Number(localStorage.getItem(key) || '0');
-        if (seenAt > 0 &&
-            seenAt <= now &&
-            now - seenAt <= peerExpiryMilliseconds) {
-          markPeer(peerId, seenAt);
-        } else {
-          peers.delete(peerId);
-          localStorage.removeItem(key);
-          index -= 1;
+        if (key?.startsWith(presenceKeyPrefix)) {
+          const peerId = key.slice(presenceKeyPrefix.length);
+          const seenAt = Number(localStorage.getItem(key) || '0');
+          if (seenAt > 0 &&
+              seenAt <= now &&
+              now - seenAt <= peerExpiryMilliseconds) {
+            markPeer(peerId, seenAt);
+          } else {
+            peers.delete(peerId);
+            localStorage.removeItem(key);
+            index -= 1;
+          }
+        } else if (key?.startsWith(suspendedKeyPrefix)) {
+          markPeerSuspended(key.slice(suspendedKeyPrefix.length));
         }
+      }
+    } catch {
+    }
+    if (typeof document !== 'undefined') try {
+      for (const value of (document.cookie || '')
+        .split(';')
+        .map(cookie => cookie.trim())) {
+        if (!value.startsWith(`${suspendedCookiePrefix}`)) continue;
+        const peerId = value
+          .slice(suspendedCookiePrefix.length)
+          .split('=', 1)[0];
+        markPeerSuspended(peerId);
       }
     } catch {
     }
@@ -340,15 +408,20 @@
   }
 
   function handleCleanupAck(message) {
-    if (!pendingCleanup ||
-        message.marker !== pendingCleanup.marker ||
+    if (!message ||
+        typeof message.marker !== 'string' ||
         !message.tabId ||
         message.tabId === tabId) return;
-    pendingCleanup.peers.add(String(message.tabId));
+    const peerId = String(message.tabId);
+    if (message.succeeded === true &&
+        message.marker === readMarker())
+      confirmPeerSuspendedCleanup(peerId);
+    if (!pendingCleanup || message.marker !== pendingCleanup.marker) return;
+    pendingCleanup.peers.add(peerId);
     pendingCleanup.results.set(
-      String(message.tabId),
+      peerId,
       message.succeeded === true);
-    if (pendingCleanup.results.get(String(message.tabId)) === false) {
+    if (pendingCleanup.results.get(peerId) === false) {
       pendingCleanup.reject(
         new Error('A browser tab could not complete sign-out cleanup.'));
       return;
@@ -392,7 +465,10 @@
 
   function beginCleanupWait(marker) {
     refreshPeerMembership();
-    const expectedPeers = new Set(peers.keys());
+    const expectedPeers = new Set([
+      ...peers.keys(),
+      ...suspendedPeers
+    ]);
     let resolvePromise;
     let rejectPromise;
     let timeout;
@@ -430,7 +506,7 @@
       if (pendingCleanup !== cleanup) return;
       refreshPeerMembership();
       for (const peerId of cleanup.peers) {
-        if (!peers.has(peerId))
+        if (!peers.has(peerId) && !suspendedPeers.has(peerId))
           cleanup.peers.delete(peerId);
       }
       cleanup.discoveryComplete = true;
@@ -476,6 +552,11 @@
             }
             if (event.data?.type === 'leave') {
               peers.delete(String(event.data.tabId || ''));
+              return;
+            }
+            if (event.data?.type === 'suspend') {
+              peers.delete(String(event.data.tabId || ''));
+              markPeerSuspended(String(event.data.tabId || ''));
               return;
             }
             if (event.data?.type === 'sign-out-ack') {
@@ -530,6 +611,16 @@
       removeLegacyCleanupAcknowledgements();
       if (!storageListenerInstalled) {
         window.addEventListener('storage', event => {
+          if (event.key?.startsWith(suspendedKeyPrefix)) {
+            const peerId = event.key.slice(suspendedKeyPrefix.length);
+            if (!peerId || peerId === tabId) return;
+            if (event.newValue === null) {
+              suspendedPeers.delete(peerId);
+            } else {
+              markPeerSuspended(peerId);
+            }
+            return;
+          }
           if (event.key?.startsWith(presenceKeyPrefix)) {
             const peerId = event.key.slice(presenceKeyPrefix.length);
             if (!peerId || peerId === tabId) return;
@@ -581,6 +672,7 @@
               reconciled.some(result => result === false)) {
             return false;
           }
+          confirmPeerSuspendedCleanup(tabId);
           presenceSuspended = false;
           publishPresence(true);
           return true;

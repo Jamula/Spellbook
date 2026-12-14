@@ -150,13 +150,19 @@
                             forceLoad: true);
                         return;
                     }
-                    signInError = "The previous sign-out was interrupted after its tokens left this page. Close this tab and reopen Spellbook to recover safely.";
+                    signInError = "The previous sign-out was interrupted before refresh-token revocation could be confirmed. Sign-in remains blocked to protect the account.";
+                    return;
+                }
+
+                var pendingLogout = Boundary.PendingProviderLogout
+                    ?? throw new InvalidOperationException("Pending provider logout disappeared.");
+                if (pendingLogout.IsRemote)
+                {
+                    signInError = "Another browser tab is still completing the sign-out. Keep this page open and retry after that tab finishes.";
                     return;
                 }
 
                 var notifySignedOut = pendingOnSignedOut;
-                var pendingLogout = Boundary.PendingProviderLogout
-                    ?? throw new InvalidOperationException("Pending provider logout disappeared.");
                 if (notifySignedOut &&
                     !await Boundary.ClearPendingProviderLogoutAsync())
                 {
@@ -206,9 +212,9 @@
             }
             if (cleanupResult == SignOutCleanupResult.RecoveryRequired)
             {
-                signInError = "A previous sign-out was interrupted. Complete provider logout, then close this tab and reopen Spellbook.";
+                signInError = "A previous sign-out was interrupted before refresh-token revocation could be confirmed. Sign-in remains blocked to protect the account.";
                 Boundary.DeferProviderLogout(
-                    Boundary.BuildLogoutUri(),
+                    null,
                     "/settings");
                 return;
             }
@@ -278,11 +284,12 @@
             }
             if (cleanupResult == SignOutCleanupResult.RecoveryRequired)
             {
-                Boundary.DeferProviderLogout(logoutUri, returnPath);
-                signInError = "The previous sign-out was interrupted. Complete provider logout, then close this tab and reopen Spellbook.";
+                Boundary.DeferProviderLogout(null, returnPath);
+                signInError = "The sign-out was interrupted before refresh-token revocation could be confirmed. Sign-in remains blocked to protect the account.";
                 await InvokeAsync(StateHasChanged);
                 return;
             }
+
             if (OnSignedOut.HasDelegate)
             {
                 if (!await Boundary.ClearPendingProviderLogoutAsync())

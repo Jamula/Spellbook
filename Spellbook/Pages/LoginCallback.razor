@@ -81,6 +81,11 @@ else
             var pendingLogout = boundary.PendingProviderLogout
                 ?? throw new InvalidOperationException(
                     "Pending provider logout disappeared.");
+            if (pendingLogout.IsRemote)
+            {
+                errorMessage = "Another browser tab is still completing the sign-out. Keep this page open and reload after that tab finishes.";
+                return;
+            }
             if (cleanupResult == SignOutCleanupResult.RecoveryRequired &&
                 pendingLogout.LogoutUri is null)
             {
@@ -111,15 +116,7 @@ else
             }
             if (cleanupResult == SignOutCleanupResult.RecoveryRequired)
             {
-                var recoveryUri = boundary.BuildLogoutUri();
-                boundary.DeferProviderLogout(recoveryUri, "/settings");
-                if (recoveryUri is not null)
-                {
-                    Navigation.NavigateTo(
-                        recoveryUri.AbsoluteUri,
-                        forceLoad: true);
-                    return;
-                }
+                boundary.DeferProviderLogout(null, "/settings");
                 errorMessage = "The previous sign-out could not recover its token revocation safely. Close this tab and reopen Spellbook.";
                 return;
             }
