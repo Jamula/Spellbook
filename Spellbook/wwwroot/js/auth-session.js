@@ -61,10 +61,19 @@
     }
   }
 
+  function getLocalStorage() {
+    try {
+      return globalThis.localStorage ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   function readDurableMarkers() {
     let storageMarker = '';
     try {
-      storageMarker = localStorage.getItem(generationKey) || '';
+      storageMarker =
+        getLocalStorage()?.getItem(generationKey) || '';
     } catch {
     }
     const cookieMarker = readCookieMarker();
@@ -188,7 +197,7 @@
 
   function getSharedTakeoverClaims() {
     return [
-      getTakeoverClaim(localStorage, takeoverClaimKey),
+      getTakeoverClaim(getLocalStorage(), takeoverClaimKey),
       getCookieTakeoverClaim()
     ].filter(Boolean);
   }
@@ -205,7 +214,7 @@
 
   function persistSharedTakeoverClaim(claim) {
     const storageStored = persistTakeoverClaim(
-      localStorage,
+      getLocalStorage(),
       takeoverClaimKey,
       claim);
     const cookieStored = persistCookieTakeoverClaim(claim);
@@ -239,7 +248,7 @@
       localProviderLogoutClaim
     ].filter(Boolean).map(claim => claim.TabId));
     try {
-      localStorage.removeItem(takeoverClaimKey);
+      getLocalStorage()?.removeItem(takeoverClaimKey);
     } catch {
     }
     try {
@@ -259,8 +268,9 @@
   function persistMarker(marker) {
     let storageStored = false;
     try {
-      localStorage.setItem(generationKey, marker);
-      storageStored = localStorage.getItem(generationKey) === marker;
+      const storage = getLocalStorage();
+      storage?.setItem(generationKey, marker);
+      storageStored = storage?.getItem(generationKey) === marker;
     } catch {
     }
     if (typeof document !== 'undefined') try {
@@ -290,7 +300,7 @@
   function readLogoutIntentGenerations() {
     const generations = [];
     try {
-      const value = localStorage.getItem(logoutIntentKey);
+      const value = getLocalStorage()?.getItem(logoutIntentKey);
       if (value)
         generations.push(value);
     } catch {
@@ -305,8 +315,9 @@
   function setLogoutIntent(marker) {
     let storageStored = false;
     try {
-      localStorage.setItem(logoutIntentKey, marker);
-      storageStored = localStorage.getItem(logoutIntentKey) === marker;
+      const storage = getLocalStorage();
+      storage?.setItem(logoutIntentKey, marker);
+      storageStored = storage?.getItem(logoutIntentKey) === marker;
     } catch {
     }
     if (typeof document !== 'undefined') try {
@@ -336,7 +347,7 @@
       return false;
     }
     try {
-      localStorage.removeItem(logoutIntentKey);
+      getLocalStorage()?.removeItem(logoutIntentKey);
     } catch {
     }
     if (typeof document !== 'undefined') try {
@@ -364,9 +375,10 @@
     let storageWorks = false;
     try {
       const probe = createMarker();
-      localStorage.setItem(storageProbeKey, probe);
-      storageWorks = localStorage.getItem(storageProbeKey) === probe;
-      localStorage.removeItem(storageProbeKey);
+      const storage = getLocalStorage();
+      storage?.setItem(storageProbeKey, probe);
+      storageWorks = storage?.getItem(storageProbeKey) === probe;
+      storage?.removeItem(storageProbeKey);
     } catch {
     }
 
@@ -401,7 +413,9 @@
   function publishPresence(replyRequested) {
     if (presenceSuspended) return;
     try {
-      localStorage.setItem(presenceKeyPrefix + tabId, String(Date.now()));
+      getLocalStorage()?.setItem(
+        presenceKeyPrefix + tabId,
+        String(Date.now()));
     } catch {
     }
     if (channel !== null) {
@@ -415,7 +429,7 @@
 
   function leavePresence(messageType = 'leave') {
     try {
-      localStorage.removeItem(presenceKeyPrefix + tabId);
+      getLocalStorage()?.removeItem(presenceKeyPrefix + tabId);
     } catch {
     }
     if (channel !== null) {
@@ -430,11 +444,12 @@
     const suspendedValue = String(suspendedAt);
     let storageStored = false;
     try {
-      localStorage.setItem(
+      const storage = getLocalStorage();
+      storage?.setItem(
         suspendedKeyPrefix + peerId,
         suspendedValue);
       storageStored =
-        localStorage.getItem(suspendedKeyPrefix + peerId) ===
+        storage?.getItem(suspendedKeyPrefix + peerId) ===
           suspendedValue;
     } catch {
     }
@@ -460,18 +475,31 @@
     if (!peerId || peerId === tabId) return;
     const timestamp = Number(suspendedAt);
     if (!isPeerSuspensionCurrent(timestamp)) {
+      if (hasLogoutIntent()) {
+        peers.delete(peerId);
+        suspendedPeers.set(peerId, timestamp);
+        if (pendingCleanup) {
+          pendingCleanup.peers.add(peerId);
+          pendingCleanup.suspendedPeers.add(peerId);
+        }
+        return;
+      }
       expirePeerSuspension(peerId, timestamp);
       return;
     }
     peers.delete(peerId);
     suspendedPeers.set(peerId, timestamp);
+    if (pendingCleanup) {
+      pendingCleanup.peers.add(peerId);
+      pendingCleanup.suspendedPeers.add(peerId);
+    }
   }
 
   function confirmPeerSuspendedCleanup(peerId) {
     if (!peerId) return;
     suspendedPeers.delete(peerId);
     try {
-      localStorage.removeItem(suspendedKeyPrefix + peerId);
+      getLocalStorage()?.removeItem(suspendedKeyPrefix + peerId);
     } catch {
     }
     if (typeof document !== 'undefined') try {
@@ -488,7 +516,7 @@
     let storageValue = '';
     try {
       storageValue =
-        localStorage.getItem(suspendedKeyPrefix + peerId) || '';
+        getLocalStorage()?.getItem(suspendedKeyPrefix + peerId) || '';
       if (storageValue !== '' &&
           Number(storageValue) > expected)
         return false;
@@ -505,7 +533,7 @@
       suspendedPeers.delete(peerId);
     if (storageValue !== '' &&
         Number(storageValue) <= expected) try {
-      localStorage.removeItem(suspendedKeyPrefix + peerId);
+      getLocalStorage()?.removeItem(suspendedKeyPrefix + peerId);
     } catch {
     }
     if (cookieValue !== '' &&
@@ -524,11 +552,12 @@
     const navigatedValue = String(navigatedAt);
     let storageStored = false;
     try {
-      localStorage.setItem(
+      const storage = getLocalStorage();
+      storage?.setItem(
         providerLogoutNavigationKeyPrefix + peerId,
         navigatedValue);
       storageStored =
-        localStorage.getItem(
+        storage?.getItem(
           providerLogoutNavigationKeyPrefix + peerId) === navigatedValue;
     } catch {
     }
@@ -570,7 +599,7 @@
     if (!peerId) return;
     providerLogoutNavigations.delete(peerId);
     try {
-      localStorage.removeItem(
+      getLocalStorage()?.removeItem(
         providerLogoutNavigationKeyPrefix + peerId);
     } catch {
     }
@@ -588,7 +617,7 @@
     let storageValue = '';
     try {
       storageValue =
-        localStorage.getItem(
+        getLocalStorage()?.getItem(
           providerLogoutNavigationKeyPrefix + peerId) || '';
       if (storageValue !== '' &&
           Number(storageValue) > expected)
@@ -606,7 +635,7 @@
       providerLogoutNavigations.delete(peerId);
     if (storageValue !== '' &&
         Number(storageValue) <= expected) try {
-      localStorage.removeItem(
+      getLocalStorage()?.removeItem(
         providerLogoutNavigationKeyPrefix + peerId);
     } catch {
     }
@@ -664,24 +693,27 @@
     const suspensions = new Map();
     const navigations = new Map();
     try {
-      for (let index = 0; index < localStorage.length; index += 1) {
-        const key = localStorage.key(index);
+      const storage = getLocalStorage();
+      for (let index = 0;
+          index < (storage?.length ?? 0);
+          index += 1) {
+        const key = storage?.key(index);
         if (key?.startsWith(presenceKeyPrefix)) {
           const peerId = key.slice(presenceKeyPrefix.length);
-          const seenAt = Number(localStorage.getItem(key) || '0');
+          const seenAt = Number(storage?.getItem(key) || '0');
           if (seenAt > 0 &&
               seenAt <= now &&
               now - seenAt <= peerExpiryMilliseconds) {
             markPeer(peerId, seenAt);
           } else {
             peers.delete(peerId);
-            localStorage.removeItem(key);
+            storage?.removeItem(key);
             index -= 1;
           }
         } else if (key?.startsWith(suspendedKeyPrefix)) {
           const peerId = key.slice(suspendedKeyPrefix.length);
           const suspendedAt =
-            Number(localStorage.getItem(key) || '0');
+            Number(storage?.getItem(key) || '0');
           suspensions.set(
             peerId,
             Math.max(suspensions.get(peerId) || 0, suspendedAt));
@@ -689,7 +721,7 @@
           const peerId = key.slice(
             providerLogoutNavigationKeyPrefix.length);
           const navigatedAt =
-            Number(localStorage.getItem(key) || '0');
+            Number(storage?.getItem(key) || '0');
           navigations.set(
             peerId,
             Math.max(navigations.get(peerId) || 0, navigatedAt));
@@ -809,7 +841,7 @@
       }
     }
     try {
-      localStorage.setItem(
+      getLocalStorage()?.setItem(
         cleanupAckKey,
         JSON.stringify(acknowledgement));
     } catch {
@@ -818,11 +850,14 @@
 
   function removeLegacyCleanupAcknowledgements() {
     try {
-      for (let index = 0; index < localStorage.length; index += 1) {
-        const key = localStorage.key(index);
+      const storage = getLocalStorage();
+      for (let index = 0;
+          index < (storage?.length ?? 0);
+          index += 1) {
+        const key = storage?.key(index);
         if (!key?.startsWith(cleanupAckKeyPrefix) ||
             key === cleanupAckKey) continue;
-        localStorage.removeItem(key);
+        storage?.removeItem(key);
         index -= 1;
       }
     } catch {
@@ -831,7 +866,11 @@
 
   function beginCleanupWait(marker) {
     refreshPeerMembership();
-    const expectedPeers = new Set(peers.keys());
+    const expectedPeers = new Set([
+      ...peers.keys(),
+      ...suspendedPeers.keys()
+    ]);
+    const suspendedExpectedPeers = new Set(suspendedPeers.keys());
     let resolvePromise;
     let rejectPromise;
     let timeout;
@@ -842,6 +881,7 @@
     const cleanup = {
       marker,
       peers: expectedPeers,
+      suspendedPeers: suspendedExpectedPeers,
       results: new Map(),
       resolveWhenReady() {
         if (this.discoveryComplete &&
@@ -869,7 +909,9 @@
       if (pendingCleanup !== cleanup) return;
       refreshPeerMembership();
       for (const peerId of cleanup.peers) {
-        if (!peers.has(peerId))
+        if (!peers.has(peerId) &&
+            !suspendedPeers.has(peerId) &&
+            !cleanup.suspendedPeers.has(peerId))
           cleanup.peers.delete(peerId);
       }
       cleanup.discoveryComplete = true;
@@ -1025,7 +1067,7 @@
             } catch {
             }
             try {
-              localStorage.removeItem(event.key);
+              getLocalStorage()?.removeItem(event.key);
             } catch {
             }
             return;
@@ -1148,7 +1190,7 @@
             expectedSignOutGeneration !== selectMarker(durableMarkers) ||
             generations.length === 0 ||
             generations.some(
-              generation => generation !== expectedSignOutGeneration)) {
+              generation => !durableMarkers.includes(generation))) {
           return false;
         }
 
@@ -1166,7 +1208,8 @@
             expectedSignOutGeneration &&
           localClaim.SignOutGeneration ===
             expectedSignOutGeneration &&
-          sharedClaim.TabId === localClaim.TabId;
+          sharedClaim.TabId === tabId &&
+          localClaim.TabId === tabId;
         const isOwnedByLivePeer =
           sharedClaim &&
           sharedClaim.SignOutGeneration ===

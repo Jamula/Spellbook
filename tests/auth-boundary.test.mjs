@@ -1054,6 +1054,88 @@ test('cross-tab auth falls back to localStorage when browser cookies throw', asy
   assert.equal(window.spellbookAuthSession.hasPendingProviderLogout(), false);
 });
 
+test('cross-tab auth uses cookies when accessing localStorage itself throws', async () => {
+  const script = readFileSync(new URL(
+    '../Spellbook/wwwroot/js/auth-session.js',
+    import.meta.url), 'utf8');
+  const cookieJar = new Map();
+  const channels = [];
+  const window = {
+    addEventListener() {
+    }
+  };
+  const document = {};
+  Object.defineProperty(document, 'cookie', {
+    get() {
+      return [...cookieJar]
+        .map(([name, value]) => `${name}=${value}`)
+        .join('; ');
+    },
+    set(value) {
+      const [pair] = value.split(';', 1);
+      const [name, next] = pair.split('=');
+      if (value.toLowerCase().includes('max-age=0'))
+        cookieJar.delete(name);
+      else
+        cookieJar.set(name, next);
+    }
+  });
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      channels.push(this);
+    }
+    postMessage(data) {
+      for (const channel of channels) {
+        if (channel !== this &&
+            channel.name === this.name)
+          channel.onmessage?.({ data });
+      }
+    }
+    close() {
+    }
+  }
+  const sessionValues = new Map();
+  const context = vm.createContext({
+    window,
+    document,
+    sessionStorage: {
+      getItem: key => sessionValues.get(key) ?? null,
+      setItem: (key, value) => sessionValues.set(key, String(value)),
+      removeItem: key => sessionValues.delete(key)
+    },
+    location: { protocol: 'https:' },
+    navigator: { locks: { request: (_name, action) => action() } },
+    BroadcastChannel: FakeBroadcastChannel,
+    console,
+    Date,
+    Math,
+    setTimeout,
+    clearTimeout
+  });
+  Object.defineProperty(context, 'localStorage', {
+    configurable: true,
+    get() {
+      throw new DOMException(
+        'localStorage access denied',
+        'SecurityError');
+    }
+  });
+  vm.runInContext(script, context);
+
+  window.spellbookAuthSession.subscribe({
+    invokeMethodAsync: async () => {}
+  });
+  const marker = await window.spellbookAuthSession.publishSignOut();
+  assert.equal(window.spellbookAuthSession.getSignOutGeneration(), marker);
+  assert.equal(
+    await window.spellbookAuthSession.claimPendingProviderLogout(marker),
+    true);
+  assert.ok(cookieJar.has('spellbook-auth-signout-generation'));
+  assert.ok(cookieJar.has(
+    'spellbook-auth-provider-logout-takeover-claim'));
+});
+
 test('interleaved storage and BroadcastChannel sign-outs are handled once per marker', () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   let storageListener;
@@ -1564,7 +1646,18 @@ test('cross-tab sign-out excludes suspended documents and reconciles them after 
   const firstPublication = publisher.api.publishSignOut();
   await new Promise(resolve => setImmediate(resolve));
   publisher.timers.at(-1)?.();
-  await firstPublication;
+  await assert.rejects(
+    firstPublication,
+    /did not acknowledge sign-out cleanup/i);
+  assert.equal(publisher.api.hasPendingProviderLogout(), true);
+  assert.equal(suspendedCleanups, 0);
+
+  const retryWhileSuspended = publisher.api.publishSignOut();
+  await new Promise(resolve => setImmediate(resolve));
+  publisher.timers.at(-1)?.();
+  await assert.rejects(
+    retryWhileSuspended,
+    /did not acknowledge sign-out cleanup/i);
   assert.equal(suspendedCleanups, 0);
 
   suspended.suspended = false;
@@ -2116,6 +2209,96 @@ test('provider logout takeover claim survives reload and is exclusive', async ()
       .claimPendingProviderLogout('old-marker'),
     false,
     'an inherited session claim must not override a live owner document');
+
+  values.delete(`spellbook.auth.session.presence.v1.${claim.TabId}`);
+  values.set(
+    `spellbook.auth.session.provider-logout-navigation.v1.${claim.TabId}`,
+    String(Date.now()));
+  assert.equal(
+    await duplicatedContext.window.spellbookAuthSession
+      .claimPendingProviderLogout('old-marker'),
+    false,
+    'an inherited session claim must not bypass publisher navigation');
+});
+
+test('provider logout accepts split durable intents and rejects unknown generations', async () => {
+  const script = readFileSync(new URL(
+    '../Spellbook/wwwroot/js/auth-session.js',
+    import.meta.url), 'utf8');
+  const timestamp = Date.now();
+  const olderMarker = `${(timestamp - 1000).toString(36)}-older`;
+  const canonicalMarker = `${timestamp.toString(36)}-canonical`;
+  const values = new Map([
+    [
+      'spellbook.auth.session.sign-out-generation.v1',
+      olderMarker
+    ],
+    [
+      'spellbook.auth.session.provider-logout-pending.v1',
+      olderMarker
+    ]
+  ]);
+  const cookieJar = new Map([
+    [
+      'spellbook-auth-signout-generation',
+      canonicalMarker
+    ]
+  ]);
+  const sessionValues = new Map();
+  const window = { addEventListener() {} };
+  const document = {};
+  Object.defineProperty(document, 'cookie', {
+    get() {
+      return [...cookieJar]
+        .map(([name, value]) => `${name}=${value}`)
+        .join('; ');
+    },
+    set(value) {
+      const [pair] = value.split(';', 1);
+      const [name, next] = pair.split('=');
+      if (value.toLowerCase().includes('max-age=0'))
+        cookieJar.delete(name);
+      else
+        cookieJar.set(name, next);
+    }
+  });
+  const localStorage = {
+    get length() {
+      return values.size;
+    },
+    key: index => [...values.keys()][index] ?? null,
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: key => values.delete(key)
+  };
+  const context = vm.createContext({
+    window,
+    document,
+    localStorage,
+    sessionStorage: {
+      getItem: key => sessionValues.get(key) ?? null,
+      setItem: (key, value) => sessionValues.set(key, String(value)),
+      removeItem: key => sessionValues.delete(key)
+    },
+    navigator: { locks: { request: (_name, action) => action() } },
+    console,
+    Date,
+    Math
+  });
+  vm.runInContext(script, context);
+
+  assert.equal(
+    await window.spellbookAuthSession.claimPendingProviderLogout(
+      canonicalMarker),
+    true);
+
+  cookieJar.set(
+    'spellbook-auth-provider-logout-pending',
+    'unknown-marker');
+  assert.equal(
+    await window.spellbookAuthSession.claimPendingProviderLogout(
+      canonicalMarker),
+    false);
 });
 
 test('provider logout takeover preserves publisher navigation separately from suspension expiry', async () => {

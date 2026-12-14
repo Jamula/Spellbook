@@ -2624,6 +2624,57 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public async Task CompletedPublicationDoesNotClearNewerDeferredLogout()
+    {
+        var signal = new ControllableAccountSessionSignal
+        {
+            LocalPublication = new ProviderLogoutPublicationState(
+                "older-completed-marker",
+                Completed: true),
+            ProviderLogoutRecoveryMarker = "newer-recovery-marker"
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        boundary.DeferProviderLogout(null, "/settings");
+
+        TestChecks.IsTrue(await boundary.RestorePendingProviderLogoutAsync());
+
+        Assert.IsNotNull(boundary.PendingProviderLogout);
+        TestChecks.IsFalse(boundary.PendingProviderLogout.IsRemote);
+        TestChecks.IsNull(boundary.PendingProviderLogout.SignOutGeneration);
+        TestChecks.AreEqual(
+            "newer-recovery-marker",
+            signal.ProviderLogoutRecoveryMarker);
+    }
+
+    [TestMethod]
+    public async Task NewDeferredLogoutCannotReusePreviousSuccessfulPublication()
+    {
+        var signal = new ControllableAccountSessionSignal();
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        boundary.DeferProviderLogout(null, "/settings");
+
+        TestChecks.IsTrue(await boundary.RetryCrossTabSignOutAsync());
+        TestChecks.AreEqual(1, signal.PublishCount);
+        Assert.IsNotNull(boundary.PendingProviderLogout?.LogoutUri);
+
+        boundary.DeferProviderLogout(null, "/settings");
+        TestChecks.IsTrue(await boundary.RetryCrossTabSignOutAsync());
+
+        TestChecks.AreEqual(2, signal.PublishCount);
+        Assert.IsNotNull(boundary.PendingProviderLogout);
+        TestChecks.AreEqual(
+            "published-marker-2",
+            boundary.PendingProviderLogout.SignOutGeneration);
+        Assert.IsNotNull(boundary.PendingProviderLogout.LogoutUri);
+    }
+
+    [TestMethod]
     public async Task ClearPendingProviderLogoutDoesNotClearNewerGeneration()
     {
         var signal = new ControllableAccountSessionSignal

@@ -320,7 +320,14 @@ public sealed class AccountSessionBoundary
                 !hasIncompleteLocalPublication &&
                 !hasPendingCleanup)
             {
-                if (hasCompletedLocalPublication ||
+                var completedPublicationBelongsToPendingRequest =
+                    hasCompletedLocalPublication &&
+                    (pendingProviderLogout is null ||
+                     string.Equals(
+                         pendingProviderLogout.SignOutGeneration,
+                         localPublication!.SignOutGeneration,
+                         StringComparison.Ordinal));
+                if (completedPublicationBelongsToPendingRequest ||
                     pendingProviderLogout is
                     {
                         IsRemote: true
@@ -1032,16 +1039,20 @@ public sealed class AccountSessionBoundary
                 };
                 return true;
             }
-            if (pending.LogoutUri is null &&
-                pending.SignOutGeneration is null)
-                return true;
-
             var currentGeneration =
                 await signal.GetSignOutMarkerAsync();
-            var published = string.Equals(
+            var canReuseSuccessfulPublication =
+                pending.SignOutGeneration is not null &&
+                string.Equals(
+                    pending.SignOutGeneration,
+                    currentGeneration,
+                    StringComparison.Ordinal) &&
+                string.Equals(
                     lastSuccessfulCrossTabPublishGeneration,
                     currentGeneration,
-                    StringComparison.Ordinal) ||
+                    StringComparison.Ordinal);
+            var published =
+                canReuseSuccessfulPublication ||
                 await PublishCrossTabSignOutAsync();
             if (!published)
                 return false;
