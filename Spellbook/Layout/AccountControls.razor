@@ -154,8 +154,14 @@
                     return;
                 }
 
-                var pendingLogout = Boundary.PendingProviderLogout
-                    ?? throw new InvalidOperationException("Pending provider logout disappeared.");
+                var pendingLogout = Boundary.PendingProviderLogout;
+                if (pendingLogout is null)
+                {
+                    pendingOnSignedOut = false;
+                    signInError = null;
+                    await InvokeAsync(StateHasChanged);
+                    return;
+                }
                 if (pendingLogout.IsRemote)
                 {
                     signInError = "Another browser tab is still completing the sign-out. Keep this page open and retry after that tab finishes.";

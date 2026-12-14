@@ -9,6 +9,8 @@
     'spellbook.auth.session.provider-logout-takeover-claim.v1';
   const localTakeoverClaimKey =
     'spellbook.auth.session.local-provider-logout-takeover-claim.v1';
+  const takeoverClaimCookieName =
+    'spellbook-auth-provider-logout-takeover-claim';
   const storageProbeKey = 'spellbook.auth.session.persistence-probe.v1';
   const cookieProbeName = 'spellbook-auth-persistence-probe';
   const presenceKeyPrefix = 'spellbook.auth.session.presence.v1.';
@@ -35,6 +37,7 @@
   let resumeListenerInstalled = false;
   let pagehideListenerInstalled = false;
   let presenceSuspended = false;
+  let localProviderLogoutClaim = null;
   let providerLogoutPublicationInProgress = false;
   let presenceRevision = 0;
   let reconciledMarker = '';
@@ -124,11 +127,28 @@
   function getTakeoverClaim(storage, key) {
     try {
       const claim = JSON.parse(storage?.getItem(key) || 'null');
-      return claim &&
-          typeof claim.SignOutGeneration === 'string' &&
-          typeof claim.TabId === 'string'
+      return isTakeoverClaim(claim)
         ? claim
         : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function isTakeoverClaim(claim) {
+    return claim &&
+      typeof claim.SignOutGeneration === 'string' &&
+      typeof claim.TabId === 'string' &&
+      (claim.ClaimedAt === undefined ||
+        Number.isFinite(claim.ClaimedAt));
+  }
+
+  function getCookieTakeoverClaim() {
+    try {
+      const serialized = readCookie(takeoverClaimCookieName);
+      const claim = JSON.parse(
+        serialized ? decodeURIComponent(serialized) : 'null');
+      return isTakeoverClaim(claim) ? claim : null;
     } catch {
       return null;
     }
@@ -144,20 +164,57 @@
     }
   }
 
+  function persistCookieTakeoverClaim(claim) {
+    if (typeof document === 'undefined') return false;
+    try {
+      const serialized = JSON.stringify(claim);
+      const secure = typeof location !== 'undefined' &&
+        location.protocol === 'https:' ? '; Secure' : '';
+      document.cookie =
+        `${takeoverClaimCookieName}=${encodeURIComponent(serialized)}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
+      const persisted = readCookie(takeoverClaimCookieName);
+      return persisted &&
+        decodeURIComponent(persisted) === serialized;
+    } catch {
+      return false;
+    }
+  }
+
+  function getSharedTakeoverClaims() {
+    return [
+      getTakeoverClaim(localStorage, takeoverClaimKey),
+      getCookieTakeoverClaim()
+    ].filter(Boolean);
+  }
+
+  function selectTakeoverClaim(claims) {
+    return claims.reduce((selected, claim) => {
+      if (selected === null ||
+          (claim.ClaimedAt ?? 0) > (selected.ClaimedAt ?? 0)) {
+        return claim;
+      }
+      return selected;
+    }, null);
+  }
+
+  function persistSharedTakeoverClaim(claim) {
+    const storageStored = persistTakeoverClaim(
+      localStorage,
+      takeoverClaimKey,
+      claim);
+    const cookieStored = persistCookieTakeoverClaim(claim);
+    return storageStored || cookieStored;
+  }
+
   function persistLocalProviderLogoutClaim(marker) {
     const claim = {
       SignOutGeneration: marker,
-      TabId: tabId
+      TabId: tabId,
+      ClaimedAt: Date.now()
     };
-    try {
-      persistTakeoverClaim(
-        localStorage,
-        takeoverClaimKey,
-        claim);
-    } catch {
-    }
+    const sharedStored = persistSharedTakeoverClaim(claim);
     if (typeof globalThis.sessionStorage === 'undefined')
-      return;
+      return sharedStored;
     try {
       persistTakeoverClaim(
         globalThis.sessionStorage,
@@ -165,6 +222,8 @@
         claim);
     } catch {
     }
+    localProviderLogoutClaim = claim;
+    return sharedStored;
   }
 
   function clearTakeoverClaim() {
@@ -174,6 +233,12 @@
     }
     try {
       globalThis.sessionStorage?.removeItem(localTakeoverClaimKey);
+    } catch {
+    }
+    localProviderLogoutClaim = null;
+    if (typeof document !== 'undefined') try {
+      document.cookie =
+        `${takeoverClaimCookieName}=; Path=/; Max-Age=0; SameSite=Lax`;
     } catch {
     }
   }
@@ -348,26 +413,27 @@
     }
   }
 
-  function persistPeerSuspension(peerId) {
-    const suspendedAt = String(Date.now());
+  function persistPeerSuspension(peerId, suspendedAt = Date.now()) {
+    const suspendedValue = String(suspendedAt);
     let storageStored = false;
     try {
       localStorage.setItem(
         suspendedKeyPrefix + peerId,
-        suspendedAt);
+        suspendedValue);
       storageStored =
-        localStorage.getItem(suspendedKeyPrefix + peerId) === suspendedAt;
+        localStorage.getItem(suspendedKeyPrefix + peerId) ===
+          suspendedValue;
     } catch {
     }
     if (typeof document !== 'undefined') try {
       const secure = typeof location !== 'undefined' &&
         location.protocol === 'https:' ? '; Secure' : '';
       document.cookie =
-        `${suspendedCookiePrefix}${peerId}=${suspendedAt}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
+        `${suspendedCookiePrefix}${peerId}=${suspendedValue}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
     } catch {
     }
     return storageStored || readCookie(
-      `${suspendedCookiePrefix}${peerId}`) === suspendedAt;
+      `${suspendedCookiePrefix}${peerId}`) === suspendedValue;
   }
 
   function isPeerSuspensionCurrent(suspendedAt, now = Date.now()) {
@@ -381,7 +447,7 @@
     if (!peerId || peerId === tabId) return;
     const timestamp = Number(suspendedAt);
     if (!isPeerSuspensionCurrent(timestamp)) {
-      confirmPeerSuspendedCleanup(peerId);
+      expirePeerSuspension(peerId, timestamp);
       return;
     }
     peers.delete(peerId);
@@ -400,6 +466,43 @@
         `${suspendedCookiePrefix}${peerId}=; Path=/; Max-Age=0; SameSite=Lax`;
     } catch {
     }
+  }
+
+  function expirePeerSuspension(peerId, suspendedAt) {
+    if (!peerId) return false;
+    const expected = Number(suspendedAt);
+    if (!Number.isFinite(expected)) return false;
+    let storageValue = '';
+    try {
+      storageValue =
+        localStorage.getItem(suspendedKeyPrefix + peerId) || '';
+      if (storageValue !== '' &&
+          Number(storageValue) > expected)
+        return false;
+    } catch {
+    }
+    const cookieValue = readCookie(
+      `${suspendedCookiePrefix}${peerId}`);
+    if (cookieValue !== '' &&
+        Number(cookieValue) > expected)
+      return false;
+
+    if ((suspendedPeers.get(peerId) ?? 0) <= expected ||
+        !suspendedPeers.has(peerId))
+      suspendedPeers.delete(peerId);
+    if (storageValue !== '' &&
+        Number(storageValue) <= expected) try {
+      localStorage.removeItem(suspendedKeyPrefix + peerId);
+    } catch {
+    }
+    if (cookieValue !== '' &&
+        Number(cookieValue) <= expected &&
+        typeof document !== 'undefined') try {
+      document.cookie =
+        `${suspendedCookiePrefix}${peerId}=; Path=/; Max-Age=0; SameSite=Lax`;
+    } catch {
+    }
+    return true;
   }
 
   function suspendPresence() {
@@ -485,7 +588,7 @@
       if (isPeerSuspensionCurrent(suspendedAt, now))
         markPeerSuspended(peerId, suspendedAt);
       else
-        confirmPeerSuspendedCleanup(peerId);
+        expirePeerSuspension(peerId, suspendedAt);
     }
     for (const [peerId, seenAt] of peers) {
       if (seenAt > now ||
@@ -826,7 +929,10 @@
             throw new Error(
               'The local sign-out publication could not be persisted.');
           }
-          persistLocalProviderLogoutClaim(marker);
+          if (!persistLocalProviderLogoutClaim(marker)) {
+            throw new Error(
+              'The local sign-out ownership could not be persisted.');
+          }
           const intentStored = setLogoutIntent(marker);
           const persistedState = persistMarker(marker);
           return { intentStored, ...persistedState };
@@ -868,12 +974,12 @@
         }
 
         refreshPeerMembership();
-        const sharedClaim = getTakeoverClaim(
-          localStorage,
-          takeoverClaimKey);
+        const sharedClaim = selectTakeoverClaim(
+          getSharedTakeoverClaims().filter(claim =>
+            claim.SignOutGeneration === expectedSignOutGeneration));
         const localClaim = getTakeoverClaim(
           globalThis.sessionStorage,
-          localTakeoverClaimKey);
+          localTakeoverClaimKey) ?? localProviderLogoutClaim;
         const isSameTabRecovery =
           sharedClaim &&
           localClaim &&
@@ -898,16 +1004,18 @@
 
         const claim = {
           SignOutGeneration: expectedSignOutGeneration,
-          TabId: tabId
+          TabId: tabId,
+          ClaimedAt: Date.now()
         };
-        return persistTakeoverClaim(
-            localStorage,
-            takeoverClaimKey,
-            claim) &&
+        try {
           persistTakeoverClaim(
             globalThis.sessionStorage,
             localTakeoverClaimKey,
             claim);
+        } catch {
+        }
+        localProviderLogoutClaim = claim;
+        return persistSharedTakeoverClaim(claim);
       });
     },
     hasPendingProviderLogout() {

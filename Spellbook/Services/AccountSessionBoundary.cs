@@ -1712,11 +1712,8 @@ public sealed class AccountSessionBoundary
         CancellationToken cancellationToken)
     {
         var cleanupSucceeded = true;
-        if (pendingPrivateCleanup)
-        {
-            if (!TryClearPrivateState())
-                cleanupSucceeded = false;
-        }
+        if (pendingPrivateCleanup && !TryClearPrivateState())
+            cleanupSucceeded = false;
 
         if (pendingTransactionCleanup && transactionStore is not null)
         {

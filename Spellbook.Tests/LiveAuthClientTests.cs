@@ -1999,6 +1999,38 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public async Task AccountControlsTreatsProviderLogoutDisappearanceDuringRetryAsCompletion()
+    {
+        using var context = new BunitContext();
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingProviderLogoutIntent = true,
+            SignOutMarker = "remote-marker"
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        PkceAuthRequest? startedRequest = null;
+        var controls = context.Render<AccountControls>(parameters => parameters
+            .Add(component => component.Session, boundary)
+            .Add(component => component.OnSignInRequested, request =>
+                startedRequest = request));
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var initialUri = navigation.Uri;
+        signal.PendingProviderLogoutDisappearOnRead =
+            signal.PendingProviderLogoutReadCount + 2;
+
+        await controls.Find("button").ClickAsync();
+
+        TestChecks.IsNull(startedRequest);
+        TestChecks.IsNull(boundary.PendingProviderLogout);
+        TestChecks.AreEqual(initialUri, navigation.Uri);
+        TestChecks.IsFalse(controls.FindAll("[role=alert]").Any());
+        TestChecks.Contains("Sign in", controls.Find("button").TextContent);
+    }
+
+    [TestMethod]
     public async Task AccountControlsConsumesCompletedCleanupOnlyRequest()
     {
         using var context = new BunitContext();
@@ -2320,6 +2352,42 @@ public sealed class LiveAuthClientTests
         TestChecks.IsTrue(signal.PendingProviderLogoutIntent);
         Assert.IsNotNull(boundary.PendingProviderLogout);
         TestChecks.Contains($"{Authority}/v2/logout?", navigation.Uri);
+    }
+
+    [TestMethod]
+    public void LoginCallbackShowsRecoveryWhenProviderLogoutDisappearsDuringRetry()
+    {
+        using var context = new BunitContext();
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingProviderLogoutIntent = true,
+            SignOutMarker = "remote-marker",
+            PendingProviderLogoutDisappearOnRead = 2
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        var tokenCalled = false;
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler((_, _) =>
+            {
+                tokenCalled = true;
+                return Task.FromResult(CreateResponse(HttpStatusCode.OK, "{}"));
+            })),
+            new FixedTimeProvider(BaseTime));
+        context.Services.AddSingleton(boundary);
+        context.Services.AddSingleton(tokenClient);
+
+        var page = context.Render<LoginCallback>();
+
+        TestChecks.IsFalse(tokenCalled);
+        TestChecks.IsNull(boundary.PendingProviderLogout);
+        TestChecks.Contains(
+            "completed before sign-in could continue",
+            page.Find("[role=alert]").TextContent);
+        TestChecks.AreEqual("Back to Settings", page.FindAll("a")[0].TextContent);
+        TestChecks.AreEqual("Return to Decks", page.FindAll("a")[1].TextContent);
     }
 
     [TestMethod]
@@ -3731,6 +3799,7 @@ public sealed class LiveAuthClientTests
         public TaskCompletionSource? ReleaseClearPendingCleanup { get; set; }
         public bool PendingProviderLogoutIntent { get; set; }
         public bool? PendingProviderLogoutAfterClaim { get; set; }
+        public int? PendingProviderLogoutDisappearOnRead { get; set; }
         public bool PendingCleanup { get; set; }
         public string? ProviderLogoutRecoveryMarker { get; set; }
         public int RemainingClearFailures { get; set; }
@@ -3739,6 +3808,7 @@ public sealed class LiveAuthClientTests
         public int SubscribeCount { get; private set; }
         public int PublishCount { get; private set; }
         public int ClearPendingProviderLogoutCount { get; private set; }
+        public int PendingProviderLogoutReadCount { get; private set; }
         public int ClaimPendingProviderLogoutCount { get; private set; }
         public int MarkPendingCleanupCount { get; private set; }
         public int ClearPendingCleanupCount { get; private set; }
@@ -3769,6 +3839,12 @@ public sealed class LiveAuthClientTests
         {
             if (FailRecoveryReads)
                 throw new Microsoft.JSInterop.JSException("sessionStorage denied");
+            PendingProviderLogoutReadCount++;
+            if (PendingProviderLogoutDisappearOnRead ==
+                PendingProviderLogoutReadCount)
+            {
+                PendingProviderLogoutIntent = false;
+            }
             return ValueTask.FromResult(PendingProviderLogoutIntent);
         }
 

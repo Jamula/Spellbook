@@ -895,6 +895,113 @@ test('cross-tab auth subscription rejects cookie-only persistence without an eve
     /event transport/);
 });
 
+test('cross-tab auth uses cookie takeover ownership when localStorage is read-only', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const channels = [];
+  const cookieJar = new Map();
+
+  class SharedBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.closed = false;
+      channels.push(this);
+    }
+    postMessage(data) {
+      for (const channel of channels) {
+        if (channel !== this &&
+            channel.name === this.name &&
+            !channel.closed) {
+          channel.onmessage?.({ data });
+        }
+      }
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  function createTab() {
+    const listeners = new Map();
+    const sessionValues = new Map();
+    const window = {
+      addEventListener(type, listener) {
+        listeners.set(type, listener);
+      }
+    };
+    const document = {};
+    Object.defineProperty(document, 'cookie', {
+      get() {
+        return [...cookieJar]
+          .map(([name, value]) => `${name}=${value}`)
+          .join('; ');
+      },
+      set(value) {
+        const [pair] = value.split(';', 1);
+        const [name, next] = pair.split('=');
+        if (value.toLowerCase().includes('max-age=0'))
+          cookieJar.delete(name);
+        else
+          cookieJar.set(name, next);
+      }
+    });
+    const localStorage = {
+      getItem() {
+        return null;
+      },
+      setItem() {
+        throw new Error('QuotaExceededError');
+      },
+      removeItem() {
+        throw new Error('QuotaExceededError');
+      }
+    };
+    const sessionStorage = {
+      getItem(key) {
+        return sessionValues.get(key) ?? null;
+      },
+      setItem(key, value) {
+        sessionValues.set(key, String(value));
+      },
+      removeItem(key) {
+        sessionValues.delete(key);
+      }
+    };
+    const context = vm.createContext({
+      window,
+      document,
+      localStorage,
+      sessionStorage,
+      location: { protocol: 'https:' },
+      navigator: { locks: { request: (_name, action) => action() } },
+      BroadcastChannel: SharedBroadcastChannel,
+      console,
+      Date,
+      Math,
+      setTimeout,
+      clearTimeout
+    });
+    vm.runInContext(script, context);
+    window.spellbookAuthSession.subscribe({
+      invokeMethodAsync: async () => {}
+    });
+    return window.spellbookAuthSession;
+  }
+
+  const owner = createTab();
+  const peer = createTab();
+  const publication = owner.publishSignOut();
+  const generation = owner.getSignOutGeneration();
+  assert.ok(cookieJar.has(
+    'spellbook-auth-provider-logout-takeover-claim'));
+  assert.equal(
+    await owner.claimPendingProviderLogout(generation),
+    true);
+  assert.equal(
+    await peer.claimPendingProviderLogout(generation),
+    false);
+  await publication;
+});
+
 test('cross-tab auth falls back to localStorage when browser cookies throw', async () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const values = new Map();
@@ -1978,6 +2085,128 @@ test('provider logout takeover claim survives reload and is exclusive', async ()
   assert.equal(
     await secondContext.window.spellbookAuthSession
       .claimPendingProviderLogout('old-marker'),
+    false);
+});
+
+test('provider logout takeover retires an orphaned suspended owner without pagehide', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  let now = Date.now();
+  const marker = 'old-marker';
+  const values = new Map([
+    ['spellbook.auth.session.sign-out-generation.v1', marker],
+    ['spellbook.auth.session.provider-logout-pending.v1', marker]
+  ]);
+  const cookieJar = new Map();
+
+  function createStorage() {
+    return {
+      get length() {
+        return values.size;
+      },
+      key(index) {
+        return [...values.keys()][index] ?? null;
+      },
+      getItem(key) {
+        return values.get(key) ?? null;
+      },
+      setItem(key, value) {
+        values.set(key, String(value));
+      },
+      removeItem(key) {
+        values.delete(key);
+      }
+    };
+  }
+
+  function createTab() {
+    const listeners = new Map();
+    const documentListeners = new Map();
+    const sessionValues = new Map();
+    const document = {
+      visibilityState: 'visible',
+      addEventListener(type, listener) {
+        documentListeners.set(type, listener);
+      }
+    };
+    Object.defineProperty(document, 'cookie', {
+      get() {
+        return [...cookieJar]
+          .map(([name, value]) => `${name}=${value}`)
+          .join('; ');
+      },
+      set(value) {
+        const [pair] = value.split(';', 1);
+        const [name, next] = pair.split('=');
+        if (value.toLowerCase().includes('max-age=0'))
+          cookieJar.delete(name);
+        else
+          cookieJar.set(name, next);
+      }
+    });
+    const window = {
+      addEventListener(type, listener) {
+        listeners.set(type, listener);
+      }
+    };
+    const context = vm.createContext({
+      window,
+      document,
+      localStorage: createStorage(),
+      sessionStorage: {
+        getItem(key) {
+          return sessionValues.get(key) ?? null;
+        },
+        setItem(key, value) {
+          sessionValues.set(key, String(value));
+        },
+        removeItem(key) {
+          sessionValues.delete(key);
+        }
+      },
+      navigator: { locks: { request: (_name, action) => action() } },
+      console,
+      Date: { now: () => now },
+      Math,
+      setTimeout(callback) {
+        return callback;
+      },
+      clearTimeout() {
+      }
+    });
+    vm.runInContext(script, context);
+    context.window.spellbookAuthSession.subscribe({
+      invokeMethodAsync: async () => {}
+    });
+    return {
+      api: context.window.spellbookAuthSession,
+      document,
+      documentListeners
+    };
+  }
+
+  const owner = createTab();
+  assert.equal(
+    await owner.api.claimPendingProviderLogout(marker),
+    true);
+  owner.document.visibilityState = 'hidden';
+  owner.documentListeners.get('visibilitychange')();
+
+  const peer = createTab();
+  assert.equal(
+    await peer.api.claimPendingProviderLogout(marker),
+    false);
+
+  now += 2001;
+  assert.equal(
+    await peer.api.claimPendingProviderLogout(marker),
+    true);
+  assert.equal(
+    [...values.keys()].some(key =>
+      key.startsWith('spellbook.auth.session.suspended.v1.')),
+    false);
+  assert.equal(
+    [...cookieJar.keys()].some(key =>
+      key.startsWith('spellbook-auth-session-suspended-v1-')),
     false);
 });
 

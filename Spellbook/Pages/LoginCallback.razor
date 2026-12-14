@@ -78,9 +78,12 @@ else
                 return;
             }
 
-            var pendingLogout = boundary.PendingProviderLogout
-                ?? throw new InvalidOperationException(
-                    "Pending provider logout disappeared.");
+            var pendingLogout = boundary.PendingProviderLogout;
+            if (pendingLogout is null)
+            {
+                errorMessage = "The pending provider logout completed before sign-in could continue. Return to Settings and start sign-in again.";
+                return;
+            }
             if (pendingLogout.IsRemote)
             {
                 errorMessage = "Another browser tab is still completing the sign-out. Keep this page open and reload after that tab finishes.";
