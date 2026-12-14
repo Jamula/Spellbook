@@ -29,6 +29,8 @@ public sealed class AccountSessionBoundary
     private Task<bool>? pendingCleanupPersistenceTask;
     private bool ownsPendingCleanupRecovery;
     private bool pendingCleanupPersistenceFailed;
+    private bool pendingCleanupRecoveryInitialized;
+    private bool inheritedPendingCleanupRecovery;
     private long cleanupRecoveryGeneration;
 
     private AuthSessionState state = new(AccountSessionStatus.Guest, null, null, GuestDefaultMessage);
@@ -302,6 +304,14 @@ public sealed class AccountSessionBoundary
                 await sessionSignal.HasPendingProviderLogoutAsync();
             var hasPendingCleanup =
                 await sessionSignal.HasPendingSignOutCleanupAsync();
+            lock (revocationSync)
+            {
+                if (hasPendingCleanup && !ownsPendingCleanupRecovery)
+                {
+                    inheritedPendingCleanupRecovery = true;
+                    pendingCleanupRecoveryInitialized = true;
+                }
+            }
             var hasIncompleteLocalPublication =
                 localPublication?.Completed == false;
             var hasCompletedLocalPublication =
@@ -958,6 +968,20 @@ public sealed class AccountSessionBoundary
         if (sessionSignal is null)
             return true;
 
+        try
+        {
+            return await RetryCrossTabSignOutCoreAsync();
+        }
+        catch (Exception ex) when (ex is JSException or InvalidOperationException)
+        {
+            LastCrossTabSignalError = ex;
+            return false;
+        }
+    }
+
+    private async Task<bool> RetryCrossTabSignOutCoreAsync()
+    {
+        var signal = sessionSignal!;
         if (!await EnsureCrossTabSubscriptionAsync())
             return false;
         if (pendingProviderLogout is { } pending)
@@ -965,8 +989,8 @@ public sealed class AccountSessionBoundary
             if (pending.IsRemote)
             {
                 var expectedGeneration =
-                    await sessionSignal.GetSignOutMarkerAsync();
-                if (!await sessionSignal.HasPendingProviderLogoutAsync())
+                    await signal.GetSignOutMarkerAsync();
+                if (!await signal.HasPendingProviderLogoutAsync())
                 {
                     pendingProviderLogout = null;
                     return true;
@@ -987,7 +1011,7 @@ public sealed class AccountSessionBoundary
             if (pending.IsRecoveryTakeover)
             {
                 var expectedGeneration =
-                    await sessionSignal.GetSignOutMarkerAsync();
+                    await signal.GetSignOutMarkerAsync();
                 return await PrepareProviderLogoutTakeoverAsync(
                     pending,
                     expectedGeneration,
@@ -996,7 +1020,7 @@ public sealed class AccountSessionBoundary
             if (pending.IsInterruptedCleanupRecovery)
             {
                 var recoveryMarker =
-                    await sessionSignal
+                    await signal
                         .EnsureProviderLogoutRecoveryMarkerAsync();
                 if (string.IsNullOrWhiteSpace(recoveryMarker))
                     return false;
@@ -1013,7 +1037,7 @@ public sealed class AccountSessionBoundary
                 return true;
 
             var currentGeneration =
-                await sessionSignal.GetSignOutMarkerAsync();
+                await signal.GetSignOutMarkerAsync();
             var published = string.Equals(
                     lastSuccessfulCrossTabPublishGeneration,
                     currentGeneration,
@@ -1022,9 +1046,9 @@ public sealed class AccountSessionBoundary
             if (!published)
                 return false;
             var signOutGeneration =
-                await sessionSignal.GetSignOutMarkerAsync();
+                await signal.GetSignOutMarkerAsync();
             var completionMarker =
-                await sessionSignal.EnsureProviderLogoutRecoveryMarkerAsync();
+                await signal.EnsureProviderLogoutRecoveryMarkerAsync();
             if (string.IsNullOrWhiteSpace(completionMarker))
                 return false;
             pendingProviderLogout = pending with
@@ -1331,6 +1355,11 @@ public sealed class AccountSessionBoundary
                     ? SignOutCleanupResult.RecoveryRequired
                     : SignOutCleanupResult.Completed;
 
+            lock (revocationSync)
+            {
+                if (inheritedPendingCleanupRecovery)
+                    return SignOutCleanupResult.RecoveryRequired;
+            }
             return await ClearPendingSignOutCleanupAsync()
                 ? SignOutCleanupResult.Completed
                 : SignOutCleanupResult.Failed;
@@ -1534,15 +1563,43 @@ public sealed class AccountSessionBoundary
         {
             cleanupRecoveryGeneration++;
             ownsPendingCleanupRecovery = true;
+            if (inheritedPendingCleanupRecovery)
+                return;
             if (pendingCleanupPersistenceTask is null ||
-                pendingCleanupPersistenceTask.IsCompleted)
+                pendingCleanupPersistenceTask.IsCompleted &&
+                pendingCleanupPersistenceFailed)
             {
                 pendingCleanupPersistenceFailed = false;
                 pendingCleanupPersistenceTask = sessionSignal is null
                     ? Task.FromResult(true)
-                    : MarkPendingSignOutCleanupAsync();
+                    : pendingCleanupRecoveryInitialized
+                        ? MarkPendingSignOutCleanupAsync()
+                        : InitializePendingSignOutCleanupAsync();
             }
         }
+    }
+
+    private async Task<bool> InitializePendingSignOutCleanupAsync()
+    {
+        var persisted = await sessionSignal!.HasPendingSignOutCleanupAsync();
+        if (persisted)
+        {
+            lock (revocationSync)
+            {
+                pendingCleanupRecoveryInitialized = true;
+                inheritedPendingCleanupRecovery = true;
+            }
+            return true;
+        }
+
+        if (!await MarkPendingSignOutCleanupAsync())
+            return false;
+
+        lock (revocationSync)
+        {
+            pendingCleanupRecoveryInitialized = true;
+        }
+        return true;
     }
 
     private async Task<bool> MarkPendingSignOutCleanupAsync() =>
@@ -1559,9 +1616,12 @@ public sealed class AccountSessionBoundary
                 if (persistenceTask is null && ownsPendingCleanupRecovery)
                 {
                     pendingCleanupPersistenceFailed = false;
-                    persistenceTask = sessionSignal is null
+                    persistenceTask = inheritedPendingCleanupRecovery ||
+                        sessionSignal is null
                         ? Task.FromResult(true)
-                        : MarkPendingSignOutCleanupAsync();
+                        : pendingCleanupRecoveryInitialized
+                            ? MarkPendingSignOutCleanupAsync()
+                            : InitializePendingSignOutCleanupAsync();
                     pendingCleanupPersistenceTask = persistenceTask;
                 }
             }
@@ -1623,6 +1683,8 @@ public sealed class AccountSessionBoundary
         {
             if (!ownsPendingCleanupRecovery)
                 return false;
+            if (inheritedPendingCleanupRecovery)
+                return false;
             expectedGeneration = cleanupRecoveryGeneration;
         }
 
@@ -1656,12 +1718,16 @@ public sealed class AccountSessionBoundary
                 }
 
                 ownsPendingCleanupRecovery = false;
+                pendingCleanupRecoveryInitialized = false;
+                inheritedPendingCleanupRecovery = false;
                 pendingCleanupPersistenceTask = null;
                 pendingCleanupPersistenceFailed = false;
                 return true;
             }
 
             ownsPendingCleanupRecovery = false;
+            pendingCleanupRecoveryInitialized = false;
+            inheritedPendingCleanupRecovery = false;
             pendingCleanupPersistenceTask = null;
             pendingCleanupPersistenceFailed = false;
         }

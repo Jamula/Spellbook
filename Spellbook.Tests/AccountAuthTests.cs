@@ -840,7 +840,7 @@ public sealed class AccountAuthTests
         }
     }
 
-    private sealed class FakeBrowserSessionStorage : IJSRuntime
+    internal sealed class FakeBrowserSessionStorage : IJSRuntime
     {
         private readonly Dictionary<string, (long Generation, string Payload)> transactions = [];
         private readonly Dictionary<string, long> generations = [];

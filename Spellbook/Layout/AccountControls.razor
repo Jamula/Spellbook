@@ -141,16 +141,7 @@
                 }
                 if (pendingCleanup == SignOutCleanupResult.RecoveryRequired)
                 {
-                    var recoveryLogout = Boundary.PendingProviderLogout;
-                    if (recoveryLogout?.LogoutUri is not null)
-                    {
-                        signInError = "The previous sign-out was interrupted. Complete provider logout to recover safely.";
-                        Navigation.NavigateTo(
-                            recoveryLogout.LogoutUri.AbsoluteUri,
-                            forceLoad: true);
-                        return;
-                    }
-                    signInError = "The previous sign-out was interrupted before refresh-token revocation could be confirmed. Sign-in remains blocked to protect the account.";
+                    signInError = "The previous sign-out could not recover its token revocation safely. Sign-in remains blocked; close this tab and reopen Spellbook.";
                     return;
                 }
 
@@ -221,7 +212,7 @@
             }
             if (cleanupResult == SignOutCleanupResult.RecoveryRequired)
             {
-                signInError = "A previous sign-out was interrupted before refresh-token revocation could be confirmed. Sign-in remains blocked to protect the account.";
+                signInError = "The previous sign-out could not recover its token revocation safely. Sign-in remains blocked; close this tab and reopen Spellbook.";
                 Boundary.DeferProviderLogout(
                     null,
                     "/settings");

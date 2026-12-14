@@ -2086,9 +2086,39 @@ test('provider logout takeover claim survives reload and is exclusive', async ()
     await secondContext.window.spellbookAuthSession
       .claimPendingProviderLogout('old-marker'),
     false);
+
+  const duplicatedTabStorage = new Map(tabStorage);
+  const duplicatedContext = vm.createContext({
+    window: { addEventListener() {} },
+    document: { cookie: '' },
+    localStorage,
+    sessionStorage: {
+      getItem(key) {
+        return duplicatedTabStorage.has(key)
+          ? duplicatedTabStorage.get(key)
+          : null;
+      },
+      setItem(key, value) {
+        duplicatedTabStorage.set(key, String(value));
+      },
+      removeItem(key) {
+        duplicatedTabStorage.delete(key);
+      }
+    },
+    navigator: { locks: { request: (_name, action) => action() } },
+    console,
+    Date,
+    Math
+  });
+  vm.runInContext(script, duplicatedContext);
+  assert.equal(
+    await duplicatedContext.window.spellbookAuthSession
+      .claimPendingProviderLogout('old-marker'),
+    false,
+    'an inherited session claim must not override a live owner document');
 });
 
-test('provider logout takeover retires an orphaned suspended owner without pagehide', async () => {
+test('provider logout takeover preserves publisher navigation separately from suspension expiry', async () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   let now = Date.now();
   const marker = 'old-marker';
@@ -2180,7 +2210,8 @@ test('provider logout takeover retires an orphaned suspended owner without pageh
     return {
       api: context.window.spellbookAuthSession,
       document,
-      documentListeners
+      documentListeners,
+      listeners
     };
   }
 
@@ -2207,6 +2238,28 @@ test('provider logout takeover retires an orphaned suspended owner without pageh
   assert.equal(
     [...cookieJar.keys()].some(key =>
       key.startsWith('spellbook-auth-session-suspended-v1-')),
+    false);
+
+  peer.listeners.get('pagehide')({ persisted: false });
+  now += 2001;
+  const navigationCompetitor = createTab();
+  assert.equal(
+    await navigationCompetitor.api.claimPendingProviderLogout(marker),
+    false);
+
+  now += 5 * 60 * 1000;
+  assert.equal(
+    await navigationCompetitor.api.claimPendingProviderLogout(marker),
+    true);
+  assert.equal(
+    [...values.keys()].some(key =>
+      key.startsWith(
+        'spellbook.auth.session.provider-logout-navigation.v1.')),
+    false);
+  assert.equal(
+    [...cookieJar.keys()].some(key =>
+      key.startsWith(
+        'spellbook-auth-session-provider-logout-navigation-v1-')),
     false);
 });
 

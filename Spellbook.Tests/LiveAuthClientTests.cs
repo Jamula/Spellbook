@@ -2916,17 +2916,124 @@ public sealed class LiveAuthClientTests
             .Add(component => component.Session, boundary)
             .Add(component => component.OnSignInRequested, request =>
                 startedRequest = request));
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var initialUri = navigation.Uri;
 
         await controls.Find("button").ClickAsync();
         TestChecks.IsNull(startedRequest);
         TestChecks.Contains(
-            "previous sign-out was interrupted",
+            "close this tab and reopen Spellbook",
             controls.Find("[role=alert]").TextContent);
         TestChecks.Contains("Retry sign-out", controls.Find("button").TextContent);
+        TestChecks.AreEqual(initialUri, navigation.Uri);
 
         await controls.Find("button").ClickAsync();
         TestChecks.IsNull(startedRequest);
         TestChecks.IsTrue(signal.PendingCleanup);
+        TestChecks.AreEqual(initialUri, navigation.Uri);
+    }
+
+    [TestMethod]
+    public void LoginCallbackBlocksProviderNavigationForLostRefreshTokenRecovery()
+    {
+        using var context = new BunitContext();
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingCleanup = true
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        var tokenCalled = false;
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler((_, _) =>
+            {
+                tokenCalled = true;
+                return Task.FromResult(CreateResponse(HttpStatusCode.OK, "{}"));
+            })),
+            new FixedTimeProvider(BaseTime));
+        context.Services.AddSingleton(boundary);
+        context.Services.AddSingleton(tokenClient);
+        var navigation = context.Services.GetRequiredService<NavigationManager>();
+        var initialUri = navigation.Uri;
+
+        var page = context.Render<LoginCallback>();
+
+        TestChecks.IsFalse(tokenCalled);
+        TestChecks.AreEqual(initialUri, navigation.Uri);
+        TestChecks.Contains(
+            "Close this tab and reopen Spellbook",
+            page.Find("[role=alert]").TextContent);
+        TestChecks.IsTrue(signal.PendingCleanup);
+    }
+
+    [TestMethod]
+    public async Task RetryCrossTabSignOutRecordsJsBackedReadFailures()
+    {
+        foreach (var failure in new Exception[]
+                 {
+                     new Microsoft.JSInterop.JSException(
+                         "sign-out storage unavailable"),
+                     new InvalidOperationException(
+                         "sign-out storage unavailable")
+                 })
+        {
+            var signal = new ControllableAccountSessionSignal
+            {
+                SignOutMarkerFailure = failure
+            };
+            var boundary = new AccountSessionBoundary(
+                CreateRefreshConfig(),
+                new FixedTimeProvider(BaseTime),
+                sessionSignal: signal);
+            boundary.DeferProviderLogout(
+                boundary.BuildLogoutUri("recovery-marker"),
+                "/settings");
+
+            TestChecks.IsFalse(
+                await boundary.RetryCrossTabSignOutAsync());
+            TestChecks.AreEqual(
+                failure,
+                boundary.LastCrossTabSignalError);
+        }
+    }
+
+    [TestMethod]
+    public async Task PkceCleanupDoesNotClearInheritedRefreshTokenRecovery()
+    {
+        var storage = new AccountAuthTests.FakeBrowserSessionStorage();
+        var transactionStore =
+            new BrowserPkceAuthRequestStore(storage);
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingCleanup = true
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            transactionStore: transactionStore,
+            sessionSignal: signal);
+        var request = PkceAuthFlow.CreateAuthorizationRequest(
+            CreateRefreshConfig(),
+            "/settings",
+            BaseTime);
+        await transactionStore.SaveAsync(request);
+
+        TestChecks.IsTrue(
+            await boundary.RestorePendingProviderLogoutAsync());
+        await boundary.SignOutAsync("/settings");
+
+        TestChecks.IsNull(
+            await new BrowserPkceAuthRequestStore(storage).TakeAsync());
+        TestChecks.IsTrue(signal.PendingCleanup);
+        TestChecks.AreEqual(
+            0,
+            signal.ClearPendingCleanupCount);
+        TestChecks.AreEqual(
+            SignOutCleanupResult.RecoveryRequired,
+            await boundary.WaitForSignOutRevocationAsync(
+                TimeSpan.FromSeconds(2)));
     }
 
     [TestMethod]
@@ -3163,11 +3270,12 @@ public sealed class LiveAuthClientTests
         TestChecks.AreEqual(2, cleanupAttempts);
         TestChecks.AreEqual(2, store.ClearAttempts);
         TestChecks.AreEqual(
-            SignOutCleanupResult.Completed,
+            SignOutCleanupResult.RecoveryRequired,
             await boundary.WaitForSignOutRevocationAsync(
                 TimeSpan.FromSeconds(2)));
         TestChecks.AreEqual(3, store.ClearAttempts);
-        TestChecks.IsFalse(signal.PendingCleanup);
+        TestChecks.AreEqual(0, signal.ClearPendingCleanupCount);
+        TestChecks.IsTrue(signal.PendingCleanup);
     }
 
     [TestMethod]
@@ -3787,6 +3895,7 @@ public sealed class LiveAuthClientTests
         public bool FailSubscribe { get; set; }
         public bool FailPublish { get; set; }
         public bool FailRecoveryReads { get; set; }
+        public Exception? SignOutMarkerFailure { get; set; }
         public bool FailEnsureRecoveryMarker { get; set; }
         public bool SuppressRecoveryMarker { get; set; }
         public bool FailConsumeRecoveryMarker { get; set; }
@@ -3873,8 +3982,12 @@ public sealed class LiveAuthClientTests
         }
 
         public ValueTask<string> GetSignOutMarkerAsync(
-            CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult(SignOutMarker);
+            CancellationToken cancellationToken = default)
+        {
+            if (SignOutMarkerFailure is not null)
+                throw SignOutMarkerFailure;
+            return ValueTask.FromResult(SignOutMarker);
+        }
 
         public ValueTask<ProviderLogoutPublicationState?> GetLocalProviderLogoutPublicationAsync(
             CancellationToken cancellationToken = default)

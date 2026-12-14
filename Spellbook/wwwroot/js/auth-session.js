@@ -17,6 +17,10 @@
   const suspendedKeyPrefix = 'spellbook.auth.session.suspended.v1.';
   const suspendedCookiePrefix =
     'spellbook-auth-session-suspended-v1-';
+  const providerLogoutNavigationKeyPrefix =
+    'spellbook.auth.session.provider-logout-navigation.v1.';
+  const providerLogoutNavigationCookiePrefix =
+    'spellbook-auth-session-provider-logout-navigation-v1-';
   const cleanupAckKeyPrefix = 'spellbook.auth.session.cleanup-ack.v1.';
   const cleanupAckKey = `${cleanupAckKeyPrefix}current`;
   const peerHeartbeatMilliseconds = 500;
@@ -24,12 +28,14 @@
   const cleanupWaitMilliseconds =
     peerExpiryMilliseconds + peerHeartbeatMilliseconds;
   const peerSuspensionExpiryMilliseconds = peerExpiryMilliseconds;
+  const providerLogoutNavigationExpiryMilliseconds = 5 * 60 * 1000;
   const logoutIntentLockName = 'spellbook.auth.session.provider-logout-lock.v1';
   const tabId = createMarker();
   const signOutHandlers = [];
   const locallyPublishedMarkers = new Set();
   const peers = new Map();
   const suspendedPeers = new Map();
+  const providerLogoutNavigations = new Map();
   let channel = null;
   let pendingCleanup = null;
   let heartbeatTimer = null;
@@ -227,6 +233,11 @@
   }
 
   function clearTakeoverClaim() {
+    const ownedTabIds = new Set([
+      ...getSharedTakeoverClaims(),
+      getTakeoverClaim(globalThis.sessionStorage, localTakeoverClaimKey),
+      localProviderLogoutClaim
+    ].filter(Boolean).map(claim => claim.TabId));
     try {
       localStorage.removeItem(takeoverClaimKey);
     } catch {
@@ -241,6 +252,8 @@
         `${takeoverClaimCookieName}=; Path=/; Max-Age=0; SameSite=Lax`;
     } catch {
     }
+    ownedTabIds.forEach(
+      peerId => confirmProviderLogoutNavigationCleanup(peerId));
   }
 
   function persistMarker(marker) {
@@ -505,6 +518,117 @@
     return true;
   }
 
+  function persistProviderLogoutNavigation(
+    peerId,
+    navigatedAt = Date.now()) {
+    const navigatedValue = String(navigatedAt);
+    let storageStored = false;
+    try {
+      localStorage.setItem(
+        providerLogoutNavigationKeyPrefix + peerId,
+        navigatedValue);
+      storageStored =
+        localStorage.getItem(
+          providerLogoutNavigationKeyPrefix + peerId) === navigatedValue;
+    } catch {
+    }
+    if (typeof document !== 'undefined') try {
+      const secure = typeof location !== 'undefined' &&
+        location.protocol === 'https:' ? '; Secure' : '';
+      document.cookie =
+        `${providerLogoutNavigationCookiePrefix}${peerId}=${navigatedValue}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
+    } catch {
+    }
+    providerLogoutNavigations.set(peerId, Number(navigatedAt));
+    return storageStored || readCookie(
+      `${providerLogoutNavigationCookiePrefix}${peerId}`) ===
+        navigatedValue;
+  }
+
+  function isProviderLogoutNavigationCurrent(
+    navigatedAt,
+    now = Date.now()) {
+    return Number.isFinite(navigatedAt) &&
+      navigatedAt > 0 &&
+      navigatedAt <= now &&
+      now - navigatedAt <= providerLogoutNavigationExpiryMilliseconds;
+  }
+
+  function markProviderLogoutNavigating(
+    peerId,
+    navigatedAt = Date.now()) {
+    if (!peerId) return;
+    const timestamp = Number(navigatedAt);
+    if (!isProviderLogoutNavigationCurrent(timestamp)) {
+      expireProviderLogoutNavigation(peerId, timestamp);
+      return;
+    }
+    providerLogoutNavigations.set(peerId, timestamp);
+  }
+
+  function confirmProviderLogoutNavigationCleanup(peerId) {
+    if (!peerId) return;
+    providerLogoutNavigations.delete(peerId);
+    try {
+      localStorage.removeItem(
+        providerLogoutNavigationKeyPrefix + peerId);
+    } catch {
+    }
+    if (typeof document !== 'undefined') try {
+      document.cookie =
+        `${providerLogoutNavigationCookiePrefix}${peerId}=; Path=/; Max-Age=0; SameSite=Lax`;
+    } catch {
+    }
+  }
+
+  function expireProviderLogoutNavigation(peerId, navigatedAt) {
+    if (!peerId) return false;
+    const expected = Number(navigatedAt);
+    if (!Number.isFinite(expected)) return false;
+    let storageValue = '';
+    try {
+      storageValue =
+        localStorage.getItem(
+          providerLogoutNavigationKeyPrefix + peerId) || '';
+      if (storageValue !== '' &&
+          Number(storageValue) > expected)
+        return false;
+    } catch {
+    }
+    const cookieValue = readCookie(
+      `${providerLogoutNavigationCookiePrefix}${peerId}`);
+    if (cookieValue !== '' &&
+        Number(cookieValue) > expected)
+      return false;
+
+    if ((providerLogoutNavigations.get(peerId) ?? 0) <= expected ||
+        !providerLogoutNavigations.has(peerId))
+      providerLogoutNavigations.delete(peerId);
+    if (storageValue !== '' &&
+        Number(storageValue) <= expected) try {
+      localStorage.removeItem(
+        providerLogoutNavigationKeyPrefix + peerId);
+    } catch {
+    }
+    if (cookieValue !== '' &&
+        Number(cookieValue) <= expected &&
+        typeof document !== 'undefined') try {
+      document.cookie =
+        `${providerLogoutNavigationCookiePrefix}${peerId}=; Path=/; Max-Age=0; SameSite=Lax`;
+    } catch {
+    }
+    return true;
+  }
+
+  function ownsPendingProviderLogoutClaim() {
+    if (!hasLogoutIntent()) return false;
+    const generation = selectMarker(readDurableMarkers());
+    const sharedClaim = selectTakeoverClaim(
+      getSharedTakeoverClaims().filter(
+        claim => claim.SignOutGeneration === generation));
+    return sharedClaim?.TabId === tabId;
+  }
+
   function suspendPresence() {
     presenceSuspended = true;
     presenceRevision += 1;
@@ -522,6 +646,7 @@
     presenceSuspended = true;
     presenceRevision += 1;
     confirmPeerSuspendedCleanup(tabId);
+    confirmProviderLogoutNavigationCleanup(tabId);
     leavePresence('retire');
   }
 
@@ -537,6 +662,7 @@
   function refreshPeerMembership() {
     const now = Date.now();
     const suspensions = new Map();
+    const navigations = new Map();
     try {
       for (let index = 0; index < localStorage.length; index += 1) {
         const key = localStorage.key(index);
@@ -559,6 +685,14 @@
           suspensions.set(
             peerId,
             Math.max(suspensions.get(peerId) || 0, suspendedAt));
+        } else if (key?.startsWith(providerLogoutNavigationKeyPrefix)) {
+          const peerId = key.slice(
+            providerLogoutNavigationKeyPrefix.length);
+          const navigatedAt =
+            Number(localStorage.getItem(key) || '0');
+          navigations.set(
+            peerId,
+            Math.max(navigations.get(peerId) || 0, navigatedAt));
         }
       }
     } catch {
@@ -567,16 +701,32 @@
       for (const value of (document.cookie || '')
         .split(';')
         .map(cookie => cookie.trim())) {
-        if (!value.startsWith(`${suspendedCookiePrefix}`)) continue;
-        const peerId = value
-          .slice(suspendedCookiePrefix.length)
-          .split('=', 1)[0];
-        const suspendedAt = Number(
-          value.slice(suspendedCookiePrefix.length + peerId.length + 1) ||
-          '0');
-        suspensions.set(
-          peerId,
-          Math.max(suspensions.get(peerId) || 0, suspendedAt));
+        if (value.startsWith(`${suspendedCookiePrefix}`)) {
+          const peerId = value
+            .slice(suspendedCookiePrefix.length)
+            .split('=', 1)[0];
+          const suspendedAt = Number(
+            value.slice(
+              suspendedCookiePrefix.length + peerId.length + 1) ||
+            '0');
+          suspensions.set(
+            peerId,
+            Math.max(suspensions.get(peerId) || 0, suspendedAt));
+        } else if (value.startsWith(
+            `${providerLogoutNavigationCookiePrefix}`)) {
+          const peerId = value
+            .slice(providerLogoutNavigationCookiePrefix.length)
+            .split('=', 1)[0];
+          const navigatedAt = Number(
+            value.slice(
+              providerLogoutNavigationCookiePrefix.length +
+                peerId.length +
+                1) ||
+            '0');
+          navigations.set(
+            peerId,
+            Math.max(navigations.get(peerId) || 0, navigatedAt));
+        }
       }
     } catch {
     }
@@ -589,6 +739,16 @@
         markPeerSuspended(peerId, suspendedAt);
       else
         expirePeerSuspension(peerId, suspendedAt);
+    }
+    for (const [peerId, navigatedAt] of providerLogoutNavigations) {
+      if (!navigations.has(peerId))
+        navigations.set(peerId, navigatedAt);
+    }
+    for (const [peerId, navigatedAt] of navigations) {
+      if (isProviderLogoutNavigationCurrent(navigatedAt, now))
+        markProviderLogoutNavigating(peerId, navigatedAt);
+      else
+        expireProviderLogoutNavigation(peerId, navigatedAt);
     }
     for (const [peerId, seenAt] of peers) {
       if (seenAt > now ||
@@ -820,6 +980,20 @@
       removeLegacyCleanupAcknowledgements();
       if (!storageListenerInstalled) {
         window.addEventListener('storage', event => {
+          if (event.key?.startsWith(
+              providerLogoutNavigationKeyPrefix)) {
+            const peerId = event.key.slice(
+              providerLogoutNavigationKeyPrefix.length);
+            if (!peerId) return;
+            if (event.newValue === null) {
+              providerLogoutNavigations.delete(peerId);
+            } else {
+              markProviderLogoutNavigating(
+                peerId,
+                Number(event.newValue));
+            }
+            return;
+          }
           if (event.key?.startsWith(suspendedKeyPrefix)) {
             const peerId = event.key.slice(suspendedKeyPrefix.length);
             if (!peerId || peerId === tabId) return;
@@ -864,10 +1038,14 @@
       }
       if (!pagehideListenerInstalled) {
         window.addEventListener('pagehide', event => {
-          if (event?.persisted === true)
+          if (ownsPendingProviderLogoutClaim()) {
+            persistProviderLogoutNavigation(tabId);
             suspendPresence();
-          else
+          } else if (event?.persisted === true) {
+            suspendPresence();
+          } else {
             retirePresence();
+          }
         });
         pagehideListenerInstalled = true;
       }
@@ -888,6 +1066,7 @@
             return false;
           }
           confirmPeerSuspendedCleanup(tabId);
+          confirmProviderLogoutNavigationCleanup(tabId);
           presenceSuspended = false;
           publishPresence(true);
           return true;
@@ -992,13 +1171,18 @@
           sharedClaim &&
           sharedClaim.SignOutGeneration ===
             expectedSignOutGeneration &&
+          sharedClaim.TabId !== tabId &&
           (peers.has(sharedClaim.TabId) ||
            suspendedPeers.has(sharedClaim.TabId));
-        if (sharedClaim &&
-            sharedClaim.SignOutGeneration ===
-              expectedSignOutGeneration &&
-            !isSameTabRecovery &&
-            isOwnedByLivePeer) {
+        const isPreservedAcrossProviderNavigation =
+          sharedClaim &&
+          sharedClaim.SignOutGeneration ===
+            expectedSignOutGeneration &&
+          sharedClaim.TabId !== tabId &&
+          providerLogoutNavigations.has(sharedClaim.TabId);
+        if (isOwnedByLivePeer ||
+            (isPreservedAcrossProviderNavigation &&
+             !isSameTabRecovery)) {
           return false;
         }
 
@@ -1015,7 +1199,12 @@
         } catch {
         }
         localProviderLogoutClaim = claim;
-        return persistSharedTakeoverClaim(claim);
+        const persisted = persistSharedTakeoverClaim(claim);
+        if (persisted &&
+            sharedClaim?.TabId &&
+            sharedClaim.TabId !== tabId)
+          confirmProviderLogoutNavigationCleanup(sharedClaim.TabId);
+        return persisted;
       });
     },
     hasPendingProviderLogout() {

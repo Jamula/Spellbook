@@ -77,6 +77,11 @@ else
                 errorMessage = "Pending provider logout cleanup failed. Keep this page open and reload to retry.";
                 return;
             }
+            if (cleanupResult == SignOutCleanupResult.RecoveryRequired)
+            {
+                errorMessage = "The previous sign-out could not recover its token revocation safely. Close this tab and reopen Spellbook.";
+                return;
+            }
 
             var pendingLogout = boundary.PendingProviderLogout;
             if (pendingLogout is null)
@@ -87,12 +92,6 @@ else
             if (pendingLogout.IsRemote)
             {
                 errorMessage = "Another browser tab is still completing the sign-out. Keep this page open and reload after that tab finishes.";
-                return;
-            }
-            if (cleanupResult == SignOutCleanupResult.RecoveryRequired &&
-                pendingLogout.LogoutUri is null)
-            {
-                errorMessage = "The previous sign-out could not recover its token revocation safely. Close this tab and reopen Spellbook.";
                 return;
             }
             if (pendingLogout.LogoutUri is not null)
