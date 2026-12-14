@@ -19,6 +19,10 @@ public interface IAccountSessionSignal
     ValueTask<ProviderLogoutPublicationState?> GetLocalProviderLogoutPublicationAsync(
         CancellationToken cancellationToken = default) =>
         ValueTask.FromResult<ProviderLogoutPublicationState?>(null);
+    ValueTask<bool> ClaimPendingProviderLogoutAsync(
+        string expectedSignOutGeneration,
+        CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult(true);
     ValueTask<bool> MarkPendingSignOutCleanupAsync(
         CancellationToken cancellationToken = default) =>
         ValueTask.FromResult(true);
@@ -104,6 +108,14 @@ public sealed class BrowserAccountSessionSignal(IJSRuntime js) : IAccountSession
         js.InvokeAsync<ProviderLogoutPublicationState?>(
             "spellbookAuthSession.getLocalProviderLogoutPublication",
             cancellationToken);
+
+    public ValueTask<bool> ClaimPendingProviderLogoutAsync(
+        string expectedSignOutGeneration,
+        CancellationToken cancellationToken = default) =>
+        js.InvokeAsync<bool>(
+            "spellbookAuthSession.claimPendingProviderLogout",
+            cancellationToken,
+            expectedSignOutGeneration);
 
     public async ValueTask<bool> MarkPendingSignOutCleanupAsync(
         CancellationToken cancellationToken = default)

@@ -303,13 +303,13 @@ public sealed class AccountSessionBoundary
             var hasIncompleteLocalPublication =
                 localPublication?.Completed == false;
             var hasCompletedLocalPublication =
-                hasPendingLogout &&
                 localPublication?.Completed == true;
             if (!hasPendingLogout &&
                 !hasIncompleteLocalPublication &&
                 !hasPendingCleanup)
             {
-                if (pendingProviderLogout is
+                if (hasCompletedLocalPublication ||
+                    pendingProviderLogout is
                     {
                         IsRemote: true
                     } or
@@ -413,13 +413,6 @@ public sealed class AccountSessionBoundary
                 }
                 if (isInterruptedCleanupRecovery)
                 {
-                    if (!await sessionSignal
-                            .ConsumeProviderLogoutRecoveryMarkerAsync(
-                                completionMarker))
-                    {
-                        return false;
-                    }
-
                     pendingProviderLogout = new PendingProviderLogoutRequest(
                         null,
                         "/settings",
@@ -446,25 +439,12 @@ public sealed class AccountSessionBoundary
                         IsRecoveryTakeover: isRecoveryTakeover);
                     LastCrossTabSignalError = new InvalidOperationException(
                         "Provider logout returned before refresh-token revocation was confirmed.");
-                    if (recoveryMarker is not null &&
-                        !await sessionSignal
-                            .ConsumeProviderLogoutRecoveryMarkerAsync(
-                                recoveryMarker))
-                    {
-                        return false;
-                    }
-                    return false;
-                }
-                if (recoveryMarker is not null &&
-                    !await sessionSignal
-                        .ConsumeProviderLogoutRecoveryMarkerAsync(
-                            recoveryMarker))
-                {
                     return false;
                 }
                 if (hasPendingLogout &&
                     !await ClearPendingProviderLogoutAsync(
-                        signOutGeneration))
+                        signOutGeneration,
+                        recoveryMarker))
                     return false;
                 pendingProviderLogout = null;
                 return true;
@@ -506,7 +486,8 @@ public sealed class AccountSessionBoundary
     }
 
     public async Task<bool> ClearPendingProviderLogoutAsync(
-        string? expectedSignOutGeneration = null)
+        string? expectedSignOutGeneration = null,
+        string? expectedRecoveryMarker = null)
     {
         if (sessionSignal is null)
         {
@@ -525,7 +506,8 @@ public sealed class AccountSessionBoundary
             var recoveryMarker =
                 await sessionSignal.GetProviderLogoutRecoveryMarkerAsync();
             var ownsPublication =
-                hasPendingLogout &&
+                (hasPendingLogout ||
+                 !string.IsNullOrWhiteSpace(recoveryMarker)) &&
                 (string.Equals(
                      lastSuccessfulCrossTabPublishGeneration,
                      expectedSignOutGeneration,
@@ -539,7 +521,14 @@ public sealed class AccountSessionBoundary
                  string.Equals(
                      pendingProviderLogout.SignOutGeneration,
                      expectedSignOutGeneration,
-                     StringComparison.Ordinal));
+                     StringComparison.Ordinal) ||
+                 pendingProviderLogout?.IsInterruptedCleanupRecovery == true &&
+                 !string.IsNullOrWhiteSpace(recoveryMarker) &&
+                 (expectedRecoveryMarker is null ||
+                  string.Equals(
+                      recoveryMarker,
+                      expectedRecoveryMarker,
+                      StringComparison.Ordinal)));
             if (!ownsPublication)
             {
                 LastCrossTabSignalError = new InvalidOperationException(
@@ -552,14 +541,32 @@ public sealed class AccountSessionBoundary
                     "Provider logout cannot be cleared before refresh-token revocation completes.");
                 return false;
             }
-            if (!string.IsNullOrWhiteSpace(recoveryMarker) &&
-                !await sessionSignal.ConsumeProviderLogoutRecoveryMarkerAsync(
-                    recoveryMarker))
+            if (expectedRecoveryMarker is not null &&
+                !string.Equals(
+                    recoveryMarker,
+                    expectedRecoveryMarker,
+                    StringComparison.Ordinal))
             {
+                LastCrossTabSignalError = new InvalidOperationException(
+                    "The provider logout recovery marker changed during finalization.");
+                return false;
+            }
+            if (hasPendingLogout &&
+                !await sessionSignal.ClaimPendingProviderLogoutAsync(
+                    expectedSignOutGeneration))
+            {
+                LastCrossTabSignalError = new InvalidOperationException(
+                    "Another browser tab already owns provider logout recovery.");
                 return false;
             }
             if (!await sessionSignal.ClearPendingProviderLogoutAsync(
                     expectedSignOutGeneration))
+            {
+                return false;
+            }
+            if (!string.IsNullOrWhiteSpace(recoveryMarker) &&
+                !await sessionSignal.ConsumeProviderLogoutRecoveryMarkerAsync(
+                    recoveryMarker))
             {
                 return false;
             }
@@ -978,22 +985,20 @@ public sealed class AccountSessionBoundary
                         expectedGeneration;
                     return true;
                 }
-                var takeoverMarker =
-                    await sessionSignal.EnsureProviderLogoutRecoveryMarkerAsync();
-                if (string.IsNullOrWhiteSpace(takeoverMarker))
-                    return false;
-                pendingProviderLogout = pending with
-                {
-                    LogoutUri = BuildLogoutUri(takeoverMarker),
-                    IsRemote = false,
-                    SignOutGeneration = expectedGeneration,
-                    IsRecoveryTakeover = true
-                };
-                remoteLogoutTakeoverCandidateGeneration = null;
-                return true;
+                return await PrepareProviderLogoutTakeoverAsync(
+                    pending,
+                    expectedGeneration,
+                    replaceRecoveryMarker: true);
             }
             if (pending.IsRecoveryTakeover)
-                return true;
+            {
+                var expectedGeneration =
+                    await sessionSignal.GetSignOutMarkerAsync();
+                return await PrepareProviderLogoutTakeoverAsync(
+                    pending,
+                    expectedGeneration,
+                    replaceRecoveryMarker: false);
+            }
             if (pending.IsInterruptedCleanupRecovery)
             {
                 var recoveryMarker =
@@ -1037,6 +1042,115 @@ public sealed class AccountSessionBoundary
         }
 
         return await PublishCrossTabSignOutAsync();
+    }
+
+    private async Task<bool> PrepareProviderLogoutTakeoverAsync(
+        PendingProviderLogoutRequest pending,
+        string expectedSignOutGeneration,
+        bool replaceRecoveryMarker)
+    {
+        var recoveryMarker =
+            await sessionSignal!.GetProviderLogoutRecoveryMarkerAsync();
+        var hasPendingLogout =
+            await sessionSignal.HasPendingProviderLogoutAsync();
+        var currentGeneration =
+            await sessionSignal.GetSignOutMarkerAsync();
+        if (!hasPendingLogout)
+        {
+            if (!string.IsNullOrWhiteSpace(recoveryMarker) &&
+                !await sessionSignal.ConsumeProviderLogoutRecoveryMarkerAsync(
+                    recoveryMarker))
+            {
+                return false;
+            }
+            pendingProviderLogout = null;
+            remoteLogoutTakeoverCandidateGeneration = null;
+            return true;
+        }
+        if (string.IsNullOrWhiteSpace(expectedSignOutGeneration) ||
+            !string.Equals(
+                pending.SignOutGeneration,
+                expectedSignOutGeneration,
+                StringComparison.Ordinal) ||
+            !string.Equals(
+                expectedSignOutGeneration,
+                currentGeneration,
+                StringComparison.Ordinal))
+        {
+            if (!string.IsNullOrWhiteSpace(recoveryMarker) &&
+                !await sessionSignal.ConsumeProviderLogoutRecoveryMarkerAsync(
+                    recoveryMarker))
+            {
+                return false;
+            }
+            pendingProviderLogout = pending with
+            {
+                LogoutUri = null,
+                IsRemote = true,
+                SignOutGeneration = currentGeneration,
+                IsRecoveryTakeover = false
+            };
+            remoteLogoutTakeoverCandidateGeneration = null;
+            return true;
+        }
+
+        if (!await sessionSignal.ClaimPendingProviderLogoutAsync(
+                expectedSignOutGeneration))
+        {
+            LastCrossTabSignalError = new InvalidOperationException(
+                "Another browser tab already owns provider logout recovery.");
+            return false;
+        }
+
+        if (replaceRecoveryMarker &&
+            !string.IsNullOrWhiteSpace(recoveryMarker) &&
+            !await sessionSignal.ConsumeProviderLogoutRecoveryMarkerAsync(
+                recoveryMarker))
+        {
+            return false;
+        }
+        if (replaceRecoveryMarker ||
+            string.IsNullOrWhiteSpace(recoveryMarker))
+        {
+            recoveryMarker =
+                await sessionSignal.EnsureProviderLogoutRecoveryMarkerAsync();
+        }
+        if (string.IsNullOrWhiteSpace(recoveryMarker))
+            return false;
+
+        currentGeneration =
+            await sessionSignal.GetSignOutMarkerAsync();
+        if (!await sessionSignal.HasPendingProviderLogoutAsync() ||
+            !string.Equals(
+                expectedSignOutGeneration,
+                currentGeneration,
+                StringComparison.Ordinal))
+        {
+            if (!await sessionSignal.ConsumeProviderLogoutRecoveryMarkerAsync(
+                    recoveryMarker))
+            {
+                return false;
+            }
+            pendingProviderLogout = pending with
+            {
+                LogoutUri = null,
+                IsRemote = true,
+                SignOutGeneration = currentGeneration,
+                IsRecoveryTakeover = false
+            };
+            remoteLogoutTakeoverCandidateGeneration = null;
+            return true;
+        }
+
+        pendingProviderLogout = pending with
+        {
+            LogoutUri = BuildLogoutUri(recoveryMarker),
+            IsRemote = false,
+            SignOutGeneration = expectedSignOutGeneration,
+            IsRecoveryTakeover = true
+        };
+        remoteLogoutTakeoverCandidateGeneration = null;
+        return true;
     }
 
     public async Task<bool> EnsureCrossTabSubscriptionAsync()

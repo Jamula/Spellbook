@@ -378,6 +378,9 @@ public sealed class AccountAuthTests
         TestChecks.IsTrue(await signal.ClearPendingProviderLogoutAsync("expected-generation"));
         TestChecks.AreEqual("marker-generation", await signal.GetSignOutMarkerAsync());
         TestChecks.AreEqual(runtime.Publication, await signal.GetLocalProviderLogoutPublicationAsync());
+        TestChecks.IsTrue(
+            await signal.ClaimPendingProviderLogoutAsync(
+                "claim-generation"));
         TestChecks.IsTrue(await signal.MarkPendingSignOutCleanupAsync());
         TestChecks.IsTrue(await signal.HasPendingSignOutCleanupAsync());
         TestChecks.IsTrue(await signal.ClearPendingSignOutCleanupAsync());
@@ -412,6 +415,7 @@ public sealed class AccountAuthTests
                 "spellbookAuthSession.clearPendingProviderLogout",
                 "spellbookAuthSession.getSignOutGeneration",
                 "spellbookAuthSession.getLocalProviderLogoutPublication",
+                "spellbookAuthSession.claimPendingProviderLogout",
                 "sessionStorage.setItem",
                 "sessionStorage.getItem",
                 "sessionStorage.getItem",
@@ -437,6 +441,40 @@ public sealed class AccountAuthTests
             clearInvocations
                 .Select(call => TestChecks.Single(call.Arguments))
                 .ToArray());
+        TestChecks.AreEqual(
+            "claim-generation",
+            TestChecks.Single(
+                runtime.Invocations.Single(call =>
+                    call.Identifier ==
+                    "spellbookAuthSession.claimPendingProviderLogout").Arguments));
+    }
+
+    [TestMethod]
+    public async Task AccountSessionSignalDefaultsRemainSafeForLegacyAdapters()
+    {
+        IAccountSessionSignal signal = new LegacyAccountSessionSignal();
+
+        TestChecks.IsFalse(await signal.HasPendingProviderLogoutAsync());
+        TestChecks.IsTrue(
+            await signal.ClearPendingProviderLogoutAsync("legacy-generation"));
+        TestChecks.AreEqual(
+            string.Empty,
+            await signal.GetSignOutMarkerAsync());
+        TestChecks.IsNull(
+            await signal.GetLocalProviderLogoutPublicationAsync());
+        TestChecks.IsTrue(
+            await signal.ClaimPendingProviderLogoutAsync(
+                "legacy-generation"));
+        TestChecks.IsTrue(await signal.MarkPendingSignOutCleanupAsync());
+        TestChecks.IsFalse(await signal.HasPendingSignOutCleanupAsync());
+        TestChecks.IsTrue(await signal.ClearPendingSignOutCleanupAsync());
+        TestChecks.IsNull(
+            await signal.GetProviderLogoutRecoveryMarkerAsync());
+        TestChecks.IsNull(
+            await signal.EnsureProviderLogoutRecoveryMarkerAsync());
+        TestChecks.IsTrue(
+            await signal.ConsumeProviderLogoutRecoveryMarkerAsync(
+                "legacy-marker"));
     }
 
     [TestMethod]
@@ -888,10 +926,11 @@ public sealed class AccountAuthTests
             CancellationToken cancellationToken,
             object?[]? args)
         {
+            var arguments = args ?? [];
             Invocations.Add(new JsInvocation(
                 identifier,
                 cancellationToken,
-                args ?? []));
+                arguments));
             cancellationToken.ThrowIfCancellationRequested();
             if (identifier == "spellbookAuthSession.subscribe" &&
                 SubscribeException is not null)
@@ -904,11 +943,12 @@ public sealed class AccountAuthTests
                 "spellbookAuthSession.publishSignOut" => PublishResult,
                 "spellbookAuthSession.hasPendingProviderLogout" => HasPendingResult,
                 "spellbookAuthSession.clearPendingProviderLogout" =>
-                    args?.FirstOrDefault()?.ToString() == ExpectedClearGeneration,
+                    arguments.FirstOrDefault()?.ToString() == ExpectedClearGeneration,
+                "spellbookAuthSession.claimPendingProviderLogout" => true,
                 "spellbookAuthSession.getSignOutGeneration" => SignOutMarker,
                 "spellbookAuthSession.getLocalProviderLogoutPublication" => Publication,
                 "sessionStorage.getItem" =>
-                    args?.FirstOrDefault()?.ToString() ==
+                    arguments.FirstOrDefault()?.ToString() ==
                         "spellbook.auth.session.provider-logout-recovery.v1"
                         ? ProviderLogoutRecoveryMarker
                         : PendingCleanup ? "1" : null,
@@ -916,11 +956,11 @@ public sealed class AccountAuthTests
             };
             if (identifier == "sessionStorage.setItem")
             {
-                if (args?.FirstOrDefault()?.ToString() ==
+                if (arguments.FirstOrDefault()?.ToString() ==
                     "spellbook.auth.session.provider-logout-recovery.v1")
                 {
                     ProviderLogoutRecoveryMarker =
-                        args.Skip(1).FirstOrDefault()?.ToString();
+                        arguments.Skip(1).FirstOrDefault()?.ToString();
                 }
                 else
                 {
@@ -929,7 +969,7 @@ public sealed class AccountAuthTests
             }
             else if (identifier == "sessionStorage.removeItem")
             {
-                if (args?.FirstOrDefault()?.ToString() ==
+                if (arguments.FirstOrDefault()?.ToString() ==
                     "spellbook.auth.session.provider-logout-recovery.v1")
                 {
                     ProviderLogoutRecoveryMarker = null;
@@ -947,6 +987,18 @@ public sealed class AccountAuthTests
         string Identifier,
         CancellationToken CancellationToken,
         object?[] Arguments);
+
+    private sealed class LegacyAccountSessionSignal : IAccountSessionSignal
+    {
+        public Task SubscribeAsync(
+            Func<Task> onRemoteSignOut,
+            CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public ValueTask<string> PublishSignOutAsync(
+            CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult("legacy-generation");
+    }
 
     private sealed class FakeSettingsStorage : IJSRuntime
     {

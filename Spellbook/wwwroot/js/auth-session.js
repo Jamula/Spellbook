@@ -5,6 +5,10 @@
   const logoutIntentKey = 'spellbook.auth.session.provider-logout-pending.v1';
   const localPublicationKey =
     'spellbook.auth.session.local-provider-logout-publication.v1';
+  const takeoverClaimKey =
+    'spellbook.auth.session.provider-logout-takeover-claim.v1';
+  const localTakeoverClaimKey =
+    'spellbook.auth.session.local-provider-logout-takeover-claim.v1';
   const storageProbeKey = 'spellbook.auth.session.persistence-probe.v1';
   const cookieProbeName = 'spellbook-auth-persistence-probe';
   const presenceKeyPrefix = 'spellbook.auth.session.presence.v1.';
@@ -116,6 +120,63 @@
     }
   }
 
+  function getTakeoverClaim(storage, key) {
+    try {
+      const claim = JSON.parse(storage?.getItem(key) || 'null');
+      return claim &&
+          typeof claim.SignOutGeneration === 'string' &&
+          typeof claim.TabId === 'string'
+        ? claim
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function persistTakeoverClaim(storage, key, claim) {
+    try {
+      const serialized = JSON.stringify(claim);
+      storage.setItem(key, serialized);
+      return storage.getItem(key) === serialized;
+    } catch {
+      return false;
+    }
+  }
+
+  function persistLocalProviderLogoutClaim(marker) {
+    const claim = {
+      SignOutGeneration: marker,
+      TabId: tabId
+    };
+    try {
+      persistTakeoverClaim(
+        localStorage,
+        takeoverClaimKey,
+        claim);
+    } catch {
+    }
+    if (typeof globalThis.sessionStorage === 'undefined')
+      return;
+    try {
+      persistTakeoverClaim(
+        globalThis.sessionStorage,
+        localTakeoverClaimKey,
+        claim);
+    } catch {
+    }
+  }
+
+  function clearTakeoverClaim() {
+    try {
+      localStorage.removeItem(takeoverClaimKey);
+    } catch {
+    }
+    try {
+      globalThis.sessionStorage?.removeItem(localTakeoverClaimKey);
+    } catch {
+    }
+  }
+
   function persistMarker(marker) {
     let storageStored = false;
     try {
@@ -204,6 +265,7 @@
         'spellbook-auth-provider-logout-pending=; Path=/; Max-Age=0; SameSite=Lax';
     } catch {
     }
+    clearTakeoverClaim();
     return !hasLogoutIntent();
   }
 
@@ -733,6 +795,7 @@
             throw new Error(
               'The local sign-out publication could not be persisted.');
           }
+          persistLocalProviderLogoutClaim(marker);
           const intentStored = setLogoutIntent(marker);
           const persistedState = persistMarker(marker);
           return { intentStored, ...persistedState };
@@ -760,6 +823,61 @@
     },
     getLocalProviderLogoutPublication() {
       return getLocalProviderLogoutPublication();
+    },
+    async claimPendingProviderLogout(expectedSignOutGeneration) {
+      return withLogoutIntentLock(() => {
+        const generations = readLogoutIntentGenerations();
+        const durableMarkers = readDurableMarkers();
+        if (expectedSignOutGeneration === '' ||
+            expectedSignOutGeneration !== selectMarker(durableMarkers) ||
+            generations.length === 0 ||
+            generations.some(
+              generation => generation !== expectedSignOutGeneration)) {
+          return false;
+        }
+
+        refreshPeerMembership();
+        const sharedClaim = getTakeoverClaim(
+          localStorage,
+          takeoverClaimKey);
+        const localClaim = getTakeoverClaim(
+          globalThis.sessionStorage,
+          localTakeoverClaimKey);
+        const isSameTabRecovery =
+          sharedClaim &&
+          localClaim &&
+          sharedClaim.SignOutGeneration ===
+            expectedSignOutGeneration &&
+          localClaim.SignOutGeneration ===
+            expectedSignOutGeneration &&
+          sharedClaim.TabId === localClaim.TabId;
+        const isOwnedByLivePeer =
+          sharedClaim &&
+          sharedClaim.SignOutGeneration ===
+            expectedSignOutGeneration &&
+          (peers.has(sharedClaim.TabId) ||
+           suspendedPeers.has(sharedClaim.TabId));
+        if (sharedClaim &&
+            sharedClaim.SignOutGeneration ===
+              expectedSignOutGeneration &&
+            !isSameTabRecovery &&
+            isOwnedByLivePeer) {
+          return false;
+        }
+
+        const claim = {
+          SignOutGeneration: expectedSignOutGeneration,
+          TabId: tabId
+        };
+        return persistTakeoverClaim(
+            localStorage,
+            takeoverClaimKey,
+            claim) &&
+          persistTakeoverClaim(
+            globalThis.sessionStorage,
+            localTakeoverClaimKey,
+            claim);
+      });
     },
     hasPendingProviderLogout() {
       return hasLogoutIntent();

@@ -1823,6 +1823,95 @@ test('provider logout intent clear rejects an undurable newer intent', async () 
     true);
 });
 
+test('provider logout takeover claim survives reload and is exclusive', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map([
+    ['spellbook.auth.session.sign-out-generation.v1', 'old-marker'],
+    ['spellbook.auth.session.provider-logout-pending.v1', 'old-marker']
+  ]);
+  const tabStorage = new Map();
+  const localStorage = {
+    getItem(key) {
+      return values.has(key) ? values.get(key) : null;
+    },
+    setItem(key, value) {
+      values.set(key, String(value));
+    },
+    removeItem(key) {
+      values.delete(key);
+    },
+    get length() {
+      return values.size;
+    },
+    key(index) {
+      return [...values.keys()][index] ?? null;
+    }
+  };
+  const sessionStorage = {
+    getItem(key) {
+      return tabStorage.has(key) ? tabStorage.get(key) : null;
+    },
+    setItem(key, value) {
+      tabStorage.set(key, String(value));
+    },
+    removeItem(key) {
+      tabStorage.delete(key);
+    }
+  };
+  const context = vm.createContext({
+    window: { addEventListener() {} },
+    document: { cookie: '' },
+    localStorage,
+    sessionStorage,
+    navigator: { locks: { request: (_name, action) => action() } },
+    console,
+    Date,
+    Math
+  });
+  vm.runInContext(script, context);
+
+  assert.equal(
+    await context.window.spellbookAuthSession.claimPendingProviderLogout(
+      'old-marker'),
+    true);
+  assert.equal(
+    await context.window.spellbookAuthSession.claimPendingProviderLogout(
+      'old-marker'),
+    true);
+  const claim = JSON.parse(values.get(
+    'spellbook.auth.session.provider-logout-takeover-claim.v1'));
+  values.set(
+    `spellbook.auth.session.presence.v1.${claim.TabId}`,
+    String(Date.now()));
+
+  const secondTabStorage = new Map();
+  const secondContext = vm.createContext({
+    window: { addEventListener() {} },
+    document: { cookie: '' },
+    localStorage,
+    sessionStorage: {
+      getItem(key) {
+        return secondTabStorage.has(key) ? secondTabStorage.get(key) : null;
+      },
+      setItem(key, value) {
+        secondTabStorage.set(key, String(value));
+      },
+      removeItem(key) {
+        secondTabStorage.delete(key);
+      }
+    },
+    navigator: { locks: { request: (_name, action) => action() } },
+    console,
+    Date,
+    Math
+  });
+  vm.runInContext(script, secondContext);
+  assert.equal(
+    await secondContext.window.spellbookAuthSession
+      .claimPendingProviderLogout('old-marker'),
+    false);
+});
+
 test('cross-tab sign-out uses one canonical marker across storage fallback', async () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const values = new Map([
