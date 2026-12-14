@@ -6,6 +6,8 @@ public sealed class AccountSessionBoundary
 {
     private const string ProviderLogoutCompletionFragmentPrefix =
         "spellbook-provider-logout-complete=";
+    private const string InterruptedCleanupRecoveryMarker =
+        "interrupted-cleanup-recovery";
     private const string GuestDefaultMessage = "Using Spellbook in guest mode. Decks stay in this browser.";
     private const string UnconfiguredMessage = "Account sign-in is unavailable in this release. Your local decks remain available in guest mode.";
     private const string ExpiredMessage = "Your session expired. Sign in again to access account features; local decks remain untouched.";
@@ -26,6 +28,8 @@ public sealed class AccountSessionBoundary
     private readonly List<Task> signOutRevocationTasks = [];
     private readonly List<Task> pendingCodeExchangeTasks = [];
     private readonly List<RetainedRefreshGrant> retainedRefreshGrants = [];
+    private Task<bool>? pendingCleanupPersistenceTask;
+    private bool ownsPendingCleanupRecovery;
 
     private AuthSessionState state = new(AccountSessionStatus.Guest, null, null, GuestDefaultMessage);
     private PkceAuthRequest? pendingRequest;
@@ -266,30 +270,69 @@ public sealed class AccountSessionBoundary
         if (sessionSignal is null)
             return true;
 
-        if (!await sessionSignal.HasPendingProviderLogoutAsync())
+        var localPublication =
+            await sessionSignal.GetLocalProviderLogoutPublicationAsync();
+        var hasPendingLogout =
+            await sessionSignal.HasPendingProviderLogoutAsync();
+        var hasPendingCleanup =
+            await sessionSignal.HasPendingSignOutCleanupAsync();
+        var hasIncompleteLocalPublication =
+            localPublication?.Completed == false;
+        if (!hasPendingLogout &&
+            !hasIncompleteLocalPublication &&
+            !hasPendingCleanup)
         {
             if (pendingProviderLogout?.IsRemote == true)
                 pendingProviderLogout = null;
             return true;
         }
 
-        var completionMarker = await sessionSignal.GetSignOutMarkerAsync();
+        var sharedCompletionMarker = hasPendingLogout
+            ? await sessionSignal.GetSignOutMarkerAsync()
+            : string.Empty;
+        var completionMarker = !string.IsNullOrWhiteSpace(sharedCompletionMarker)
+            ? sharedCompletionMarker
+            : hasIncompleteLocalPublication
+                ? localPublication!.SignOutGeneration
+                : InterruptedCleanupRecoveryMarker;
         if (string.IsNullOrWhiteSpace(completionMarker))
+        {
+            if (hasPendingCleanup)
+            {
+                pendingProviderLogout = new PendingProviderLogoutRequest(
+                    BuildLogoutUri(),
+                    "/settings",
+                    IsRemote: false,
+                    SignOutGeneration: null);
+                return true;
+            }
             return false;
+        }
 
         if (IsProviderLogoutCompletion(
                 providerLogoutReturnUri,
                 completionMarker))
         {
-            return await ClearPendingProviderLogoutAsync(completionMarker);
+            if (hasPendingLogout &&
+                !await ClearPendingProviderLogoutAsync(completionMarker))
+                return false;
+            if (!hasPendingLogout && hasPendingCleanup)
+            {
+                if (!await ClearPendingSignOutCleanupAsync())
+                    return false;
+                pendingProviderLogout = null;
+            }
+            return true;
         }
 
-        var localPublication =
-            await sessionSignal.GetLocalProviderLogoutPublicationAsync();
-        var isRemote = !string.Equals(
-            localPublication?.SignOutGeneration,
-            completionMarker,
-            StringComparison.Ordinal);
+        var localGeneration = localPublication?.SignOutGeneration;
+        var isRemote = hasPendingLogout &&
+            localPublication is null ||
+            localPublication is not null &&
+            !string.Equals(
+                localGeneration,
+                completionMarker,
+                StringComparison.Ordinal);
         if (isRemote && pendingProviderLogout?.IsRemote == false)
             return true;
 
@@ -299,11 +342,6 @@ public sealed class AccountSessionBoundary
                 completionMarker,
                 StringComparison.Ordinal))
         {
-            if (!await sessionSignal.HasPendingProviderLogoutAsync())
-            {
-                pendingProviderLogout = null;
-                return true;
-            }
             pendingProviderLogout = new PendingProviderLogoutRequest(
                 BuildLogoutUri(completionMarker),
                 "/settings",
@@ -336,6 +374,8 @@ public sealed class AccountSessionBoundary
             {
                 return false;
             }
+            if (!await ClearPendingSignOutCleanupAsync())
+                return false;
             pendingProviderLogout = null;
             LastCrossTabSignalError = null;
             return true;
@@ -619,6 +659,16 @@ public sealed class AccountSessionBoundary
         CancellationToken cancellationToken,
         bool publishCrossTab)
     {
+        bool hasRetainedRevocationWork;
+        lock (revocationSync)
+        {
+            hasRetainedRevocationWork = retainedRefreshGrants.Count > 0;
+        }
+        var hadRevocationWork =
+            tokenClient is not null &&
+            (refreshToken is not null || hasRetainedRevocationWork);
+        if (hadRevocationWork)
+            EnsurePendingSignOutCleanupPersistence();
         var revocationConfiguration = configuration;
         var refreshTokenToRevoke = refreshToken;
         var revocationAccountKey = state.Identity?.AccountKey;
@@ -661,7 +711,14 @@ public sealed class AccountSessionBoundary
             catch (OperationCanceledException)
             {
                 if (publishCrossTab)
+                {
                     await PublishCrossTabSignOutAsync();
+                }
+                else if (!await PersistPendingSignOutCleanupAsync())
+                {
+                    throw new InvalidOperationException(
+                        "The browser could not persist sign-out cleanup recovery state.");
+                }
                 throw;
             }
             catch (JSException ex)
@@ -704,6 +761,14 @@ public sealed class AccountSessionBoundary
         if (pendingProviderLogout is { } pending)
         {
             if (pending.IsRemote)
+                return true;
+            if (string.Equals(
+                    pending.SignOutGeneration,
+                    InterruptedCleanupRecoveryMarker,
+                    StringComparison.Ordinal))
+                return true;
+            if (pending.LogoutUri is null &&
+                pending.SignOutGeneration is null)
                 return true;
 
             var currentGeneration =
@@ -748,6 +813,8 @@ public sealed class AccountSessionBoundary
 
         if (!await EnsureCrossTabSubscriptionAsync())
             return false;
+        if (!await PersistPendingSignOutCleanupAsync())
+            return false;
         try
         {
             lastSuccessfulCrossTabPublishGeneration =
@@ -789,10 +856,55 @@ public sealed class AccountSessionBoundary
         if (maximumWait <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(maximumWait), "The maximum wait must be positive.");
 
-        if (tokenClient is null)
-            return SignOutCleanupResult.Completed;
-
         QueueRetainedRefreshGrantsForRevocation();
+        Task[] initialCodeExchanges;
+        Task[] initialRevocations;
+        lock (revocationSync)
+        {
+            initialCodeExchanges = [.. pendingCodeExchangeTasks];
+            initialRevocations = [.. signOutRevocationTasks];
+        }
+        var hasInMemoryWork =
+            initialCodeExchanges.Length > 0 ||
+            initialRevocations.Length > 0;
+        bool ownsPendingRecovery;
+        lock (revocationSync)
+        {
+            ownsPendingRecovery = ownsPendingCleanupRecovery;
+        }
+
+        if (!await PersistPendingSignOutCleanupAsync())
+            return SignOutCleanupResult.Failed;
+
+        var hasPersistedRecovery = false;
+        if (sessionSignal is not null)
+        {
+            try
+            {
+                hasPersistedRecovery =
+                    await sessionSignal.HasPendingSignOutCleanupAsync();
+            }
+            catch (Exception ex) when (ex is JSException or InvalidOperationException)
+            {
+                LastCrossTabSignalError = ex;
+                return SignOutCleanupResult.Failed;
+            }
+        }
+
+        if (hasPersistedRecovery &&
+            !hasInMemoryWork &&
+            !ownsPendingRecovery)
+        {
+            return SignOutCleanupResult.RecoveryRequired;
+        }
+
+        if (tokenClient is null)
+        {
+            return await ClearPendingSignOutCleanupAsync()
+                ? SignOutCleanupResult.Completed
+                : SignOutCleanupResult.Failed;
+        }
+
         using var timeout = new CancellationTokenSource(maximumWait, timeProvider);
         using var linkedCancellation =
             CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
@@ -820,10 +932,12 @@ public sealed class AccountSessionBoundary
                 await Task.WhenAll(revocations).WaitAsync(linkedCancellation.Token);
             lock (revocationSync)
             {
-                return retainedRefreshGrants.Count == 0
-                    ? SignOutCleanupResult.Completed
-                    : SignOutCleanupResult.Failed;
+                if (retainedRefreshGrants.Count > 0)
+                    return SignOutCleanupResult.Failed;
             }
+            return await ClearPendingSignOutCleanupAsync()
+                ? SignOutCleanupResult.Completed
+                : SignOutCleanupResult.Failed;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -916,6 +1030,7 @@ public sealed class AccountSessionBoundary
         if (tokenClient is null || string.IsNullOrWhiteSpace(refreshTokenToRevoke))
             return;
 
+        EnsurePendingSignOutCleanupPersistence();
         var revocation = RevokeRefreshTokenWhenSafeAsync(
             revocationConfiguration,
             refreshTokenToRevoke,
@@ -979,6 +1094,7 @@ public sealed class AccountSessionBoundary
         string refreshTokenToRevoke,
         string? revocationAccountKey)
     {
+        EnsurePendingSignOutCleanupPersistence();
         lock (revocationSync)
         {
             if (retainedRefreshGrants.Any(grant =>
@@ -996,6 +1112,71 @@ public sealed class AccountSessionBoundary
                 refreshTokenToRevoke,
                 revocationAccountKey));
         }
+    }
+
+    private void EnsurePendingSignOutCleanupPersistence()
+    {
+        lock (revocationSync)
+        {
+            ownsPendingCleanupRecovery = true;
+            pendingCleanupPersistenceTask ??= sessionSignal is null
+                ? Task.FromResult(true)
+                : MarkPendingSignOutCleanupAsync();
+        }
+    }
+
+    private async Task<bool> MarkPendingSignOutCleanupAsync() =>
+        await sessionSignal!.MarkPendingSignOutCleanupAsync();
+
+    private async Task<bool> PersistPendingSignOutCleanupAsync()
+    {
+        Task<bool>? persistenceTask;
+        lock (revocationSync)
+        {
+            persistenceTask = pendingCleanupPersistenceTask;
+        }
+        if (persistenceTask is null)
+            return true;
+
+        try
+        {
+            if (await persistenceTask)
+                return true;
+        }
+        catch (Exception ex) when (ex is JSException or InvalidOperationException)
+        {
+            LastCrossTabSignalError = ex;
+        }
+
+        lock (revocationSync)
+        {
+            pendingCleanupPersistenceTask = null;
+        }
+        return false;
+    }
+
+    private async Task<bool> ClearPendingSignOutCleanupAsync()
+    {
+        if (sessionSignal is not null)
+        {
+            try
+            {
+                if (!await sessionSignal.ClearPendingSignOutCleanupAsync())
+                    return false;
+            }
+            catch (Exception ex) when (ex is JSException or InvalidOperationException)
+            {
+                LastCrossTabSignalError = ex;
+                return false;
+            }
+        }
+
+        lock (revocationSync)
+        {
+            ownsPendingCleanupRecovery = false;
+            pendingCleanupPersistenceTask = null;
+        }
+        return true;
     }
 
     private void QueueRetainedRefreshGrantsForRevocation()
@@ -1183,5 +1364,6 @@ public enum SignOutCleanupResult
 {
     Completed,
     TimedOut,
-    Failed
+    Failed,
+    RecoveryRequired
 }

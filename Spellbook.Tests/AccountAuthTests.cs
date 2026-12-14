@@ -378,6 +378,10 @@ public sealed class AccountAuthTests
         TestChecks.IsTrue(await signal.ClearPendingProviderLogoutAsync("expected-generation"));
         TestChecks.AreEqual("marker-generation", await signal.GetSignOutMarkerAsync());
         TestChecks.AreEqual(runtime.Publication, await signal.GetLocalProviderLogoutPublicationAsync());
+        TestChecks.IsTrue(await signal.MarkPendingSignOutCleanupAsync());
+        TestChecks.IsTrue(await signal.HasPendingSignOutCleanupAsync());
+        TestChecks.IsTrue(await signal.ClearPendingSignOutCleanupAsync());
+        TestChecks.IsFalse(await signal.HasPendingSignOutCleanupAsync());
 
         var identifiers = runtime.Invocations.Select(call => call.Identifier).ToArray();
         CollectionAssert.AreEqual(
@@ -389,7 +393,13 @@ public sealed class AccountAuthTests
                 "spellbookAuthSession.clearPendingProviderLogout",
                 "spellbookAuthSession.clearPendingProviderLogout",
                 "spellbookAuthSession.getSignOutGeneration",
-                "spellbookAuthSession.getLocalProviderLogoutPublication"
+                "spellbookAuthSession.getLocalProviderLogoutPublication",
+                "sessionStorage.setItem",
+                "sessionStorage.getItem",
+                "sessionStorage.getItem",
+                "sessionStorage.removeItem",
+                "sessionStorage.getItem",
+                "sessionStorage.getItem"
             },
             identifiers);
         var clearInvocations = runtime.Invocations.Where(
@@ -834,6 +844,7 @@ public sealed class AccountAuthTests
         public string? ExpectedClearGeneration { get; set; }
         public string SignOutMarker { get; set; } = string.Empty;
         public ProviderLogoutPublicationState? Publication { get; set; }
+        public bool PendingCleanup { get; set; }
 
         public ValueTask<TValue> InvokeAsync<TValue>(
             string identifier,
@@ -867,8 +878,13 @@ public sealed class AccountAuthTests
                     args?.FirstOrDefault()?.ToString() == ExpectedClearGeneration,
                 "spellbookAuthSession.getSignOutGeneration" => SignOutMarker,
                 "spellbookAuthSession.getLocalProviderLogoutPublication" => Publication,
+                "sessionStorage.getItem" => PendingCleanup ? "1" : null,
                 _ => null
             };
+            if (identifier == "sessionStorage.setItem")
+                PendingCleanup = true;
+            else if (identifier == "sessionStorage.removeItem")
+                PendingCleanup = false;
             return ValueTask.FromResult(result is null ? default! : (TValue)result);
         }
     }

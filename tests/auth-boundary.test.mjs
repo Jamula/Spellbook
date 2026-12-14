@@ -516,14 +516,26 @@ test('cross-tab auth sign-out publishes only a token-free event marker', async (
     /could not complete sign-out cleanup/i);
 });
 
-test('cross-tab auth sign-out survives exhausted localStorage and invalidates redirected PKCE', async () => {
+test('cross-tab auth sign-out advances a rolled-back generation with cookie fallback', async () => {
   const signalScript = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const transactionScript = readFileSync(new URL('../Spellbook/wwwroot/js/auth-transaction.js', import.meta.url), 'utf8');
   const channels = [];
-  const staleMarker = 'before-sign-out';
+  const now = Date.parse('2026-01-01T00:00:00Z');
+  const staleTimestamp = (now + 1000).toString(36);
+  const staleStorageMarker = `${staleTimestamp}-z-before-sign-out`;
+  const staleCookieMarker = `${staleTimestamp}-a-before-sign-out`;
+  const lockAcquiredTimestamp = (now + 2000).toString(36);
+  const lockAcquiredMarker =
+    `${lockAcquiredTimestamp}-during-lock`;
+  let storageMarker = staleStorageMarker;
   const cookieJar = new Map([
-    ['spellbook-auth-signout-generation', staleMarker]
+    ['spellbook-auth-signout-generation', staleCookieMarker]
   ]);
+  class RolledBackDate extends Date {
+    static now() {
+      return now;
+    }
+  }
 
   class FakeBroadcastChannel {
     constructor(name) {
@@ -571,7 +583,7 @@ test('cross-tab auth sign-out survives exhausted localStorage and invalidates re
     const localStorage = {
       getItem(key) {
         return key === 'spellbook.auth.session.sign-out-generation.v1'
-          ? staleMarker
+          ? storageMarker
           : null;
       },
       setItem() {
@@ -598,9 +610,17 @@ test('cross-tab auth sign-out survives exhausted localStorage and invalidates re
       localStorage,
       sessionStorage,
       location: { protocol: 'https:' },
+      navigator: {
+        locks: {
+          async request(_name, action) {
+            storageMarker = lockAcquiredMarker;
+            return action();
+          }
+        }
+      },
       BroadcastChannel: FakeBroadcastChannel,
       console,
-      Date,
+      Date: RolledBackDate,
       Math,
       setTimeout,
       clearTimeout
@@ -640,6 +660,13 @@ test('cross-tab auth sign-out survives exhausted localStorage and invalidates re
   assert.equal(
     tabB.spellbookAuthTransaction.take(txKey, pkceKey, signOutKey),
     null);
+  const generation =
+    tabA.spellbookAuthSession.getSignOutGeneration();
+  assert.ok(Number.parseInt(generation.split('-')[0], 36) >
+    Number.parseInt(lockAcquiredTimestamp, 36));
+  assert.equal(
+    cookieJar.get('spellbook-auth-signout-generation'),
+    generation);
 });
 
 test('cross-tab auth sign-out falls back when BroadcastChannel publishing throws', async () => {
@@ -1581,6 +1608,44 @@ test('browser sign-out fails closed when Web Locks are unavailable', async () =>
     () => window.spellbookAuthSession.publishSignOut(),
     /requires Web Locks/i);
   assert.equal(window.spellbookAuthSession.hasPendingProviderLogout(), false);
+});
+
+test('browser auth subscription rejects before sign-in without Web Locks', () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map();
+  const window = {
+    addEventListener() {
+    }
+  };
+  const localStorage = {
+    getItem(key) {
+      return values.has(key) ? values.get(key) : null;
+    },
+    setItem(key, value) {
+      values.set(key, String(value));
+    },
+    removeItem(key) {
+      values.delete(key);
+    }
+  };
+  const context = vm.createContext({
+    window,
+    document: { cookie: '' },
+    localStorage,
+    navigator: {},
+    console,
+    Date,
+    Math,
+    setTimeout,
+    clearTimeout
+  });
+  vm.runInContext(script, context);
+
+  assert.throws(
+    () => window.spellbookAuthSession.subscribe({
+      invokeMethodAsync: async () => {}
+    }),
+    /requires Web Locks/i);
 });
 
 test('local provider logout publication state survives a retry reload', async () => {

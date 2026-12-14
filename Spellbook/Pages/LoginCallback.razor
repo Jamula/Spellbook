@@ -81,11 +81,46 @@ else
             var pendingLogout = boundary.PendingProviderLogout
                 ?? throw new InvalidOperationException(
                     "Pending provider logout disappeared.");
+            if (cleanupResult == SignOutCleanupResult.RecoveryRequired &&
+                pendingLogout.LogoutUri is null)
+            {
+                errorMessage = "The previous sign-out could not recover its token revocation safely. Close this tab and reopen Spellbook.";
+                return;
+            }
             if (pendingLogout.LogoutUri is not null)
             {
                 Navigation.NavigateTo(
                     pendingLogout.LogoutUri.AbsoluteUri,
                     forceLoad: true);
+                return;
+            }
+        }
+        else
+        {
+            var cleanupResult =
+                await boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
+            if (cleanupResult == SignOutCleanupResult.TimedOut)
+            {
+                errorMessage = "The previous sign-out cleanup is still finishing. Keep this page open and reload to retry.";
+                return;
+            }
+            if (cleanupResult == SignOutCleanupResult.Failed)
+            {
+                errorMessage = "The previous sign-out cleanup failed. Return to Settings and retry sign-out.";
+                return;
+            }
+            if (cleanupResult == SignOutCleanupResult.RecoveryRequired)
+            {
+                var recoveryUri = boundary.BuildLogoutUri();
+                boundary.DeferProviderLogout(recoveryUri, "/settings");
+                if (recoveryUri is not null)
+                {
+                    Navigation.NavigateTo(
+                        recoveryUri.AbsoluteUri,
+                        forceLoad: true);
+                    return;
+                }
+                errorMessage = "The previous sign-out could not recover its token revocation safely. Close this tab and reopen Spellbook.";
                 return;
             }
         }

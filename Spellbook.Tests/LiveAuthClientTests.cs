@@ -1963,6 +1963,56 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public async Task RestoredIncompleteLocalPublicationRetriesWithoutSharedIntent()
+    {
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingProviderLogoutIntent = false,
+            LocalPublication = new ProviderLogoutPublicationState(
+                "failed-before-shared-intent",
+                Completed: false)
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+
+        TestChecks.IsTrue(await boundary.RestorePendingProviderLogoutAsync());
+        Assert.IsNotNull(boundary.PendingProviderLogout);
+        TestChecks.IsFalse(boundary.PendingProviderLogout.IsRemote);
+        TestChecks.AreEqual(
+            "failed-before-shared-intent",
+            boundary.PendingProviderLogout.SignOutGeneration);
+
+        TestChecks.IsTrue(await boundary.RetryCrossTabSignOutAsync());
+        TestChecks.AreEqual(1, signal.PublishCount);
+    }
+
+    [TestMethod]
+    public async Task NewerSharedIntentSupersedesIncompleteLocalPublication()
+    {
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingProviderLogoutIntent = true,
+            SignOutMarker = "newer-shared-marker",
+            LocalPublication = new ProviderLogoutPublicationState(
+                "stale-incomplete-local-marker",
+                Completed: false)
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+
+        TestChecks.IsTrue(await boundary.RestorePendingProviderLogoutAsync());
+        Assert.IsNotNull(boundary.PendingProviderLogout);
+        TestChecks.IsTrue(boundary.PendingProviderLogout.IsRemote);
+        TestChecks.AreEqual(
+            "newer-shared-marker",
+            boundary.PendingProviderLogout.SignOutGeneration);
+    }
+
+    [TestMethod]
     public async Task RestoredCompletedLocalPublicationDoesNotRepublishAfterReload()
     {
         var signal = new ControllableAccountSessionSignal
@@ -2037,6 +2087,163 @@ public sealed class LiveAuthClientTests
         Assert.IsNotNull(tabA.LastCrossTabSignalError);
         TestChecks.AreEqual(1, cleanupAttempts);
         Assert.IsNotNull(tabB.PendingProviderLogout);
+    }
+
+    [TestMethod]
+    public async Task ReloadedBoundaryRequiresRecoveryForPersistedIncompleteRevocation()
+    {
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingCleanup = true
+        };
+        var reloadedBoundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+
+        TestChecks.AreEqual(
+            SignOutCleanupResult.RecoveryRequired,
+            await reloadedBoundary.WaitForSignOutRevocationAsync(
+                TimeSpan.FromSeconds(2)));
+        TestChecks.AreEqual(0, signal.PublishCount);
+        TestChecks.IsTrue(signal.PendingCleanup);
+    }
+
+    [TestMethod]
+    public async Task RestoreInterruptedRevocationRequestsExplicitProviderRecovery()
+    {
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingCleanup = true
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+
+        TestChecks.IsTrue(await boundary.RestorePendingProviderLogoutAsync());
+        Assert.IsNotNull(boundary.PendingProviderLogout);
+        TestChecks.IsFalse(boundary.PendingProviderLogout.IsRemote);
+        Assert.IsNotNull(boundary.PendingProviderLogout.LogoutUri);
+        TestChecks.Contains(
+            $"{Authority}/v2/logout?",
+            boundary.PendingProviderLogout.LogoutUri.AbsoluteUri);
+        TestChecks.IsTrue(await boundary.RetryCrossTabSignOutAsync());
+        TestChecks.AreEqual(0, signal.PublishCount);
+    }
+
+    [TestMethod]
+    public async Task InterruptedRevocationRecoveryCompletesAfterProviderReturn()
+    {
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingCleanup = true
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        await boundary.RestorePendingProviderLogoutAsync();
+        var providerReturn = new Uri(
+            "https://spellbook-ag4.pages.dev/settings" +
+            "#spellbook-provider-logout-complete=interrupted-cleanup-recovery");
+
+        TestChecks.IsTrue(
+            await boundary.RestorePendingProviderLogoutAsync(providerReturn));
+        TestChecks.IsNull(boundary.PendingProviderLogout);
+        TestChecks.IsTrue(await boundary.RetryCrossTabSignOutAsync());
+        TestChecks.AreEqual(1, signal.PublishCount);
+        TestChecks.IsFalse(signal.PendingCleanup);
+        TestChecks.AreEqual(
+            SignOutCleanupResult.Completed,
+            await boundary.WaitForSignOutRevocationAsync(
+                TimeSpan.FromSeconds(2)));
+    }
+
+    [TestMethod]
+    public async Task AccountControlsFailsClosedForReloadedIncompleteRevocation()
+    {
+        using var context = new BunitContext();
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingCleanup = true
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        PkceAuthRequest? startedRequest = null;
+        var controls = context.Render<AccountControls>(parameters => parameters
+            .Add(component => component.Session, boundary)
+            .Add(component => component.OnSignInRequested, request =>
+                startedRequest = request));
+
+        await controls.Find("button").ClickAsync();
+        TestChecks.IsNull(startedRequest);
+        TestChecks.Contains(
+            "previous sign-out was interrupted",
+            controls.Find("[role=alert]").TextContent);
+        TestChecks.Contains("Retry sign-out", controls.Find("button").TextContent);
+
+        await controls.Find("button").ClickAsync();
+        TestChecks.IsNull(startedRequest);
+        TestChecks.IsTrue(signal.PendingCleanup);
+    }
+
+    [TestMethod]
+    public async Task ProviderLogoutCompletionIsExplicitInterruptedRevocationRecovery()
+    {
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingProviderLogoutIntent = true,
+            PendingCleanup = true,
+            SignOutMarker = "interrupted-generation"
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+        var returnUri = new Uri(
+            "https://spellbook-ag4.pages.dev/settings" +
+            "#spellbook-provider-logout-complete=interrupted-generation");
+
+        TestChecks.IsTrue(
+            await boundary.RestorePendingProviderLogoutAsync(returnUri));
+
+        TestChecks.IsFalse(signal.PendingProviderLogoutIntent);
+        TestChecks.IsFalse(signal.PendingCleanup);
+        TestChecks.AreEqual(
+            SignOutCleanupResult.Completed,
+            await boundary.WaitForSignOutRevocationAsync(
+                TimeSpan.FromSeconds(2)));
+    }
+
+    [TestMethod]
+    public async Task CompletedRevocationClearsPersistedIncompleteCleanupMarker()
+    {
+        var signal = new ControllableAccountSessionSignal();
+        var tokenClient = new OidcTokenClient(
+            new HttpClient(new StubHandler((_, _) =>
+                Task.FromResult(CreateResponse(HttpStatusCode.OK)))),
+            new FixedTimeProvider(BaseTime));
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            tokenClient: tokenClient,
+            sessionSignal: signal);
+        boundary.CompleteSignIn(
+            AccountIdentity.Create(Issuer, "auth0|alice", "Alice"),
+            BaseTime.AddMinutes(10),
+            refreshToken: "refresh-token");
+
+        await boundary.SignOutAsync();
+        TestChecks.IsTrue(signal.PendingCleanup);
+
+        TestChecks.AreEqual(
+            SignOutCleanupResult.Completed,
+            await boundary.WaitForSignOutRevocationAsync(
+                TimeSpan.FromSeconds(2)));
+        TestChecks.IsFalse(signal.PendingCleanup);
     }
 
     [TestMethod]
@@ -2498,6 +2705,7 @@ public sealed class LiveAuthClientTests
         private readonly List<CrossTabAuthSessionEndpoint> endpoints = [];
         private int publishCount;
         public bool PendingProviderLogoutIntent { get; set; }
+        public bool PendingCleanup { get; set; }
         public string SignOutMarker { get; private set; } = "initial-marker";
 
         public IAccountSessionSignal CreateEndpoint()
@@ -2571,6 +2779,7 @@ public sealed class LiveAuthClientTests
         public bool FailSubscribe { get; set; }
         public bool FailPublish { get; set; }
         public bool PendingProviderLogoutIntent { get; set; }
+        public bool PendingCleanup { get; set; }
         public int RemainingClearFailures { get; set; }
         public string SignOutMarker { get; set; } = "";
         public ProviderLogoutPublicationState? LocalPublication { get; set; }
@@ -2632,6 +2841,24 @@ public sealed class LiveAuthClientTests
         public ValueTask<ProviderLogoutPublicationState?> GetLocalProviderLogoutPublicationAsync(
             CancellationToken cancellationToken = default) =>
             ValueTask.FromResult(LocalPublication);
+
+        public ValueTask<bool> MarkPendingSignOutCleanupAsync(
+            CancellationToken cancellationToken = default)
+        {
+            PendingCleanup = true;
+            return ValueTask.FromResult(true);
+        }
+
+        public ValueTask<bool> HasPendingSignOutCleanupAsync(
+            CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(PendingCleanup);
+
+        public ValueTask<bool> ClearPendingSignOutCleanupAsync(
+            CancellationToken cancellationToken = default)
+        {
+            PendingCleanup = false;
+            return ValueTask.FromResult(true);
+        }
     }
 
     private sealed class BlockingPublishSessionSignal(

@@ -18,6 +18,15 @@ public interface IAccountSessionSignal
     ValueTask<ProviderLogoutPublicationState?> GetLocalProviderLogoutPublicationAsync(
         CancellationToken cancellationToken = default) =>
         ValueTask.FromResult<ProviderLogoutPublicationState?>(null);
+    ValueTask<bool> MarkPendingSignOutCleanupAsync(
+        CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult(true);
+    ValueTask<bool> HasPendingSignOutCleanupAsync(
+        CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult(false);
+    ValueTask<bool> ClearPendingSignOutCleanupAsync(
+        CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult(true);
 }
 
 public sealed record ProviderLogoutPublicationState(
@@ -26,6 +35,8 @@ public sealed record ProviderLogoutPublicationState(
 
 public sealed class BrowserAccountSessionSignal(IJSRuntime js) : IAccountSessionSignal
 {
+    private const string PendingSignOutCleanupKey =
+        "spellbook.auth.session.pending-revocation-cleanup.v1";
     private readonly List<DotNetObjectReference<SignalRelay>> relays = [];
 
     public async Task SubscribeAsync(
@@ -80,6 +91,40 @@ public sealed class BrowserAccountSessionSignal(IJSRuntime js) : IAccountSession
         js.InvokeAsync<ProviderLogoutPublicationState?>(
             "spellbookAuthSession.getLocalProviderLogoutPublication",
             cancellationToken);
+
+    public async ValueTask<bool> MarkPendingSignOutCleanupAsync(
+        CancellationToken cancellationToken = default)
+    {
+        await js.InvokeVoidAsync(
+            "sessionStorage.setItem",
+            cancellationToken,
+            PendingSignOutCleanupKey,
+            "1");
+        return string.Equals(
+            await js.InvokeAsync<string?>(
+                "sessionStorage.getItem",
+                cancellationToken,
+                PendingSignOutCleanupKey),
+            "1",
+            StringComparison.Ordinal);
+    }
+
+    public async ValueTask<bool> HasPendingSignOutCleanupAsync(
+        CancellationToken cancellationToken = default) =>
+        await js.InvokeAsync<string?>(
+            "sessionStorage.getItem",
+            cancellationToken,
+            PendingSignOutCleanupKey) is not null;
+
+    public async ValueTask<bool> ClearPendingSignOutCleanupAsync(
+        CancellationToken cancellationToken = default)
+    {
+        await js.InvokeVoidAsync(
+            "sessionStorage.removeItem",
+            cancellationToken,
+            PendingSignOutCleanupKey);
+        return !await HasPendingSignOutCleanupAsync(cancellationToken);
+    }
 
     private sealed class SignalRelay(Func<Task> onRemoteSignOut)
     {

@@ -26,6 +26,7 @@
   let resumeListenerInstalled = false;
   let pagehideListenerInstalled = false;
   let presenceSuspended = false;
+  let providerLogoutPublicationInProgress = false;
   let presenceRevision = 0;
   let reconciledMarker = '';
 
@@ -64,17 +65,21 @@
   }
 
   function compareMarkers(left, right) {
-    const getTimestamp = marker => {
-      const match = /^([0-9a-z]+)-/.exec(marker);
-      if (!match) return 0;
-      const parsed = Number.parseInt(match[1], 36);
-      return Number.isFinite(parsed) ? parsed : 0;
-    };
-    return getTimestamp(left) - getTimestamp(right);
+    return getMarkerTimestamp(left) - getMarkerTimestamp(right);
   }
 
-  function createSignOutMarker() {
-    return `${Date.now().toString(36)}-${createMarker()}`;
+  function getMarkerTimestamp(marker) {
+    const match = /^([0-9a-z]+)-/.exec(marker);
+    if (!match) return 0;
+    const parsed = Number.parseInt(match[1], 36);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  function createSignOutMarker(durableMarkers) {
+    const timestamp = durableMarkers.reduce(
+      (latest, marker) => Math.max(latest, getMarkerTimestamp(marker)),
+      Date.now());
+    return `${(timestamp + 1).toString(36)}-${createMarker()}`;
   }
 
   function recordLocalProviderLogoutPublication(marker, completed) {
@@ -452,6 +457,10 @@
       const persistence = getPersistenceCapabilities();
       if (!persistence.durable)
         throw new Error('No durable sign-out marker store is available.');
+      if (typeof globalThis.navigator !== 'undefined' &&
+          typeof globalThis.navigator.locks?.request !== 'function')
+        throw new Error(
+          'Cross-tab sign-out coordination requires Web Locks.');
 
       if (typeof BroadcastChannel === 'function' && channel === null) {
         try {
@@ -598,43 +607,43 @@
       readDurableMarkers().forEach(marker => handleSignOut(marker, true));
     },
     async publishSignOut() {
-      if (pendingCleanup !== null)
+      if (providerLogoutPublicationInProgress ||
+          pendingCleanup !== null)
         throw new Error('Cross-tab sign-out cleanup is already in progress.');
-      const marker = createSignOutMarker();
-      locallyPublishedMarkers.add(marker);
-      publishPresence(true);
-      const cleanupWait = beginCleanupWait(marker);
-      if (!recordLocalProviderLogoutPublication(marker, false)) {
-        cleanupWait.cancel();
-        throw new Error(
-          'The local sign-out publication could not be persisted.');
-      }
-      let persistedState;
+      providerLogoutPublicationInProgress = true;
+      let cleanupWait = null;
+      let marker = '';
       try {
-        persistedState = await withLogoutIntentLock(() => {
+        const persistedState = await withLogoutIntentLock(() => {
+          marker = createSignOutMarker(readDurableMarkers());
+          locallyPublishedMarkers.add(marker);
+          publishPresence(true);
+          cleanupWait = beginCleanupWait(marker);
+          if (!recordLocalProviderLogoutPublication(marker, false)) {
+            throw new Error(
+              'The local sign-out publication could not be persisted.');
+          }
           const intentStored = setLogoutIntent(marker);
           const persistedState = persistMarker(marker);
           return { intentStored, ...persistedState };
         });
+        const { intentStored, persisted, storageStored } = persistedState;
+        if (!intentStored)
+          throw new Error('Cross-tab sign-out could not be durably published.');
+        const broadcastStored = publishSignOutMarker(marker);
+        if (!persisted || (!broadcastStored && !storageStored))
+          throw new Error('Cross-tab sign-out could not be durably published.');
+        await cleanupWait.promise;
+        if (!recordLocalProviderLogoutPublication(marker, true))
+          throw new Error(
+            'The completed sign-out publication could not be persisted.');
+        return marker;
       } catch (error) {
-        cleanupWait.cancel();
+        cleanupWait?.cancel();
         throw error;
+      } finally {
+        providerLogoutPublicationInProgress = false;
       }
-      const { intentStored, persisted, storageStored } = persistedState;
-      if (!intentStored) {
-        cleanupWait.cancel();
-        throw new Error('Cross-tab sign-out could not be durably published.');
-      }
-      const broadcastStored = publishSignOutMarker(marker);
-      if (!persisted || (!broadcastStored && !storageStored)) {
-        cleanupWait.cancel();
-        throw new Error('Cross-tab sign-out could not be durably published.');
-      }
-      await cleanupWait.promise;
-      if (!recordLocalProviderLogoutPublication(marker, true))
-        throw new Error(
-          'The completed sign-out publication could not be persisted.');
-      return marker;
     },
     getSignOutGeneration() {
       return readMarker();
