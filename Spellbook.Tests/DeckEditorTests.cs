@@ -143,6 +143,61 @@ public sealed class DeckEditorTests
     }
 
     [TestMethod]
+    [DataRow("unchanged", "", 1)]
+    [DataRow("name", "Forest", 4)]
+    [DataRow("quantity", "Island", 7)]
+    [DataRow("retyped", "Island", 4)]
+    public async Task PendingManualAddPreventsDuplicatesAndPreservesNewerDraft(string edit, string expectedName, int expectedQuantity)
+    {
+        using var context = CreateContext();
+        var storageWrite = context.JSInterop.SetupVoid("spellbookStorage.set", _ => true);
+        context.JSInterop.Setup<ScryfallCard[]>("spellbookScryfall.autocomplete", _ => true).SetResult([]);
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => TestChecks.Contains("Add a card", page.Markup));
+        page.Find("[aria-label='Card name']").Change("Island");
+        page.Find("[aria-label='Quantity']").Change("4");
+
+        var pendingAdd = Button(page, "Add").ClickAsync();
+        try
+        {
+            page.WaitForAssertion(() => Assert.HasCount(1, context.JSInterop.Invocations["spellbookStorage.set"]));
+            page.Find("[aria-label='Card name']").KeyDown("Enter");
+            Assert.HasCount(1, context.JSInterop.Invocations["spellbookStorage.set"]);
+            Assert.IsTrue(Button(page, "Add").HasAttribute("disabled"));
+            Assert.AreEqual(4, TestChecks.Single(SavedDecks(context)[0].Cards).Quantity);
+
+            if (edit == "name")
+                await page.Find("[aria-label='Card name']").TriggerEventAsync("oninput", new ChangeEventArgs { Value = "Forest" });
+            else if (edit == "quantity")
+                page.Find("[aria-label='Quantity']").Change("7");
+            else if (edit == "retyped")
+            {
+                page.Find("[aria-label='Quantity']").Input("5");
+                page.Find("[aria-label='Quantity']").Input("4");
+            }
+        }
+        finally
+        {
+            storageWrite.SetVoidResult();
+            await pendingAdd;
+        }
+
+        Assert.AreEqual(expectedName, page.Find("[aria-label='Card name']").GetAttribute("value"));
+        Assert.AreEqual(expectedQuantity.ToString(), page.Find("[aria-label='Quantity']").GetAttribute("value"));
+        Assert.IsFalse(Button(page, "Add").HasAttribute("disabled"));
+        Assert.AreEqual(4, TestChecks.Single(SavedDecks(context)[0].Cards).Quantity);
+
+        if (edit != "unchanged")
+        {
+            await Button(page, "Add").ClickAsync();
+            var cards = SavedDecks(context)[0].Cards;
+            Assert.AreEqual(edit == "name" ? 4 : 4 + expectedQuantity, cards.Single(card => card.Name == "Island").Quantity);
+            if (edit == "name")
+                Assert.AreEqual(4, cards.Single(card => card.Name == "Forest").Quantity);
+        }
+    }
+
+    [TestMethod]
     public void FailedDeckListSaveDoesNotChangeTheLiveCollection()
     {
         var existing = new Deck { Name = "Existing" };
