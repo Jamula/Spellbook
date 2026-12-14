@@ -272,14 +272,14 @@
     refreshPeerMembership();
   }
 
-  function leavePresence() {
+  function leavePresence(messageType = 'leave') {
     try {
       localStorage.removeItem(presenceKeyPrefix + tabId);
     } catch {
     }
     if (channel !== null) {
       try {
-        channel.postMessage({ type: 'leave', tabId });
+        channel.postMessage({ type: messageType, tabId });
       } catch {
       }
     }
@@ -338,6 +338,13 @@
       }
     }
     leavePresence();
+  }
+
+  function retirePresence() {
+    presenceSuspended = true;
+    presenceRevision += 1;
+    confirmPeerSuspendedCleanup(tabId);
+    leavePresence('retire');
   }
 
   function markPeer(peerId, seenAt = Date.now()) {
@@ -554,6 +561,12 @@
               peers.delete(String(event.data.tabId || ''));
               return;
             }
+            if (event.data?.type === 'retire') {
+              const peerId = String(event.data.tabId || '');
+              peers.delete(peerId);
+              suspendedPeers.delete(peerId);
+              return;
+            }
             if (event.data?.type === 'suspend') {
               peers.delete(String(event.data.tabId || ''));
               markPeerSuspended(String(event.data.tabId || ''));
@@ -615,6 +628,7 @@
             const peerId = event.key.slice(suspendedKeyPrefix.length);
             if (!peerId || peerId === tabId) return;
             if (event.newValue === null) {
+              peers.delete(peerId);
               suspendedPeers.delete(peerId);
             } else {
               markPeerSuspended(peerId);
@@ -653,7 +667,12 @@
         storageListenerInstalled = true;
       }
       if (!pagehideListenerInstalled) {
-        window.addEventListener('pagehide', suspendPresence);
+        window.addEventListener('pagehide', event => {
+          if (event?.persisted === true)
+            suspendPresence();
+          else
+            retirePresence();
+        });
         pagehideListenerInstalled = true;
       }
       if (!resumeListenerInstalled) {

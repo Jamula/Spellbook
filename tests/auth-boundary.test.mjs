@@ -1130,9 +1130,17 @@ test('cross-tab sign-out removes BFCache pages from live peers and restores them
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const values = new Map();
   const listeners = new Map();
+  const documentListeners = new Map();
   const window = {
     addEventListener(type, listener) {
       listeners.set(type, listener);
+    }
+  };
+  const document = {
+    cookie: '',
+    visibilityState: 'visible',
+    addEventListener(type, listener) {
+      documentListeners.set(type, listener);
     }
   };
   const localStorage = {
@@ -1148,7 +1156,7 @@ test('cross-tab sign-out removes BFCache pages from live peers and restores them
   };
   const context = vm.createContext({
     window,
-    document: { cookie: '' },
+    document,
     localStorage,
     console,
     Date,
@@ -1165,10 +1173,129 @@ test('cross-tab sign-out removes BFCache pages from live peers and restores them
   assert.equal(presenceKeys().length, 1);
   listeners.get('pagehide')({ persisted: true });
   assert.equal(presenceKeys().length, 0);
+  assert.ok([...values.keys()].some(key =>
+    key.startsWith('spellbook.auth.session.suspended.v1.')));
   await listeners.get('pageshow')({ persisted: true });
   assert.equal(presenceKeys().length, 1);
+  assert.equal(
+    [...values.keys()].some(key =>
+      key.startsWith('spellbook.auth.session.suspended.v1.')),
+    false);
+
+  document.visibilityState = 'hidden';
+  documentListeners.get('visibilitychange')();
+  assert.ok([...values.keys()].some(key =>
+    key.startsWith('spellbook.auth.session.suspended.v1.')));
   listeners.get('pagehide')({ persisted: false });
   assert.equal(presenceKeys().length, 0);
+  assert.equal(
+    [...values.keys()].some(key =>
+      key.startsWith('spellbook.auth.session.suspended.v1.')),
+    false);
+});
+
+test('cross-tab sign-out retires permanently unloaded suspended peers', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map();
+  const channels = [];
+
+  class SharedBroadcastChannel {
+    constructor() {
+      this.closed = false;
+      channels.push(this);
+    }
+    postMessage(data) {
+      for (const channel of channels) {
+        if (channel !== this && !channel.closed)
+          channel.onmessage?.({ data });
+      }
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  function createTab() {
+    const listeners = new Map();
+    const documentListeners = new Map();
+    const timers = [];
+    const window = {
+      addEventListener(type, listener) {
+        listeners.set(type, listener);
+      }
+    };
+    const document = {
+      cookie: '',
+      visibilityState: 'visible',
+      addEventListener(type, listener) {
+        documentListeners.set(type, listener);
+      }
+    };
+    const localStorage = {
+      get length() {
+        return values.size;
+      },
+      key(index) {
+        return [...values.keys()][index] ?? null;
+      },
+      getItem(key) {
+        return values.get(key) ?? null;
+      },
+      setItem(key, value) {
+        values.set(key, String(value));
+      },
+      removeItem(key) {
+        values.delete(key);
+      }
+    };
+    vm.runInContext(script, vm.createContext({
+      window,
+      document,
+      localStorage,
+      BroadcastChannel: SharedBroadcastChannel,
+      console,
+      Date,
+      Math,
+      setTimeout(callback) {
+        timers.push(callback);
+        return timers.length;
+      },
+      clearTimeout(timer) {
+        timers[timer - 1] = null;
+      }
+    }));
+    window.spellbookAuthSession.subscribe({
+      invokeMethodAsync: async () => {}
+    });
+    return {
+      api: window.spellbookAuthSession,
+      channel: channels.at(-1),
+      document,
+      documentListeners,
+      listeners,
+      timers
+    };
+  }
+
+  const publisher = createTab();
+  const unloaded = createTab();
+
+  unloaded.document.visibilityState = 'hidden';
+  unloaded.documentListeners.get('visibilitychange')();
+  assert.ok([...values.keys()].some(key =>
+    key.startsWith('spellbook.auth.session.suspended.v1.')));
+
+  unloaded.listeners.get('pagehide')({ persisted: false });
+  unloaded.channel.close();
+  assert.equal(
+    [...values.keys()].some(key =>
+      key.startsWith('spellbook.auth.session.suspended.v1.')),
+    false);
+
+  const publication = publisher.api.publishSignOut();
+  await new Promise(resolve => setImmediate(resolve));
+  publisher.timers.at(-1)?.();
+  await publication;
 });
 
 test('cross-tab sign-out waits for suspended token-owning tabs to acknowledge cleanup', async () => {

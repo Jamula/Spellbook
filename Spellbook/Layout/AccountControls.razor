@@ -184,7 +184,10 @@
                         pendingLogout.LogoutUri.AbsoluteUri,
                         forceLoad: true);
                 else
+                {
+                    Boundary.TakePendingProviderLogout();
                     Navigation.NavigateTo(pendingLogout.ReturnPath);
+                }
                 return;
             }
 
