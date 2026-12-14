@@ -58,7 +58,7 @@ public sealed class DeckStoreTests
 
         await store.SaveAsync([deck]);
 
-        TestChecks.AreEqual("spellbookStorage.compareExchangeDecks", js.LastCall);
+        TestChecks.AreEqual("spellbookStorage.set", js.LastCall);
         TestChecks.AreEqual("spellbook.decks.v1", js.LastArguments[0]);
         var saved = TestChecks.Single(store.ParseImport(js.StoredJson!));
         TestChecks.AreEqual(deck.Id, saved.Id);
@@ -647,277 +647,11 @@ public sealed class DeckStoreTests
         TestChecks.Throws<InvalidDataException>(() => store.ParseImport(JsonSerializer.Serialize(new[] { deck })));
     }
 
-    [TestMethod]
-    [DataRow("create")]
-    [DataRow("rename")]
-    [DataRow("delete")]
-    [DataRow("cards")]
-    [DataRow("json")]
-    [DataRow("text")]
-    public async Task StaleMutationsPreserveUnrelatedCreatesUpdatesDeletesAndImports(string operation)
-    {
-        var js = new StorageRuntime();
-        var first = new DeckStore(js);
-        var second = new DeckStore(js);
-        await first.SaveAsync([new Deck { Name = "Original" }, new Deck { Name = "Other" }, new Deck { Name = "Deleted" }]);
-        var a = await first.LoadAsync();
-        var b = await second.LoadAsync();
-        var originalId = b[0].Id;
-        var deletedId = b[2].Id;
-        a[1].Cards.Add(new DeckCard { Name = "Island", Quantity = 4 });
-        a.RemoveAt(2);
-        a.Add(new Deck { Name = "Other tab create" });
-        a = await first.ImportAsync(a, [new Deck { Name = "Other tab import" }]);
-
-        switch (operation)
-        {
-            case "create": b.Add(new Deck { Name = "Local create" }); break;
-            case "rename": b[0].Name = "Local rename"; break;
-            case "delete": b.RemoveAt(0); break;
-            case "cards": b[0].Cards.Add(new DeckCard { Name = "Forest", Quantity = 3 }); break;
-            case "json":
-                b = await second.ImportAsync(b, second.ParseImport("""[{"name":"Local JSON","cards":[]}]"""));
-                break;
-            case "text":
-                b = await second.ImportAsync(b, [DeckListCodec.Parse("2 Swamp", "Local text").Deck!]);
-                break;
-        }
-        if (operation is not ("json" or "text")) await second.SaveAsync(b);
-        var saved = await first.LoadAsync();
-        Assert.HasCount(operation == "delete" ? 3 : operation is "rename" or "cards" ? 4 : 5, saved);
-        Assert.IsFalse(saved.Any(d => d.Id == deletedId), "A stale snapshot must not resurrect deletions.");
-        Assert.AreEqual(4, saved.Single(d => d.Name == "Other").CardCount);
-        Assert.Contains("Other tab create", saved.Select(d => d.Name));
-        Assert.Contains("Other tab import", saved.Select(d => d.Name));
-        if (operation == "delete") Assert.IsFalse(saved.Any(d => d.Id == originalId));
-        if (operation == "rename") Assert.AreEqual("Local rename", saved.Single(d => d.Id == originalId).Name);
-        if (operation == "cards") Assert.AreEqual(3, saved.Single(d => d.Id == originalId).CardCount);
-        if (operation == "text") Assert.AreEqual("Swamp", saved.Single(d => d.Name == "Local text").Cards.Single().Name);
-        if (operation == "json") Assert.Contains("Local JSON", saved.Select(d => d.Name));
-        if (operation == "create") Assert.Contains("Local create", saved.Select(d => d.Name));
-        Assert.AreSequenceEqual(saved.Select(d => d.Id), b.Select(d => d.Id));
-    }
-
-    [TestMethod]
-    [DataRow("rename", false)]
-    [DataRow("delete", false)]
-    [DataRow("cards", false)]
-    [DataRow("rename", true)]
-    [DataRow("delete", true)]
-    [DataRow("cards", true)]
-    public async Task CompetingSameDeckChangesKeepSavedVersionAndRecoverableLocalIntent(string operation, bool remoteDelete)
-    {
-        var js = new StorageRuntime();
-        var first = new DeckStore(js);
-        var second = new DeckStore(js);
-        await first.SaveAsync([new Deck { Name = "Original" }]);
-        var a = await first.LoadAsync();
-        var b = await second.LoadAsync();
-        if (remoteDelete) a.Clear(); else a[0].Name = "Remote rename";
-        await first.SaveAsync(a);
-        var savedRaw = js.StoredJson;
-        if (operation == "delete") b.Clear();
-        if (operation == "rename") b[0].Name = "Local rename";
-        if (operation == "cards") b[0].Cards.Add(new DeckCard { Name = "Island" });
-
-        var conflict = await Assert.ThrowsExactlyAsync<DeckConflictException>(() => second.SaveAsync(b));
-
-        Assert.AreEqual(savedRaw, js.StoredJson);
-        var recovered = second.ParseImport(JsonSerializer.Serialize(conflict.UnsavedDecks));
-        Assert.AreEqual(operation == "delete" ? 0 : 1, recovered.Count);
-        if (operation == "rename") Assert.AreEqual("Local rename", recovered.Single().Name);
-        if (operation == "cards") Assert.AreEqual("Island", recovered.Single().Cards.Single().Name);
-        Assert.Contains("Neither version was overwritten", conflict.Message);
-        if (operation == "delete") Assert.Contains("Deleting \"Original\"", conflict.Message);
-        b.Clear();
-        Assert.AreEqual(operation == "delete" ? 0 : 1, conflict.UnsavedDecks.Count);
-    }
-
-    [TestMethod]
-    public async Task CompareExchangeRetriesFreshMergeWithoutOverwritingWinner()
-    {
-        var js = new StorageRuntime();
-        var store = new DeckStore(js);
-        var local = await store.LoadAsync();
-        local.Add(new Deck { Name = "Local" });
-        js.BeforeWrite = () =>
-        {
-            js.BeforeWrite = null;
-            js.StoredJson = JsonSerializer.Serialize(new[] { new Deck { Name = "Winner" } });
-        };
-
-        await store.SaveAsync(local);
-
-        Assert.AreSequenceEqual(["Winner", "Local"], (await store.LoadAsync()).Select(d => d.Name));
-        Assert.AreEqual(1, js.WriteCount);
-        local[1].Name = "Local again";
-        await store.SaveAsync(local);
-        Assert.AreSequenceEqual(["Winner", "Local again"], (await store.LoadAsync()).Select(d => d.Name));
-    }
-
-    [TestMethod]
-    public async Task RepeatedRacesStopWithRecoverableConflictAndNoWrite()
-    {
-        var js = new StorageRuntime { RejectWrites = true };
-        var store = new DeckStore(js);
-        var conflict = await Assert.ThrowsExactlyAsync<DeckConflictException>(() => store.SaveAsync([new Deck { Name = "Retry me" }]));
-        Assert.AreEqual("Retry me", conflict.UnsavedDecks.Single().Name);
-        Assert.AreEqual(0, js.WriteCount);
-        Assert.IsNull(js.StoredJson);
-    }
-
-    [TestMethod]
-    public async Task EditsDuringInteropRemainPendingAndSaveAgainstTheCommittedBaseline()
-    {
-        var js = new StorageRuntime();
-        var store = new DeckStore(js);
-        var decks = await store.LoadAsync();
-        var deck = new Deck { Name = "First edit" };
-        decks.Add(deck);
-        js.BeforeWrite = () => { js.BeforeWrite = null; deck.Name = "Next edit"; };
-        await store.SaveAsync(decks);
-        Assert.AreSame(deck, decks.Single());
-        Assert.AreEqual("Next edit", decks.Single().Name);
-        Assert.AreEqual("First edit", (await store.LoadAsync()).Single().Name);
-        await store.SaveAsync(decks);
-        Assert.AreSame(deck, decks.Single());
-        Assert.AreEqual("Next edit", (await store.LoadAsync()).Single().Name);
-    }
-
-    [TestMethod]
-    [DataRow(null)]
-    [DataRow("not json")]
-    [DataRow("{}")]
-    public async Task ChangedDamagedOrRemovedStorageDoesNotResurrectStaleDecks(string? replacement)
-    {
-        var js = new StorageRuntime();
-        var store = new DeckStore(js);
-        await store.SaveAsync([new Deck { Name = "Original" }]);
-        var decks = await store.LoadAsync();
-        decks.Add(new Deck { Name = "Unsaved" });
-        js.StoredJson = replacement;
-        await Assert.ThrowsExactlyAsync<DeckConflictException>(() => store.SaveAsync(decks));
-        Assert.AreEqual(replacement, js.StoredJson);
-        Assert.AreEqual(1, js.WriteCount);
-    }
-
-    [TestMethod]
-    public async Task RecoveryReplacesOnlyTheObservedDamagedSnapshot()
-    {
-        var js = new StorageRuntime { StoredJson = "damaged" };
-        var store = new DeckStore(js);
-        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => store.LoadAsync());
-        var restored = new List<Deck> { new() { Name = "Restored" } };
-        js.StoredJson = "[]";
-        await Assert.ThrowsExactlyAsync<DeckConflictException>(() => store.RecoverAsync(restored));
-        Assert.AreEqual("[]", js.StoredJson);
-        js.StoredJson = "damaged";
-        await store.RecoverAsync(restored);
-        Assert.AreEqual("Restored", (await store.LoadAsync()).Single().Name);
-        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => store.RecoverAsync(restored));
-    }
-
-    [TestMethod]
-    public async Task QuotaFailureRetainsBaselineForRetryAndConcurrentDecks()
-    {
-        var js = new StorageRuntime();
-        var store = new DeckStore(js);
-        var decks = await store.LoadAsync();
-        decks.Add(new Deck { Name = "Pending" });
-        js.WriteFailure = new JSException("Quota exceeded");
-        await Assert.ThrowsExactlyAsync<JSException>(() => store.SaveAsync(decks));
-        Assert.IsNull(js.StoredJson);
-        js.WriteFailure = null;
-        await new DeckStore(js).SaveAsync([new Deck { Name = "Concurrent" }]);
-        await store.SaveAsync(decks);
-        Assert.AreSequenceEqual(["Concurrent", "Pending"], (await store.LoadAsync()).Select(d => d.Name));
-    }
-
-    [TestMethod]
-    public async Task LegacyDuplicateIdentitiesRoundTripButStaleMergeFailsClosed()
-    {
-        var js = new StorageRuntime();
-        var store = new DeckStore(js);
-        await store.SaveAsync([new Deck { Id = Guid.Empty, Name = "One" }, new Deck { Id = Guid.Empty, Name = "Two" }]);
-        var decks = await store.LoadAsync();
-        decks[0].Name = "Edited";
-        await store.SaveAsync(decks);
-        var otherStore = new DeckStore(js);
-        var other = await otherStore.LoadAsync();
-        other.Add(new Deck { Name = "Unrelated" });
-        await otherStore.SaveAsync(other);
-        var saved = js.StoredJson;
-        await Assert.ThrowsExactlyAsync<DeckConflictException>(() => store.SaveAsync(decks));
-        Assert.AreEqual(saved, js.StoredJson);
-        Assert.AreSequenceEqual(["Edited", "Two", "Unrelated"], (await store.LoadAsync()).Select(d => d.Name));
-    }
-
-    [TestMethod]
-    public async Task IdenticalLegacyDecksKeepSeparateEditorObjectReferences()
-    {
-        var store = new DeckStore(new StorageRuntime());
-        var timestamp = DateTimeOffset.Parse("2026-01-01T00:00:00Z");
-        var decks = new List<Deck>
-        {
-            new() { Id = Guid.Empty, Name = "Legacy", UpdatedUtc = timestamp },
-            new() { Id = Guid.Empty, Name = "Legacy", UpdatedUtc = timestamp }
-        };
-        var first = decks[0];
-        var second = decks[1];
-        await store.SaveAsync(decks);
-        Assert.AreSame(first, decks[0]);
-        Assert.AreSame(second, decks[1]);
-        decks[0].Name = "Only the first changes";
-        Assert.AreEqual("Legacy", decks[1].Name);
-    }
-
-    [TestMethod]
-    public async Task MergedCollectionStillEnforcesGuestLimitsBeforeWrite()
-    {
-        var js = new StorageRuntime();
-        var a = new DeckStore(js);
-        await a.SaveAsync(Enumerable.Range(0, 499).Select(i => new Deck { Name = $"Deck {i}" }).ToList());
-        var original = await a.LoadAsync();
-        await new DeckStore(js).SaveAsync([new Deck { Name = "Deck 500" }]);
-        var raw = js.StoredJson;
-        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => a.ImportAsync(original, [new Deck { Name = "Deck 501" }]));
-        Assert.AreEqual(raw, js.StoredJson);
-        Assert.HasCount(500, await a.LoadAsync());
-    }
-
-    [TestMethod]
-    public async Task ConcurrentImportsCannotExceedTheMergedUtf8Budget()
-    {
-        static List<Deck> LargeImport(string prefix) => Enumerable.Range(0, 6).Select(i => new Deck
-        {
-            Name = $"{prefix} {i}",
-            Cards = Enumerable.Range(0, 1000).Select(c => new DeckCard
-            {
-                Name = $"{c:D4}" + new string('C', 196),
-                Details = new CardDetails { TypeLine = new string('T', 500), ManaCost = new string('M', 100) }
-            }).ToList()
-        }).ToList();
-        var js = new StorageRuntime();
-        var a = new DeckStore(js);
-        var b = new DeckStore(js);
-        var first = await a.LoadAsync();
-        var second = await b.LoadAsync();
-        await a.ImportAsync(first, LargeImport("Saved"));
-        var raw = js.StoredJson;
-        var ex = await Assert.ThrowsExactlyAsync<InvalidDataException>(() => b.ImportAsync(second, LargeImport("Pending")));
-        Assert.Contains("10 MB", ex.Message);
-        Assert.AreEqual(raw, js.StoredJson);
-        Assert.HasCount(6, await b.LoadAsync());
-    }
-
     private sealed class StorageRuntime : IJSRuntime
     {
         public string? StoredJson { get; set; }
         public string ShareOutcome { get; set; } = "downloaded";
-        public Exception? Failure { get; set; }
-        public Exception? WriteFailure { get; set; }
-        public bool RejectWrites { get; set; }
-        public Action? BeforeWrite { get; set; }
+        public Exception? Failure { get; init; }
         public string? LastCall { get; private set; }
         public int WriteCount { get; private set; }
         public object?[] LastArguments { get; private set; } = [];
@@ -934,14 +668,10 @@ public sealed class DeckStoreTests
             {
                 case "spellbookStorage.get":
                     return ValueTask.FromResult((TValue)(object?)StoredJson!);
-                case "spellbookStorage.compareExchangeDecks":
-                    if (WriteFailure is not null) return ValueTask.FromException<TValue>(WriteFailure);
-                    BeforeWrite?.Invoke();
-                    if (RejectWrites || StoredJson != (string?)LastArguments[2])
-                        return ValueTask.FromResult((TValue)(object)false);
+                case "spellbookStorage.set":
                     WriteCount++;
                     StoredJson = (string)LastArguments[1]!;
-                    return ValueTask.FromResult((TValue)(object)true);
+                    break;
                 case "spellbookStorage.download":
                     break;
                 case "spellbookStorage.share":

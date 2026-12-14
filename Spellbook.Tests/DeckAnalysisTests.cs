@@ -52,7 +52,7 @@ public sealed class DeckAnalysisTests
     {
         using var context = new BunitContext();
         context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult(JsonSerializer.Serialize(new[] { new Deck { Cards = [new() { Name = "Example", Quantity = 4 }] } }, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Home>();
         page.WaitForAssertion(() => TestChecks.Contains("4 unknown card types", page.Markup));
@@ -73,7 +73,7 @@ public sealed class DeckAnalysisTests
         page.Find("[aria-label='Removal role']").Change(true);
         Save(page);
         TestChecks.Contains("4 / 4 / 4 user-confirmed", page.Markup);
-        var saved = (string)context.JSInterop.Invocations.Last(i => i.Identifier == "spellbookStorage.compareExchangeDecks").Arguments[1]!;
+        var saved = (string)context.JSInterop.Invocations.Last(i => i.Identifier == "spellbookStorage.set").Arguments[1]!;
         var store = context.Services.GetRequiredService<DeckStore>();
         TestChecks.AreEqual("R",TestChecks.Single(TestChecks.Single(store.ParseImport(saved)).Cards).Details!.Colors);
         page.Find("[aria-label='Increase quantity for Example']").Click();

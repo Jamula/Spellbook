@@ -15,107 +15,11 @@ namespace Spellbook.Tests;
 public sealed class DeckNavigationTests
 {
     [TestMethod]
-    [DataRow("create")]
-    [DataRow("rename")]
-    [DataRow("delete")]
-    public void CollectionConflictsOfferDownloadAndReloadWithoutLosingIntent(string operation)
-    {
-        var deck = new Deck { Name = "Original" };
-        using var context = new BunitContext();
-        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult(JsonSerializer.Serialize(new[] { deck }));
-        context.SetupDeckWrites();
-        context.Services.AddScoped<DeckStore>();
-        context.JSInterop.SetupVoid("spellbookStorage.download", _ => true).SetVoidResult();
-        var page = context.Render<Decks>();
-        page.WaitForAssertion(() => Assert.HasCount(1, page.FindAll(".deck-tile")));
-        deck.Name = "Remote";
-        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
-            .SetResult(operation == "create" ? "damaged" : JsonSerializer.Serialize(new[] { deck }));
-        switch (operation)
-        {
-            case "create":
-                page.Find("input[aria-label='New deck name']").Change("Pending create");
-                page.Find(".toolbar button").Click();
-                break;
-            case "rename": page.Find("input[aria-label='Deck name for Original']").Change("Pending rename"); break;
-            case "delete": page.Find("button.danger").Click(); break;
-        }
-        Assert.HasCount(1, page.FindAll("[aria-label='Unsaved deck conflict']"));
-        Assert.IsEmpty(context.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"]);
-        Assert.IsEmpty(page.FindAll(".deck-tile"));
-        page.FindAll("button").Single(b => b.TextContent == "Download unsaved changes").Click();
-        var json = (string)context.JSInterop.Invocations["spellbookStorage.download"].Single().Arguments[1]!;
-        var pending = context.Services.GetRequiredService<DeckStore>().ParseImport(json);
-        Assert.AreEqual(operation == "create" ? 2 : operation == "delete" ? 0 : 1, pending.Count);
-        if (operation == "create") Assert.AreEqual("Pending create", pending[1].Name);
-        if (operation == "rename") Assert.AreEqual("Pending rename", pending[0].Name);
-        page.FindAll("button").Single(b => b.TextContent == "Reload saved decks").Click();
-        Assert.AreEqual("/", new Uri(context.Services.GetRequiredService<NavigationManager>().Uri).AbsolutePath);
-    }
-
-    [TestMethod]
-    public void ConflictDownloadFailureIsVisibleAndRetryKeepsTheSameSnapshot()
-    {
-        using var context = new BunitContext();
-        context.Services.AddScoped<DeckStore>();
-        context.JSInterop.SetupVoid("spellbookStorage.download", _ => true).SetException(new JSException("download denied"));
-        var conflict = new DeckConflictException("Remote edit", [new Deck { Name = "Pending" }]);
-        var notice = context.Render<Spellbook.Components.DeckConflictNotice>(p => p.Add(c => c.Conflict, conflict));
-        notice.Find("button").Click();
-        Assert.Contains("Could not download unsaved changes: download denied", notice.Markup);
-        context.JSInterop.SetupVoid("spellbookStorage.download", _ => true).SetVoidResult();
-        notice.Find("button").Click();
-        var attempts = context.JSInterop.Invocations["spellbookStorage.download"];
-        Assert.AreEqual(attempts[0].Arguments[1], attempts[1].Arguments[1]);
-        Assert.AreEqual("Pending", conflict.UnsavedDecks.Single().Name);
-    }
-
-    [TestMethod]
-    [DataRow("json")]
-    [DataRow("text")]
-    [DataRow("recovery")]
-    public async Task SettingsConflictsKeepImportOrRecoveryIntentUntilExplicitReload(string operation)
-    {
-        using var context = new BunitContext();
-        SetupSettingsStorage(context, operation == "recovery" ? "damaged" : "[]");
-        context.JSInterop.Setup<bool>("spellbookStorage.compareExchangeDecks", _ => true).SetResult(false);
-        context.JSInterop.SetupVoid("spellbookStorage.download", _ => true).SetVoidResult();
-        context.Services.AddScoped<DeckStore>();
-        var page = context.Render<Settings>();
-        page.WaitForAssertion(() => Assert.Contains("Deck backup and restore", page.Markup));
-        if (operation == "text")
-        {
-            var transfer = page.FindComponent<Spellbook.Components.DeckListTransfer>();
-            transfer.Find("textarea").Change("2 Island");
-            transfer.FindAll("button").Single(b => b.TextContent == "Review deck list").Click();
-            transfer.Find("input[type=checkbox]").Change(true);
-            transfer.FindAll("button").Single(b => b.TextContent == "Import reviewed deck").Click();
-        }
-        else
-        {
-            if (operation == "recovery") page.Find(".recovery-confirm input").Change(true);
-            var id = operation == "recovery" ? "json-backup-restore" : "json-backup-import";
-            page.FindComponents<InputFile>().Single(f => f.Find("input").Id == id)
-                .UploadFiles(InputFileContent.CreateFromText("""[{"name":"Pending JSON","cards":[]}]""", "synthetic.json"));
-        }
-        Assert.HasCount(1, page.FindAll("[aria-label='Unsaved deck conflict']"));
-        var calls = context.JSInterop.Invocations["spellbookStorage.get"].Count;
-        await page.InvokeAsync(() => page.Instance.OnStorageChanged());
-        Assert.AreEqual(calls, context.JSInterop.Invocations["spellbookStorage.get"].Count);
-        page.FindAll("button").Single(b => b.TextContent == "Download unsaved changes").Click();
-        var json = (string)context.JSInterop.Invocations["spellbookStorage.download"].Single().Arguments[1]!;
-        var pending = context.Services.GetRequiredService<DeckStore>().ParseImport(json).Single();
-        Assert.AreEqual(operation == "text" ? "Imported deck" : "Pending JSON", pending.Name);
-        if (operation == "text") Assert.AreEqual(2, pending.CardCount);
-        Assert.IsEmpty(page.FindAll("#json-backup-import, #json-backup-restore, .decklist-transfer"));
-    }
-
-    [TestMethod]
     public void DeckCollectionCreatesDeckAndNavigatesToEditor()
     {
         using var context = new BunitContext();
         context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult("[]");
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Decks>();
 
@@ -133,7 +37,7 @@ public sealed class DeckNavigationTests
     {
         using var context = new BunitContext();
         context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult("[]");
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Decks>();
         page.WaitForAssertion(() => TestChecks.Contains("No decks yet", page.Markup));
@@ -141,7 +45,7 @@ public sealed class DeckNavigationTests
         page.Find("button").Click();
 
         TestChecks.Contains("Deck name must be", page.Markup);
-        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"]);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
         TestChecks.AreEqual("/", new Uri(context.Services.GetRequiredService<NavigationManager>().Uri).AbsolutePath);
     }
 
@@ -150,7 +54,7 @@ public sealed class DeckNavigationTests
     {
         using var context = new BunitContext();
         context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult("[]");
-        context.JSInterop.Setup<bool>("spellbookStorage.compareExchangeDecks", _ => true).SetException(new JSException("Quota exceeded"));
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetException(new JSException("Quota exceeded"));
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Decks>();
         page.WaitForAssertion(() => TestChecks.Contains("No decks yet", page.Markup));
@@ -169,7 +73,7 @@ public sealed class DeckNavigationTests
         using var context = new BunitContext();
         context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
             .SetResult(JsonSerializer.Serialize(maxDecks));
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Decks>();
         page.WaitForAssertion(() => TestChecks.AreEqual(DeckStore.MaxDeckCount, page.FindAll(".deck-tile").Count));
@@ -179,7 +83,7 @@ public sealed class DeckNavigationTests
 
         TestChecks.Contains("Could not save this deck: A backup can contain at most 500 decks.", page.Markup);
         TestChecks.AreEqual(DeckStore.MaxDeckCount, page.FindAll(".deck-tile").Count);
-        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"]);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
         TestChecks.AreEqual("/", new Uri(context.Services.GetRequiredService<NavigationManager>().Uri).AbsolutePath);
     }
 
@@ -189,7 +93,7 @@ public sealed class DeckNavigationTests
         var maxDecks = Enumerable.Range(0, DeckStore.MaxDeckCount).Select(i => new Deck { Name = $"Deck {i}" }).ToList();
         using var context = new BunitContext();
         SetupSettingsStorage(context, JsonSerializer.Serialize(maxDecks));
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Settings>();
         page.WaitForAssertion(() => TestChecks.Contains("Deck-list import and export", page.Markup));
@@ -203,7 +107,7 @@ public sealed class DeckNavigationTests
         TestChecks.Contains("Could not save the imported deck: A backup can contain at most 500 decks.", transfer.Markup);
         TestChecks.Contains("Review: Imported deck", transfer.Markup);
         TestChecks.AreEqual("4 Lightning Bolt", transfer.Find("textarea").GetAttribute("value"));
-        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"]);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
     }
 
     [TestMethod]
@@ -212,7 +116,7 @@ public sealed class DeckNavigationTests
         using var context = new BunitContext();
         context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
             .SetResult("[{\"name\":\"Alpha\",\"cards\":[]}]");
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Decks>();
         page.WaitForAssertion(() => TestChecks.Contains("Alpha", page.Markup));
@@ -220,7 +124,7 @@ public sealed class DeckNavigationTests
         page.Find("input[aria-label='Deck name for Alpha']").Change(new string('x', 161));
 
         TestChecks.Contains("Deck name must be", page.Markup);
-        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"]);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
         TestChecks.Single(page.FindAll("input[aria-label='Deck name for Alpha']"));
     }
 
@@ -242,7 +146,7 @@ public sealed class DeckNavigationTests
     {
         using var context = new BunitContext();
         context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true).SetResult("[{\"name\":\"Alpha\",\"cards\":[]}]");
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Decks>();
         page.WaitForAssertion(() => TestChecks.Contains("Alpha", page.Markup));
@@ -270,7 +174,7 @@ public sealed class DeckNavigationTests
         using var context = new BunitContext();
         context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
             .SetResult(JsonSerializer.Serialize(new[] { deck }));
-        context.JSInterop.Setup<bool>("spellbookStorage.compareExchangeDecks", _ => true)
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true)
             .SetException(new JSException("Quota exceeded"));
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Decks>();
@@ -284,7 +188,7 @@ public sealed class DeckNavigationTests
         {
             secondContext.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
                 .SetResult(JsonSerializer.Serialize(new[] { deck }));
-            secondContext.JSInterop.Setup<bool>("spellbookStorage.compareExchangeDecks", _ => true)
+            secondContext.JSInterop.SetupVoid("spellbookStorage.set", _ => true)
                 .SetException(new JSException("Quota exceeded"));
             secondContext.Services.AddScoped<DeckStore>();
             var pageWithFailedWrites = secondContext.Render<Decks>();
@@ -303,7 +207,7 @@ public sealed class DeckNavigationTests
     {
         using var context = new BunitContext();
         SetupSettingsStorage(context, "not json");
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.JSInterop.SetupVoid("spellbookStorage.download", _ => true).SetVoidResult();
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Settings>();
@@ -320,11 +224,11 @@ public sealed class DeckNavigationTests
         page.Find("input[type=checkbox]").Change(true);
         restore.UploadFiles(InputFileContent.CreateFromText("not json", "invalid.json"));
         TestChecks.Contains("Recovery failed", page.Markup);
-        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"]);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
 
         restore.UploadFiles(InputFileContent.CreateFromBinary(new byte[DeckStore.MaxBackupBytes + 1], "oversized.json"));
         TestChecks.Contains("Backup must be smaller than 10 MB.", page.Markup);
-        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"]);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
 
         restore.UploadFiles(InputFileContent.CreateFromText("[]", "empty.json"));
         TestChecks.Contains("Restored 0 deck(s).", page.Markup);
@@ -337,7 +241,7 @@ public sealed class DeckNavigationTests
         var original = new Deck { Name = "Alpha", Cards = [new DeckCard { Name = "Island", Quantity = 2 }] };
         using var context = new BunitContext();
         SetupSettingsStorage(context, JsonSerializer.Serialize(new[] { original }));
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.JSInterop.SetupVoid("spellbookStorage.download", _ => true).SetVoidResult();
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Settings>();
@@ -363,7 +267,7 @@ public sealed class DeckNavigationTests
             InputFileContent.CreateFromText(JsonSerializer.Serialize(new[] { imported }), "spellbook-decks.json"));
         TestChecks.Contains("Imported 1 deck(s).", page.Markup);
         var saved = JsonSerializer.Deserialize<List<Deck>>(
-            TestChecks.IsType<string>(context.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"].Last().Arguments[1]),
+            TestChecks.IsType<string>(context.JSInterop.Invocations["spellbookStorage.set"].Last().Arguments[1]),
             new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
         TestChecks.AreEqual(2, saved.Count);
         TestChecks.AreEqual("Imported", saved[1].Name);
@@ -468,7 +372,7 @@ public sealed class DeckNavigationTests
 
         using var context = new BunitContext();
         SetupSettingsStorage(context, JsonSerializer.Serialize(largeDecks));
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.JSInterop.Setup<string>("spellbookStorage.share", _ => true).SetResult("shared");
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Settings>();
@@ -480,7 +384,7 @@ public sealed class DeckNavigationTests
 
         using var restoreContext = new BunitContext();
         SetupSettingsStorage(restoreContext, "[]");
-        restoreContext.SetupDeckWrites();
+        restoreContext.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         restoreContext.Services.AddScoped<DeckStore>();
         var importPage = restoreContext.Render<Settings>();
         importPage.WaitForAssertion(() => TestChecks.Contains("Import JSON backup", importPage.Markup));
@@ -489,7 +393,7 @@ public sealed class DeckNavigationTests
             .UploadFiles(InputFileContent.CreateFromText(sharedJson, "2026-12-05-local-decks-0.1.1.json"));
 
         TestChecks.Contains("Imported 25 deck(s).", importPage.Markup);
-        var savedJson = TestChecks.IsType<string>(restoreContext.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"].Single().Arguments[1]);
+        var savedJson = TestChecks.IsType<string>(restoreContext.JSInterop.Invocations["spellbookStorage.set"].Single().Arguments[1]);
         var restored = JsonSerializer.Deserialize<List<Deck>>(savedJson, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
         TestChecks.AreEqual(25, restored.Count);
         TestChecks.AreEqual(400, restored[0].CardCount);
@@ -533,7 +437,7 @@ public sealed class DeckNavigationTests
         var original = new Deck { Name = "Alpha" };
         using var context = new BunitContext();
         SetupSettingsStorage(context, JsonSerializer.Serialize(new[] { original }));
-        context.JSInterop.Setup<bool>("spellbookStorage.compareExchangeDecks", _ => true)
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true)
             .SetException(new JSException("Quota exceeded"));
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Settings>();
@@ -543,7 +447,7 @@ public sealed class DeckNavigationTests
             InputFileContent.CreateFromText("[{\"name\":\"Imported\"}]", "backup.json"));
 
         TestChecks.Contains("Import failed", page.Markup);
-        TestChecks.AreEqual(1, context.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"].Count);
+        TestChecks.AreEqual(1, context.JSInterop.Invocations["spellbookStorage.set"].Count);
     }
 
     [TestMethod]
@@ -553,7 +457,7 @@ public sealed class DeckNavigationTests
         using var context = new BunitContext();
         context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
             .SetResult(JsonSerializer.Serialize(new[] { deck }));
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Home>(parameters => parameters.Add(component => component.DeckId, deck.Id));
         page.WaitForAssertion(() => TestChecks.Contains("Alpha", page.Markup));
@@ -579,7 +483,7 @@ public sealed class DeckNavigationTests
         using var context = new BunitContext();
         context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
             .SetResult(JsonSerializer.Serialize(new[] { first, second }));
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Home>(parameters => parameters.Add(component => component.DeckId, first.Id));
         page.WaitForAssertion(() => TestChecks.Contains("Island", page.Markup));
@@ -590,7 +494,7 @@ public sealed class DeckNavigationTests
 
         page.Render(parameters => parameters.Add(component => component.DeckId, Guid.NewGuid()));
         TestChecks.Contains("This deck could not be found", page.Markup);
-        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"]);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
     }
 
     [TestMethod]
@@ -624,7 +528,7 @@ public sealed class DeckNavigationTests
         using var context = new BunitContext();
         context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
             .SetResult(JsonSerializer.Serialize(new[] { alpha, beta }));
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Home>(p => p.Add(c => c.DeckId, alpha.Id));
         page.WaitForAssertion(() => Assert.AreEqual("Alpha", page.Find("h1").TextContent));
@@ -633,7 +537,7 @@ public sealed class DeckNavigationTests
         page.Render(p => p.Add(c => c.DeckId, Guid.NewGuid()));
         Assert.AreEqual("Edit deck", page.Find("h1").TextContent);
         TestChecks.Empty(page.FindAll(".editor"));
-        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"]);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
     }
 
     [TestMethod]
@@ -642,7 +546,7 @@ public sealed class DeckNavigationTests
         using var context = new BunitContext();
         context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
             .SetResult("[{\"name\":\"Alpha\"}]");
-        context.JSInterop.Setup<bool>("spellbookStorage.compareExchangeDecks", _ => true)
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true)
             .SetException(new JSException("Quota exceeded"));
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Decks>();
@@ -658,7 +562,7 @@ public sealed class DeckNavigationTests
         TestChecks.Contains("Deck name must be", page.Markup);
         page.Find("[aria-label='Deck name for Alpha']").Change(new string('x', 161));
         TestChecks.Contains("Deck name must be", page.Markup);
-        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"]);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
         newName.Change("New deck");
         page.Find(".toolbar button").Click();
         TestChecks.Contains("Could not save this deck", page.Markup);
@@ -672,7 +576,7 @@ public sealed class DeckNavigationTests
         var existing = new Deck { Name = "Existing", Cards = [new DeckCard { Name = "Island", Quantity = 2 }] };
         using var context = new BunitContext();
         SetupSettingsStorage(context, JsonSerializer.Serialize(new[] { existing }));
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.JSInterop.SetupVoid("spellbookStorage.download", _ => true).SetVoidResult();
         context.Services.AddScoped<DeckStore>();
         var page = context.Render<Settings>();
@@ -691,7 +595,7 @@ public sealed class DeckNavigationTests
         var alert = transfer.Find("[role='alert']");
         TestChecks.Contains("expected a quantity followed by a card name", alert.TextContent);
         TestChecks.AreEqual("Not a valid card line", transfer.Find("textarea[aria-label='Deck list']").GetAttribute("value"));
-        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"]);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
         TestChecks.AreEqual("Existing", TestChecks.Single(transfer.FindAll("select[aria-label='Deck to export'] option")).TextContent);
 
         transfer.Find("input[aria-label='Imported deck name']").Change("Izzet Burn");
@@ -702,7 +606,7 @@ public sealed class DeckNavigationTests
 
         TestChecks.Contains("Deck list imported as a new deck.", transfer.Find("[role='status']").TextContent);
         var saved = JsonSerializer.Deserialize<List<Deck>>(
-            TestChecks.IsType<string>(TestChecks.Single(context.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"]).Arguments[1]),
+            TestChecks.IsType<string>(TestChecks.Single(context.JSInterop.Invocations["spellbookStorage.set"]).Arguments[1]),
             new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
         TestChecks.AreEqual(["Existing", "Izzet Burn"], saved.Select(deck => deck.Name));
 

@@ -8,12 +8,11 @@
 @using Spellbook.Services
 <h1>Settings</h1>
 <p class="muted">Privacy and data controls for this browser.</p>
-@if (conflict is not null) { <Spellbook.Components.DeckConflictNotice Conflict="conflict" /> }
 <section aria-labelledby="backup-heading">
     <h2 id="backup-heading">Deck backup and restore</h2>
     <p><strong>Decks are stored locally in this browser.</strong> They do not sync between devices. Keep an exported JSON backup somewhere safe. On supported devices, browser downloads, the system Share Sheet, and the native file picker can save to or open from Files locations such as iCloud Drive, OneDrive, or Google Drive; Spellbook does not connect to those providers directly or run automatic cloud sync.</p>
     @if (!loaded) { <p>Loading saved decks…</p> }
-    else if (loadFailed && conflict is null)
+    else if (loadFailed)
     {
         <p role="alert">@error</p>
         <p>Download the raw data first. Restoring a backup replaces unreadable browser data.</p>
@@ -26,7 +25,7 @@
             <InputFile id="json-backup-restore" OnChange="Recover" accept=".json,application/json" disabled="@(!confirmRecovery)" />
         </div>
     }
-    else if (conflict is null)
+    else
     {
         <p>Exports are named <code>yyyy-MM-dd-&lt;user&gt;-decks-&lt;appversion&gt;-&lt;uniqueid&gt;.json</code> using your local date, sanitized account handle when sign-in is available (<code>local</code> until then), the deployed app version, and a filesystem-safe unique identifier that prevents same-day files from sharing a name. Legacy <code>spellbook-decks.json</code> and other valid JSON backups continue to import.</p>
         <div class="toolbar">
@@ -40,7 +39,7 @@
     }
     @if (!string.IsNullOrEmpty(message)) { <p role="status">@message</p> }
 </section>
-@if (loaded && !loadFailed && conflict is null)
+@if (loaded && !loadFailed)
 {
     <section aria-labelledby="deck-list-import-heading">
         <h2 id="deck-list-import-heading">Import</h2>
@@ -60,7 +59,6 @@
     private bool loaded;
     private bool loadFailed;
     private bool confirmRecovery;
-    private DeckConflictException? conflict;
     private DotNetObjectReference<Settings>? selfReference;
     private int storageSubscriptionId;
 
@@ -77,7 +75,6 @@
     [JSInvokable]
     public async Task OnStorageChanged()
     {
-        if (conflict is not null) return;
         await RefreshDecksAsync();
         StateHasChanged();
     }
@@ -143,14 +140,13 @@
         try
         {
             var recovered = Store.ParseImport(await ReadBackup(e));
-            await Store.RecoverAsync(recovered);
+            await Store.SaveAsync(recovered);
             decks = recovered;
             loadFailed = false;
             confirmRecovery = false;
             error = null;
             message = $"Restored {recovered.Count} deck(s).";
         }
-        catch (DeckConflictException ex) { conflict = ex; }
         catch (Exception ex) when (ex is InvalidDataException or JsonException or IOException or JSException)
         {
             message = $"Recovery failed: {ex.Message}";
@@ -165,10 +161,11 @@
             await RefreshDecksAsync();
             if (loadFailed) return;
             foreach (var deck in imported) deck.Id = Guid.NewGuid();
-            decks = await Store.ImportAsync(decks, imported);
+            var candidate = decks.Concat(imported).ToList();
+            await Store.SaveAsync(candidate);
+            decks = candidate;
             message = $"Imported {imported.Count} deck(s).";
         }
-        catch (DeckConflictException ex) { conflict = ex; }
         catch (Exception ex) when (ex is InvalidDataException or JsonException or IOException or JSException)
         {
             message = $"Import failed: {ex.Message}";
@@ -177,12 +174,10 @@
 
     private async Task ImportDeckList(Deck deck)
     {
-        try
-        {
-            decks = await Store.ImportAsync(decks, [deck]);
-            message = $"Imported {deck.Name} as a new deck.";
-        }
-        catch (DeckConflictException ex) { conflict = ex; }
+        var candidate = decks.Append(deck).ToList();
+        await Store.SaveAsync(candidate);
+        decks = candidate;
+        message = $"Imported {deck.Name} as a new deck.";
     }
 
     private static async Task<string> ReadBackup(InputFileChangeEventArgs e)

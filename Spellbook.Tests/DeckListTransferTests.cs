@@ -29,7 +29,7 @@ public sealed class DeckListTransferTests
         Button(transfer, "Review deck list").Click();
         TestChecks.IsTrue(Button(transfer, "Import reviewed deck").HasAttribute("disabled"));
         TestChecks.AreEqual(2, transfer.FindAll("li").Count);
-        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"]);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
         transfer.Find("input[type=checkbox]").Change(true);
         Button(transfer, "Import reviewed deck").Click();
         TestChecks.AreEqual(2, decks.Count);

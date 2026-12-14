@@ -6,7 +6,6 @@
 <h1>@(selected?.Name ?? "Edit deck")</h1>
 <p class="muted">Edit one deck. Changes are saved locally in this browser.</p>
 <p><a href="/">← All decks</a></p>
-@if (conflict is not null) { <Spellbook.Components.DeckConflictNotice Conflict="conflict" /> }
 @if (!loaded) { <p>Loading decks…</p> }
 else if (loadFailed)
 {
@@ -14,7 +13,6 @@ else if (loadFailed)
     <p>Use Settings to download the raw data and restore a valid JSON backup.</p>
     <a href="/settings">Open Settings</a>
 }
-else if (conflict is not null) { }
 else if (selected is not null)
 {
     @if (!string.IsNullOrEmpty(message)) { <p role="status" class="note">@message</p> }
@@ -213,7 +211,6 @@ else
     private Deck? selected;
     private bool loaded;
     private bool loadFailed;
-    private DeckConflictException? conflict;
     private string lastSavedName = "";
     private string cardName = "";
     private List<ScryfallCard> suggestions = [];
@@ -571,7 +568,7 @@ else
     private static string ManaSymbolText(string symbol) => symbol.Length > 5 ? "…" : symbol;
     private async Task<bool> Persist()
     {
-        if (loadFailed || conflict is not null) return false;
+        if (loadFailed) return false;
         if (selected is not null)
         {
             if (string.IsNullOrWhiteSpace(selected.Name) || selected.Name.Trim().Length > 160)
@@ -588,11 +585,6 @@ else
             await Store.SaveAsync(decks);
             lastSavedName = selected?.Name ?? "";
             return true;
-        }
-        catch (DeckConflictException ex)
-        {
-            conflict = ex;
-            return false;
         }
         catch (Exception ex) when (ex is InvalidDataException or JSException)
         {

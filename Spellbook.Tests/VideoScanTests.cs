@@ -71,7 +71,7 @@ public sealed class VideoScanTests
         context.Services.AddScoped<DeckStore>();
         context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
             .SetResult(JsonSerializer.Serialize(new[] { new Deck { Name = "Video deck", Cards = [new DeckCard { Name = "Lightning Bolt", Quantity = 2 }] } }));
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.JSInterop.Setup<string>("spellbookMedia.prepareVideo", _ => true).SetResult("blob:video");
         using var scan = JsonDocument.Parse("""{"frames":[{"time":0,"text":"Lightning Bolt\n{R}","stackCountEstimate":4},{"time":0.75,"text":"Lightning Bolt\n{R}","stackCountEstimate":4},{"time":1.5,"text":"Island\nBasic Land","stackCountEstimate":null}],"cancelled":false}""");
         context.JSInterop.Setup<JsonElement>("spellbookMedia.scanVideo", _ => true).SetResult(scan.RootElement);
@@ -81,17 +81,17 @@ public sealed class VideoScanTests
         page.Instance.OnVideoScanProgress(1, 1, 3).GetAwaiter().GetResult();
         page.FindComponents<InputFile>()[0].UploadFiles(InputFileContent.CreateFromBinary([1], "scan.mp4", contentType: "video/mp4"));
         page.WaitForAssertion(() => Assert.AreEqual(1, page.FindAll("#card-video-preview").Count));
-        var savesBeforeScan = context.JSInterop.Invocations.Count(i => i.Identifier == "spellbookStorage.compareExchangeDecks");
+        var savesBeforeScan = context.JSInterop.Invocations.Count(i => i.Identifier == "spellbookStorage.set");
 
         page.FindAll("button").Single(b => b.TextContent == "Scan video for cards").Click();
         page.WaitForAssertion(() => Assert.AreEqual(2, page.FindAll(".video-candidate").Count));
         Assert.IsTrue(page.Markup.Contains("Estimated from visible edges: 4"));
-        Assert.AreEqual(savesBeforeScan, context.JSInterop.Invocations.Count(i => i.Identifier == "spellbookStorage.compareExchangeDecks"));
+        Assert.AreEqual(savesBeforeScan, context.JSInterop.Invocations.Count(i => i.Identifier == "spellbookStorage.set"));
 
         page.FindAll(".video-candidate input[type=number]")[0].Change("3");
         page.FindAll("button").Single(b => b.TextContent == "Add reviewed cards").Click();
         var saved = JsonSerializer.Deserialize<List<Deck>>(
-            (string)context.JSInterop.Invocations.Last(i => i.Identifier == "spellbookStorage.compareExchangeDecks").Arguments[1]!,
+            (string)context.JSInterop.Invocations.Last(i => i.Identifier == "spellbookStorage.set").Arguments[1]!,
             new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
         Assert.AreEqual(5, saved.Single().Cards.Single(c => c.Name == "Lightning Bolt").Quantity);
         Assert.IsTrue(saved.Single().Cards.Any(c => c.Name == "Island"));
@@ -153,7 +153,7 @@ public sealed class VideoScanTests
         context.Services.AddScoped<DeckStore>();
         context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
             .SetResult(JsonSerializer.Serialize(new[] { new Deck { Name = "Video deck" } }));
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.JSInterop.Setup<string>("spellbookMedia.prepareVideo", _ => true).SetResult("blob:video");
         using var scan = JsonDocument.Parse("""
             {"frames":[
@@ -176,7 +176,7 @@ public sealed class VideoScanTests
         page.FindAll("button").Single(button => button.TextContent == "Add reviewed cards").Click();
 
         var saved = JsonSerializer.Deserialize<List<Deck>>(
-            (string)context.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"].Last().Arguments[1]!,
+            (string)context.JSInterop.Invocations["spellbookStorage.set"].Last().Arguments[1]!,
             new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
         Assert.AreEqual("Island", saved.Single().Cards.Single().Name);
         Assert.AreEqual(2, saved.Single().Cards.Single().Quantity);
@@ -498,7 +498,7 @@ public sealed class VideoScanTests
         context.Services.AddScoped<DeckStore>();
         context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
             .SetResult(JsonSerializer.Serialize(new[] { new Deck { Name = "Verification deck" } }));
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.JSInterop.Setup<string>("spellbookMedia.prepareVideo", _ => true).SetResult("blob:video");
         context.JSInterop.Setup<ScryfallCard?>("spellbookScryfall.fuzzy", _ => true)
             .SetResult(new ScryfallCard { Name = "Adarkar Valkyrie" });
@@ -568,7 +568,7 @@ public sealed class VideoScanTests
         context.Services.AddScoped<DeckStore>();
         context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
             .SetResult(JsonSerializer.Serialize(new[] { new Deck { Name = "Offline verification" } }));
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.JSInterop.Setup<string>("spellbookMedia.prepareVideo", _ => true).SetResult("blob:video");
         context.JSInterop.Setup<ScryfallCard?>("spellbookScryfall.fuzzy", _ => true)
             .SetException(new JSException("Scryfall unavailable"));
@@ -590,7 +590,7 @@ public sealed class VideoScanTests
 
         page.WaitForAssertion(() => StringAssert.Contains(page.Markup, "Existing candidates and edits were preserved"));
         Assert.AreEqual("Adarkar Vi", page.Find(".video-candidate input").GetAttribute("value"));
-        Assert.AreEqual(0, context.JSInterop.Invocations.Count(invocation => invocation.Identifier == "spellbookStorage.compareExchangeDecks"));
+        Assert.AreEqual(0, context.JSInterop.Invocations.Count(invocation => invocation.Identifier == "spellbookStorage.set"));
     }
 
     [TestMethod]

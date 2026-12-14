@@ -320,7 +320,7 @@ public sealed class ExternalDeckImportComponentTests
             .SetResult(System.Text.Json.JsonSerializer.Serialize(maxDecks));
         context.JSInterop.Setup<int>("spellbookStorage.subscribe", _ => true).SetResult(1);
         context.JSInterop.SetupVoid("spellbookStorage.unsubscribe", _ => true).SetVoidResult();
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.Services.AddScoped<DeckStore>();
         context.Services.AddSingleton(new ExternalDeckImportService(
             new StubTransport((_, _) => Task.FromResult(DeckResponse("Service Deck 501", "Sol Ring", 1))),
@@ -339,7 +339,7 @@ public sealed class ExternalDeckImportComponentTests
 
         TestChecks.Contains("Could not save the imported deck: A backup can contain at most 500 decks.", external.Markup);
         TestChecks.Contains("Review: Service Deck 501 · 1 cards", external.Markup);
-        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.compareExchangeDecks"]);
+        TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
     }
 
     [TestMethod]

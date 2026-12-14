@@ -91,12 +91,11 @@ function createHarness(options = {}) {
 test('storage get and set delegate to localStorage and propagate quota failures', () => {
   const ok = createHarness();
   assert.equal(ok.api.get('spellbook.decks.v1'), null);
-  ok.api.set('recovery:example', '[]');
-  assert.equal(ok.api.get('recovery:example'), '[]');
-  assert.throws(() => ok.api.set('spellbook.decks.v1', '[]'), /cross-tab coordination/);
+  ok.api.set('spellbook.decks.v1', '[]');
+  assert.equal(ok.api.get('spellbook.decks.v1'), '[]');
 
   const full = createHarness({ setError: new Error('QuotaExceededError') });
-  assert.throws(() => full.api.set('recovery:example', '[]'), /QuotaExceededError/);
+  assert.throws(() => full.api.set('spellbook.decks.v1', '[]'), /QuotaExceededError/);
 });
 
 test('download attaches anchor to DOM, triggers click, removes it, and retains blob URL for iOS Safari', async () => {

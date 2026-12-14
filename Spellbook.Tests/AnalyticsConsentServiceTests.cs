@@ -270,7 +270,7 @@ public sealed class AnalyticsConsentServiceTests
         var storedJson = JsonSerializer.Serialize(new[] { deck }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
 
         context.JSInterop.Setup<string?>("spellbookStorage.get", "spellbook.decks.v1").SetResult(storedJson);
-        context.SetupDeckWrites();
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
         context.JSInterop.SetupVoid("spellbookStorage.download", _ => true).SetVoidResult();
         context.JSInterop.Setup<int>("spellbookStorage.subscribe", _ => true).SetResult(1);
         context.JSInterop.SetupVoid("spellbookStorage.unsubscribe", _ => true).SetVoidResult();

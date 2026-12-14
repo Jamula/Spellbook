@@ -5,7 +5,6 @@
 
 <h1>My decks</h1>
 <p class="muted">Create and manage your decks. Changes stay in this browser.</p>
-@if (conflict is not null) { <Spellbook.Components.DeckConflictNotice Conflict="conflict" /> }
 @if (!loaded) { <p>Loading decks…</p> }
 else if (loadFailed)
 {
@@ -14,7 +13,7 @@ else if (loadFailed)
     <p>Use Settings to download the raw data and restore a valid JSON backup.</p>
     <a href="/settings">Open Settings</a>
 }
-else if (conflict is null)
+else
 {
     <div class="toolbar">
         <label>New deck name <input aria-label="New deck name" maxlength="160" @bind="newName" /></label>
@@ -44,7 +43,6 @@ else if (conflict is null)
     private string? error;
     private bool loaded;
     private bool loadFailed;
-    private DeckConflictException? conflict;
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (!firstRender) return;
@@ -65,7 +63,6 @@ else if (conflict is null)
                 await analytics.TrackEventAsync(AnalyticsEventAllowlist.DeckCreated);
             Navigation.NavigateTo($"/deck/{deck.Id}");
         }
-        catch (DeckConflictException ex) { conflict = ex; }
         catch (Exception ex) when (ex is JSException or InvalidDataException) { decks.Remove(deck); message = $"Could not save this deck: {ex.Message}"; }
     }
     private void Edit(Deck deck) => Navigation.NavigateTo($"/deck/{deck.Id}");
@@ -76,14 +73,12 @@ else if (conflict is null)
         var oldName = deck.Name;
         deck.Name = name;
         try { await Store.SaveAsync(decks); message = "Deck name saved."; }
-        catch (DeckConflictException ex) { conflict = ex; }
         catch (Exception ex) when (ex is JSException or InvalidDataException) { deck.Name = oldName; message = $"Could not rename this deck: {ex.Message}"; }
     }
     private async Task Delete(Deck deck)
     {
         decks.Remove(deck);
         try { await Store.SaveAsync(decks); }
-        catch (DeckConflictException ex) { conflict = ex; }
         catch (Exception ex) when (ex is JSException or InvalidDataException) { decks.Add(deck); message = $"Could not delete this deck: {ex.Message}"; }
     }
 }
