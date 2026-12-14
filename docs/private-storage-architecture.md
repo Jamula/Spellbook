@@ -5,7 +5,7 @@ Contract reference: [account-storage-contract.md](account-storage-contract.md).
 
 **Acceptance gap:** The service/repository layer implements account-backed CRUD, revisions, drafts and recovery, but the Settings panel currently lists cloud decks rather than offering a per-deck editor/create/delete workflow. [#151](https://github.com/Jamula/Spellbook/issues/151) tracks that missing UI slice of #30. Live configuration and two-device acceptance remain separate; guest decks must never upload automatically on sign-in.
 
-**Status:** Owner approved **Cloudflare D1 Free** paired with **Auth0 Free** (2026-12-05, $0 / no credit card). The live Cloudflare Pages Function routes (`functions/api/decks/index.js`, `functions/api/decks/[id].js`, `functions/api/account/export.js`, `functions/api/account/data.js`) and initial D1 schema migration (`migrations/0001_private_decks.sql`) are implemented and tested locally, failing closed (`503`) until the owner provisions D1 and binds `DECKS_DB` + `AUTH0_*` in Cloudflare Pages ([docs/auth0-d1-setup.md](auth0-d1-setup.md)). No credentials are stored in this repository, core recurring cost remains **$0**, and browser-local `localStorage` decks + JSON export remain the default workflow.
+**Status:** Owner approved **Cloudflare D1 Free** paired with **Auth0 Free** (2026-12-05, $0 / no credit card). The Cloudflare Pages Function routes (`functions/api/decks/index.js`, `functions/api/decks/[id].js`, `functions/api/account/export.js`, `functions/api/account/data.js`) and initial D1 schema migration (`migrations/0001_private_decks.sql`) are implemented and tested locally. The routes fail closed (`503`) without the required `DECKS_DB` binding and `AUTH0_*` configuration ([docs/auth0-d1-setup.md](auth0-d1-setup.md)); the reviewed live capability remains disabled. Provisioning or binding history alone does not establish current configuration or acceptance. No credentials are stored in this repository, core recurring cost remains **$0**, and browser-local `localStorage` decks + JSON export remain the default workflow.
 
 ---
 
@@ -179,5 +179,5 @@ Implemented in `Spellbook/Services/PrivateDeckSyncService.cs`:
 
 ### Feature Rollback (Zero-Downtime, Zero-Cost Fallback)
 1. Disable the cloud sync configuration flag / remove the `/api/decks` Pages Function binding and redeploy the previous known-good `spellbook-site` artifact (`docs/releases.md`).
-2. Signed-in clients automatically fall back to `GuestLocalOnly` / local JSON export mode; existing browser `localStorage` decks remain readable and editable.
+2. Verify that unavailable private APIs produce honest offline/error state without exposing another account's data. Guest editing and local JSON export remain available, and existing browser `localStorage` decks must remain readable and editable; disabling the server does not itself guarantee a client transition to `GuestLocalOnly`.
 3. Schema migrations must remain additive (expand-and-contract) so rolling back application code never breaks existing rows in `private_decks`.

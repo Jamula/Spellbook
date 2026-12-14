@@ -56,7 +56,7 @@ Evaluated on 2026-12-05 against official provider documentation for compatibilit
   - `AccountControls.razor` in Settings surfaces honest guest/unconfigured status today (disabled Sign in button, zero JS calls) and supports authenticated/expired recovery UI when a provider is configured.
 
 ### Server-Side Authorization Boundary (`functions/_lib/auth-boundary.js`)
-- Pure Web Crypto ES module (zero npm packages, zero public routes exported yet).
+- Pure Web Crypto ES module (zero npm packages), composed into the Pages Function routes by `account-runtime.js`; live availability remains configuration-gated.
 - **Fail-closed JWT verification (`verifyAccessToken`):**
   - Rejects unconfigured issuer/audience/JWKS (HTTP 503) and missing/malformed tokens (HTTP 401 with `Cache-Control: no-store` and `WWW-Authenticate: Bearer`).
   - Strict asymmetric algorithm allowlist (`RS256`, `ES256` only) — rejects `alg: "none"`, `HS256` confusion, `jwk`/`jku`/`x5u`/`x5c`/`crit` header injection, and `typ: "logout+jwt"`.
