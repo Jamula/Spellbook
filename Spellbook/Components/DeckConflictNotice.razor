@@ -1,0 +1,24 @@
+@inject DeckStore Store
+@inject NavigationManager Navigation
+
+<section role="alert" aria-label="Unsaved deck conflict">
+    <p>@Conflict.Message Your unsaved intent is kept in this tab until you reload or leave.
+        Download it first, then reload the saved decks and reconcile your changes.
+        Importing the download in Settings creates separate decks; it does not overwrite the other tab's version.</p>
+    <button @onclick="Download">Download unsaved changes</button>
+    <button class="secondary" @onclick="Reload">Reload saved decks</button>
+    @if (error is not null) { <p role="status">@error</p> }
+</section>
+
+@code {
+    [Parameter, EditorRequired] public DeckConflictException Conflict { get; set; } = null!;
+    private string? error;
+
+    private async Task Download()
+    {
+        try { await Store.ExportAsync(Conflict.UnsavedDecks); }
+        catch (JSException ex) { error = $"Could not download unsaved changes: {ex.Message}"; }
+    }
+
+    private void Reload() => Navigation.NavigateTo(Navigation.Uri, forceLoad: true);
+}

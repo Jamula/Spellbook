@@ -1284,6 +1284,12 @@ public sealed class PrivateDeckSyncReviewTests
             switch (identifier)
             {
                 case "spellbookStorage.get": _storage.TryGetValue(key, out var value); result = value; break;
+                case "spellbookStorage.compareExchangeDecks":
+                    if (FailWrites) throw new JSException("Quota exceeded");
+                    _storage.TryGetValue(key, out var current);
+                    result = current == (string?)args[2];
+                    if ((bool)result) _storage[key] = (string)args[1]!;
+                    break;
                 case "spellbookStorage.set":
                     if (FailWrites) throw new JSException("Quota exceeded");
                     _storage[key] = (string)args[1]!;

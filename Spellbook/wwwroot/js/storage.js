@@ -3,7 +3,21 @@ let nextSpellbookStorageListenerId = 1;
 
 window.spellbookStorage = {
   get: key => localStorage.getItem(key),
-  set: (key, value) => localStorage.setItem(key, value),
+  set: (key, value) => {
+    if (key === 'spellbook.decks.v1') throw new Error('Deck writes require cross-tab coordination. Reload Spellbook.');
+    localStorage.setItem(key, value);
+  },
+  compareExchangeDecks: async (key, value, expected) => {
+    if (key !== 'spellbook.decks.v1') throw new Error('Invalid deck storage key.');
+    if (typeof navigator === 'undefined' || typeof navigator.locks?.request !== 'function') {
+      throw new Error('Safe cross-tab saving is unavailable. Use a current Safari/browser over HTTPS or localhost. Nothing was saved.');
+    }
+    return navigator.locks.request(key, { mode: 'exclusive' }, () => {
+      if (localStorage.getItem(key) !== expected) return false;
+      localStorage.setItem(key, value);
+      return true;
+    });
+  },
   remove: key => localStorage.removeItem(key),
   keys: prefix => {
     if (typeof prefix !== 'string' || prefix.length === 0) throw new TypeError('A nonempty storage prefix is required.');
