@@ -2161,6 +2161,30 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public async Task MalformedIncompletePublicationStillRequiresProviderRecovery()
+    {
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingCleanup = true,
+            LocalPublication = new ProviderLogoutPublicationState(
+                string.Empty,
+                Completed: false)
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FixedTimeProvider(BaseTime),
+            sessionSignal: signal);
+
+        TestChecks.IsTrue(await boundary.RestorePendingProviderLogoutAsync());
+
+        Assert.IsNotNull(boundary.PendingProviderLogout);
+        Assert.IsNotNull(boundary.PendingProviderLogout.LogoutUri);
+        TestChecks.IsNull(boundary.PendingProviderLogout.SignOutGeneration);
+        TestChecks.IsFalse(boundary.PendingProviderLogout.IsRemote);
+        TestChecks.IsTrue(signal.PendingCleanup);
+    }
+
+    [TestMethod]
     public async Task AccountControlsFailsClosedForReloadedIncompleteRevocation()
     {
         using var context = new BunitContext();
