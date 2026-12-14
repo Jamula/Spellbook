@@ -75,6 +75,95 @@ public sealed class DeckStoreTests
     }
 
     [TestMethod]
+    [DynamicData(nameof(InvalidLocalDecks))]
+    public async Task SaveRejectsInvalidDeckBeforeWritingAndPreservesReload(string scenario, Deck? invalidDeck)
+    {
+        var js = new StorageRuntime();
+        var store = new DeckStore(js);
+        var original = new Deck { Name = "Last valid deck", Cards = [new DeckCard { Name = "Island" }] };
+        await store.SaveAsync([original]);
+        var previousJson = js.StoredJson;
+
+        await TestChecks.ThrowsAsync<InvalidDataException>(() => store.SaveAsync([invalidDeck!]));
+
+        Assert.AreEqual(1, js.WriteCount, scenario);
+        Assert.AreEqual(previousJson, js.StoredJson, scenario);
+        var reloaded = TestChecks.Single(await store.LoadAsync());
+        Assert.AreEqual(original.Id, reloaded.Id);
+        Assert.AreEqual("Island", TestChecks.Single(reloaded.Cards).Name);
+    }
+
+    public static IEnumerable<(string scenario, Deck? deck)> InvalidLocalDecks
+    {
+        get
+        {
+            yield return ("null deck", null);
+            yield return ("null deck name", new Deck { Name = null! });
+            yield return ("blank deck name", new Deck { Name = " " });
+            yield return ("long deck name", new Deck { Name = new string('N', 161) });
+            yield return ("null format", new Deck { Format = null! });
+            yield return ("blank format", new Deck { Format = " " });
+            yield return ("long format", new Deck { Format = new string('F', 81) });
+            yield return ("null cards", new Deck { Cards = null! });
+            yield return ("1001 cards", new Deck { Cards = Enumerable.Range(0, 1001).Select(i => new DeckCard { Name = $"Card {i}" }).ToList() });
+            yield return ("null card", new Deck { Cards = [null!] });
+            yield return ("null card name", new Deck { Cards = [new DeckCard { Name = null! }] });
+            yield return ("blank card name", new Deck { Cards = [new DeckCard { Name = " " }] });
+            yield return ("201 character card name", new Deck { Cards = [new DeckCard { Name = new string('C', 201) }] });
+            foreach (var quantity in new[] { -1, 0, 251 })
+                yield return ($"quantity {quantity}", new Deck { Cards = [new DeckCard { Name = "Island", Quantity = quantity }] });
+            yield return ("null section", new Deck { Cards = [new DeckCard { Name = "Island", Section = null! }] });
+            yield return ("blank section", new Deck { Cards = [new DeckCard { Name = "Island", Section = " " }] });
+            yield return ("long section", new Deck { Cards = [new DeckCard { Name = "Island", Section = new string('S', 81) }] });
+            yield return ("duplicate trimmed name and section", new Deck
+            {
+                Cards = [new DeckCard { Name = " Island ", Section = " Main " }, new DeckCard { Name = "island", Section = "main" }]
+            });
+            foreach (var mana in new[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity, -1, 1001 })
+                yield return ($"mana {mana}", new Deck { Cards = [new DeckCard { Name = "Island", Details = new CardDetails { ManaValue = mana } }] });
+            foreach (var details in new[]
+            {
+                new CardDetails { TypeLine = new string('T', 501) },
+                new CardDetails { ManaCost = new string('M', 101) },
+                new CardDetails { Colors = "WUBRGC" },
+                new CardDetails { Colors = "Z" },
+                new CardDetails { Colors = "WC" },
+                new CardDetails { ImageUrl = "https://example.com/card.jpg" },
+                new CardDetails { ImageUrl = "http://cards.scryfall.io/card.jpg" }
+            })
+                yield return ($"invalid details {JsonSerializer.Serialize(details)}", new Deck { Cards = [new DeckCard { Name = "Island", Details = details }] });
+        }
+    }
+
+    [TestMethod]
+    public async Task SaveAcceptsLocalBoundariesWithoutCloudSizeOrNewIdentityRestrictions()
+    {
+        var js = new StorageRuntime();
+        var store = new DeckStore(js);
+        var decks = Enumerable.Range(0, 500).Select(_ => new Deck { Id = Guid.Empty }).ToList();
+        decks[0].Name = new string('N', 160);
+        decks[0].Format = new string('F', 80);
+        decks[0].Cards = Enumerable.Range(0, 1000).Select(i => new DeckCard
+        {
+            Name = $"{i:D4}" + new string('C', 196),
+            Quantity = i == 0 ? 1 : 250,
+            Section = new string('S', 80),
+            Details = new CardDetails { ManaValue = 1000, TypeLine = new string('T', 500), ManaCost = new string('M', 100), Colors = "WUBRG" }
+        }).ToList();
+
+        await store.SaveAsync(decks);
+
+        Assert.IsGreaterThan(256 * 1024, System.Text.Encoding.UTF8.GetByteCount(js.StoredJson!));
+        var reloaded = await store.LoadAsync();
+        Assert.HasCount(500, reloaded);
+        Assert.HasCount(1000, reloaded[0].Cards);
+        Assert.AreEqual(200, reloaded[0].Cards[0].Name.Length);
+        Assert.AreEqual(250, reloaded[0].Cards[^1].Quantity);
+        Assert.AreEqual(Guid.Empty, reloaded[0].Id);
+        Assert.AreEqual(Guid.Empty, reloaded[1].Id);
+    }
+
+    [TestMethod]
     public async Task ExportDownloadsImportableJson()
     {
         var js = new StorageRuntime();
@@ -168,7 +257,7 @@ public sealed class DeckStoreTests
     }
 
     [TestMethod]
-    public void ImportAcceptsLegacySpellbookDecksJsonSchemaWithoutOptionalFields()
+    public async Task ImportAcceptsLegacySpellbookDecksJsonSchemaWithoutOptionalFields()
     {
         var store = new DeckStore(new StorageRuntime());
         const string legacyJson = """
@@ -202,6 +291,12 @@ public sealed class DeckStoreTests
         TestChecks.AreEqual("Minimal Legacy Deck", imported[1].Name);
         TestChecks.AreEqual("Casual 60-card", imported[1].Format);
         TestChecks.AreEqual("Main", TestChecks.Single(imported[1].Cards).Section);
+
+        await store.SaveAsync(imported);
+        var reloaded = await store.LoadAsync();
+        Assert.AreEqual(imported[1].Id, reloaded[1].Id);
+        Assert.AreEqual("Casual 60-card", reloaded[1].Format);
+        Assert.AreEqual("Main", TestChecks.Single(reloaded[1].Cards).Section);
     }
 
     [TestMethod]
@@ -288,7 +383,10 @@ public sealed class DeckStoreTests
     [TestMethod]
     public async Task SaveAndImportRejectCollectionsExceedingDeckOrBackupSizeLimits()
     {
-        var store = new DeckStore(new StorageRuntime());
+        var js = new StorageRuntime();
+        var store = new DeckStore(js);
+        await store.SaveAsync([new Deck { Name = "Last valid deck" }]);
+        var previousJson = js.StoredJson;
         var tooManyDecks = Enumerable.Range(0, DeckStore.MaxDeckCount + 1).Select(_ => new Deck()).ToList();
         await TestChecks.ThrowsAsync<InvalidDataException>(() => store.SaveAsync(tooManyDecks));
 
@@ -306,6 +404,9 @@ public sealed class DeckStoreTests
             }).ToList()
         }).ToList();
         await TestChecks.ThrowsAsync<InvalidDataException>(() => store.SaveAsync(oversizedCollection));
+        Assert.AreEqual(1, js.WriteCount);
+        Assert.AreEqual(previousJson, js.StoredJson);
+        Assert.AreEqual("Last valid deck", TestChecks.Single(await store.LoadAsync()).Name);
     }
 
     [TestMethod]
@@ -348,7 +449,7 @@ public sealed class DeckStoreTests
     public void ImportRejectsOutOfRangeCardQuantities(int quantity)
     {
         var store = new DeckStore(new StorageRuntime());
-        var json = JsonSerializer.Serialize(new[] { new Deck { Cards = [new DeckCard { Quantity = quantity }] } });
+        var json = JsonSerializer.Serialize(new[] { new Deck { Cards = [new DeckCard { Name = "Island", Quantity = quantity }] } });
 
         TestChecks.Throws<InvalidDataException>(() => store.ParseImport(json));
     }
@@ -552,6 +653,7 @@ public sealed class DeckStoreTests
         public string ShareOutcome { get; set; } = "downloaded";
         public Exception? Failure { get; init; }
         public string? LastCall { get; private set; }
+        public int WriteCount { get; private set; }
         public object?[] LastArguments { get; private set; } = [];
 
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) =>
@@ -567,6 +669,7 @@ public sealed class DeckStoreTests
                 case "spellbookStorage.get":
                     return ValueTask.FromResult((TValue)(object?)StoredJson!);
                 case "spellbookStorage.set":
+                    WriteCount++;
                     StoredJson = (string)LastArguments[1]!;
                     break;
                 case "spellbookStorage.download":

@@ -359,27 +359,49 @@ else
 
     private async Task<bool> AddCard()
     {
-        if (selected is null || string.IsNullOrWhiteSpace(cardName) || quantity < 1 || quantity > 250) return false;
-        var existing = selected.Cards.FirstOrDefault(c => string.Equals(c.Section.Trim(), "Main", StringComparison.OrdinalIgnoreCase) && string.Equals(c.Name, cardName.Trim(), StringComparison.OrdinalIgnoreCase));
+        if (selected is null) return false;
+        var name = cardName.Trim();
+        if (string.IsNullOrWhiteSpace(name) || name.Length > 200)
+        {
+            message = "Enter a card name with 1-200 characters.";
+            return false;
+        }
+        if (quantity is < 1 or > 250)
+        {
+            message = "Card quantity must be between 1 and 250.";
+            return false;
+        }
+        var existing = selected.Cards.FirstOrDefault(c => string.Equals(c.Section.Trim(), "Main", StringComparison.OrdinalIgnoreCase) && string.Equals(c.Name.Trim(), name, StringComparison.OrdinalIgnoreCase));
+        if (existing is null && selected.Cards.Count >= 1000)
+        {
+            message = "A deck cannot contain more than 1,000 distinct card entries.";
+            return false;
+        }
+        if (existing is not null && existing.Quantity + quantity > 250)
+        {
+            message = "The combined card quantity cannot exceed 250. Reduce the quantity and try again.";
+            return false;
+        }
         if (existing is not null)
         {
-            existing.Quantity = Math.Min(250, existing.Quantity + quantity);
+            existing.Quantity += quantity;
             if (selectedCardMetadata is not null && string.Equals(selectedCardMetadata.Name, cardName.Trim(), StringComparison.OrdinalIgnoreCase))
                 existing.Details = MergeScryfallDetails(existing.Details, selectedCardMetadata);
         }
         else
         {
-            var card = new DeckCard { Name = cardName.Trim(), Quantity = quantity };
+            var card = new DeckCard { Name = name, Quantity = quantity };
             if (selectedCardMetadata is not null && string.Equals(selectedCardMetadata.Name, cardName.Trim(), StringComparison.OrdinalIgnoreCase))
                 card.Details = MergeScryfallDetails(null, selectedCardMetadata);
             selected.Cards.Add(card);
         }
+        if (!await Persist()) return false;
         cardName = ""; quantity = 1; suggestions.Clear(); activeSuggestionIndex = -1; searchGeneration++;
         selectedCardMetadata = null;
-        var saved = await Persist();
-        if (saved && Services.GetService(typeof(AnalyticsConsentService)) is AnalyticsConsentService analytics)
+        message = "";
+        if (Services.GetService(typeof(AnalyticsConsentService)) is AnalyticsConsentService analytics)
             await analytics.TrackEventAsync(AnalyticsEventAllowlist.CardAdded);
-        return saved;
+        return true;
     }
     private async Task HandleCardKeyDown(KeyboardEventArgs e)
     {

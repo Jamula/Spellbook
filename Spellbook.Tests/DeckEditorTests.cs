@@ -38,7 +38,7 @@ public sealed class DeckEditorTests
         TestChecks.AreEqual(4, TestChecks.Single(SavedDecks(context)[0].Cards).Quantity);
 
         page.Find("[aria-label='Card name']").Change(" lightning bolt ");
-        page.Find("[aria-label='Quantity']").Change("249");
+        page.Find("[aria-label='Quantity']").Change("246");
         Button(page, "Add").Click();
         page.Find("[aria-label='Increase quantity for Lightning Bolt']").Click();
         TestChecks.AreEqual(250, TestChecks.Single(SavedDecks(context)[0].Cards).Quantity);
@@ -49,6 +49,97 @@ public sealed class DeckEditorTests
         Button(page, "Add").Click();
         page.Find("[aria-label='Remove Lightning Bolt']").Click();
         TestChecks.AreEqual(1, TestChecks.Single(SavedDecks(context)).CardCount);
+    }
+
+    [TestMethod]
+    [DataRow(201, 1, "Enter a card name with 1-200 characters.")]
+    [DataRow(0, 1, "Enter a card name with 1-200 characters.")]
+    [DataRow(6, 0, "Card quantity must be between 1 and 250.")]
+    [DataRow(6, 251, "Card quantity must be between 1 and 250.")]
+    public void ManualAddRejectsInvalidInputWithoutWritingOrClearingIt(int nameLength, int quantity, string error)
+    {
+        using var context = CreateContext();
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => TestChecks.Contains("Add a card", page.Markup));
+        var name = new string('N', nameLength);
+        page.Find("[aria-label='Card name']").Change(name);
+        page.Find("[aria-label='Quantity']").Change(quantity.ToString());
+
+        Button(page, "Add").Click();
+
+        Assert.Contains(error, page.Markup);
+        Assert.IsEmpty(context.JSInterop.Invocations["spellbookStorage.set"]);
+        Assert.AreEqual(name, page.Find("[aria-label='Card name']").GetAttribute("value") ?? "");
+        Assert.AreEqual(quantity.ToString(), page.Find("[aria-label='Quantity']").GetAttribute("value"));
+        Assert.IsEmpty(page.FindAll(".card-row"));
+
+        page.Find("[aria-label='Card name']").Change(new string('C', 200));
+        page.Find("[aria-label='Quantity']").Change("250");
+        Button(page, "Add").Click();
+        var saved = TestChecks.Single(SavedDecks(context)[0].Cards);
+        Assert.AreEqual(200, saved.Name.Length);
+        Assert.AreEqual(250, saved.Quantity);
+        Assert.DoesNotContain(error, page.Markup);
+    }
+
+    [TestMethod]
+    public void ManualAddAtCardLimitAllowsExistingEntryButRejectsNewEntryAndQuantityOverflow()
+    {
+        var deck = new Deck
+        {
+            Cards = Enumerable.Range(0, 1000).Select(i => new DeckCard { Name = $"Card {i}" }).ToList()
+        };
+        using var context = CreateContext(JsonSerializer.Serialize(new[] { deck }));
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => Assert.HasCount(1000, page.FindAll(".card-row")));
+        page.Find("[aria-label='Card name']").Change("One more card");
+        Button(page, "Add").Click();
+        Assert.Contains("A deck cannot contain more than 1,000 distinct card entries.", page.Markup);
+        Assert.IsEmpty(context.JSInterop.Invocations["spellbookStorage.set"]);
+        Assert.AreEqual("One more card", page.Find("[aria-label='Card name']").GetAttribute("value"));
+        Assert.HasCount(1000, page.FindAll(".card-row"));
+
+        page.Find("[aria-label='Card name']").Change(" card 0 ");
+        page.Find("[aria-label='Quantity']").Change("250");
+        Button(page, "Add").Click();
+        Assert.Contains("The combined card quantity cannot exceed 250.", page.Markup);
+        Assert.IsEmpty(context.JSInterop.Invocations["spellbookStorage.set"]);
+        Assert.AreEqual(" card 0 ", page.Find("[aria-label='Card name']").GetAttribute("value"));
+        Assert.AreEqual("250", page.Find("[aria-label='Quantity']").GetAttribute("value"));
+
+        page.Find("[aria-label='Quantity']").Change("249");
+        Button(page, "Add").Click();
+        Assert.HasCount(1000, SavedDecks(context)[0].Cards);
+        Assert.AreEqual(250, SavedDecks(context)[0].Cards[0].Quantity);
+    }
+
+    [TestMethod]
+    public async Task InvalidSuggestionDetailsRollBackWithoutWritingAndKeepManualInputForRetry()
+    {
+        using var context = CreateContext();
+        context.JSInterop.Setup<ScryfallCard[]>("spellbookScryfall.autocomplete", _ => true)
+            .SetResult([new ScryfallCard { Name = "Island", ManaValue = -1 }]);
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => TestChecks.Contains("Add a card", page.Markup));
+        await page.Find("[aria-label='Card name']").TriggerEventAsync("oninput", new ChangeEventArgs { Value = "Is" });
+        page.WaitForAssertion(() => Assert.HasCount(1, page.FindAll(".card-suggestion")));
+        await page.Find(".card-suggestion").ClickAsync();
+        page.Find("[aria-label='Quantity']").Change("4");
+
+        await Button(page, "Add").ClickAsync();
+
+        Assert.Contains("Could not save changes: Card details contain an invalid", page.Markup);
+        Assert.IsEmpty(context.JSInterop.Invocations["spellbookStorage.set"]);
+        Assert.IsEmpty(page.FindAll(".card-row"));
+        Assert.AreEqual("Island", page.Find("[aria-label='Card name']").GetAttribute("value"));
+        Assert.AreEqual("4", page.Find("[aria-label='Quantity']").GetAttribute("value"));
+
+        await page.Find("[aria-label='Card name']").TriggerEventAsync("oninput", new ChangeEventArgs { Value = "Island" });
+        await Button(page, "Add").ClickAsync();
+        var saved = TestChecks.Single(SavedDecks(context)[0].Cards);
+        Assert.AreEqual("Island", saved.Name);
+        Assert.AreEqual(4, saved.Quantity);
+        Assert.IsNull(saved.Details);
     }
 
     [TestMethod]
@@ -158,6 +249,8 @@ public sealed class DeckEditorTests
         TestChecks.Contains("Could not save changes: Backup must be smaller than 10 MB.", page.Markup);
         TestChecks.Empty(context.JSInterop.Invocations["spellbookStorage.set"]);
         TestChecks.AreEqual(1, page.FindAll(".card-row").Count);
+        Assert.AreEqual("Overflow-" + new string('Z', 190), page.Find("[aria-label='Card name']").GetAttribute("value"));
+        Assert.AreEqual("1", page.Find("[aria-label='Quantity']").GetAttribute("value"));
     }
 
     [TestMethod]
