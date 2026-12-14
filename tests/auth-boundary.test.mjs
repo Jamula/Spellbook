@@ -495,14 +495,14 @@ test('cross-tab auth sign-out publishes only a token-free event marker', async (
 
   for (const tab of [tabA, tabB]) {
     for (const listener of tab.listeners.get('pageshow') ?? [])
-      listener();
+      await listener();
   }
   assert.equal(signOutA, 0);
   assert.equal(signOutB, 1);
 
   values.set('spellbook.auth.session.sign-out-generation.v1', 'missed-marker');
   for (const listener of tabB.listeners.get('pageshow') ?? [])
-    listener();
+    await listener();
   assert.equal(signOutB, 2);
 
   const tabC = createTab();
@@ -1099,7 +1099,7 @@ test('cross-tab sign-out expires stale peer presence recoverably', async () => {
     false);
 });
 
-test('cross-tab sign-out removes BFCache pages from live peers and restores them on pageshow', () => {
+test('cross-tab sign-out removes BFCache pages from live peers and restores them after reconciliation', async () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const values = new Map();
   const listeners = new Map();
@@ -1138,10 +1138,156 @@ test('cross-tab sign-out removes BFCache pages from live peers and restores them
   assert.equal(presenceKeys().length, 1);
   listeners.get('pagehide')({ persisted: true });
   assert.equal(presenceKeys().length, 0);
-  listeners.get('pageshow')({ persisted: true });
+  await listeners.get('pageshow')({ persisted: true });
   assert.equal(presenceKeys().length, 1);
   listeners.get('pagehide')({ persisted: false });
   assert.equal(presenceKeys().length, 0);
+});
+
+test('cross-tab sign-out keeps a resumed page non-public until its durable generation is reconciled', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map();
+  const listeners = new Map();
+  const window = {
+    addEventListener(type, listener) {
+      listeners.set(type, listener);
+    }
+  };
+  const localStorage = {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: key => values.delete(key)
+  };
+  vm.runInContext(script, vm.createContext({
+    window, localStorage, document: { cookie: '' }, console, Date, Math
+  }));
+  let finishCleanup;
+  let cleanups = 0;
+  window.spellbookAuthSession.subscribe({
+    invokeMethodAsync: async () => {
+      cleanups += 1;
+      await new Promise(resolve => {
+        finishCleanup = resolve;
+      });
+    }
+  });
+
+  const presenceKeys = () => [...values.keys()]
+    .filter(key => key.startsWith(
+      'spellbook.auth.session.presence.v1.'));
+  values.set(
+    'spellbook.auth.session.sign-out-generation.v1',
+    'durable-marker');
+  listeners.get('pagehide')({ persisted: true });
+  const resumed = listeners.get('pageshow')({ persisted: true });
+
+  assert.equal(cleanups, 1);
+  assert.equal(presenceKeys().length, 0);
+  finishCleanup();
+  assert.equal(await resumed, true);
+  assert.equal(presenceKeys().length, 1);
+});
+
+test('cross-tab sign-out recovers from a peer that terminates during publication', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  let now = Date.now();
+  const values = new Map([
+    ['spellbook.auth.session.presence.v1.terminated-tab', String(now)]
+  ]);
+  const timers = [];
+  const window = {
+    addEventListener() {
+    }
+  };
+  const localStorage = {
+    get length() {
+      return values.size;
+    },
+    getItem(key) {
+      return values.has(key) ? values.get(key) : null;
+    },
+    setItem(key, value) {
+      values.set(key, String(value));
+    },
+    removeItem(key) {
+      values.delete(key);
+    },
+    key(index) {
+      return [...values.keys()][index] ?? null;
+    }
+  };
+  const context = vm.createContext({
+    window,
+    document: { cookie: '' },
+    localStorage,
+    console,
+    Date: { now: () => now },
+    Math,
+    setTimeout(callback) {
+      timers.push(callback);
+      return timers.length;
+    },
+    clearTimeout(timer) {
+      timers[timer - 1] = null;
+    }
+  });
+  vm.runInContext(script, context);
+  window.spellbookAuthSession.subscribe({
+    invokeMethodAsync: async () => {}
+  });
+
+  const publication = window.spellbookAuthSession.publishSignOut();
+  assert.ok(timers.length > 0);
+  now += 2001;
+  timers.at(-1)?.();
+  await publication;
+  assert.equal(
+    values.has('spellbook.auth.session.presence.v1.terminated-tab'),
+    false);
+});
+
+test('cross-tab sign-out acknowledgements reuse one bounded storage key', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  const values = new Map([
+    ['spellbook.auth.session.sign-out-generation.v1', 'marker-a'],
+    ['spellbook.auth.session.provider-logout-pending.v1', 'marker-a'],
+    ['spellbook.auth.session.cleanup-ack.v1.legacy-one', 'old-one'],
+    ['spellbook.auth.session.cleanup-ack.v1.legacy-two', 'old-two']
+  ]);
+  const acknowledgedKeys = () => [...values.keys()]
+    .filter(key => key.startsWith(
+      'spellbook.auth.session.cleanup-ack.v1.'));
+
+  async function subscribeReturningTab() {
+    const window = { addEventListener() {} };
+    const localStorage = {
+      get length() {
+        return values.size;
+      },
+      getItem: key => values.get(key) ?? null,
+      setItem: (key, value) => values.set(key, String(value)),
+      removeItem: key => values.delete(key),
+      key: index => [...values.keys()][index] ?? null
+    };
+    vm.runInContext(script, vm.createContext({
+      window, localStorage, console, Date, Math
+    }));
+    window.spellbookAuthSession.subscribe({
+      invokeMethodAsync: async () => {}
+    });
+    await new Promise(resolve => setImmediate(resolve));
+  }
+
+  await subscribeReturningTab();
+  values.set('spellbook.auth.session.sign-out-generation.v1', 'marker-b');
+  values.set('spellbook.auth.session.provider-logout-pending.v1', 'marker-b');
+  await subscribeReturningTab();
+
+  assert.equal(acknowledgedKeys().length, 1);
+  const acknowledgement = JSON.parse(
+    values.get(acknowledgedKeys()[0]));
+  assert.equal(acknowledgement.marker, 'marker-b');
+  assert.equal(acknowledgement.succeeded, true);
 });
 
 test('cross-tab sign-out rejects overlapping publication', async () => {

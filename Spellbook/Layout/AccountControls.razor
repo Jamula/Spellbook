@@ -83,7 +83,8 @@
         if (Boundary.IsSignInConfigured)
             await Boundary.EnsureCrossTabSubscriptionAsync();
 
-        if (!await Boundary.RestorePendingProviderLogoutAsync(
+        if (Boundary.IsSignInConfigured &&
+            !await Boundary.RestorePendingProviderLogoutAsync(
                 new Uri(Navigation.Uri)))
         {
             signInError = "Provider logout completed, but its recovery state could not be cleared. Reload to retry.";

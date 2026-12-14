@@ -9,9 +9,11 @@
   const cookieProbeName = 'spellbook-auth-persistence-probe';
   const presenceKeyPrefix = 'spellbook.auth.session.presence.v1.';
   const cleanupAckKeyPrefix = 'spellbook.auth.session.cleanup-ack.v1.';
-  const cleanupWaitMilliseconds = 1250;
+  const cleanupAckKey = `${cleanupAckKeyPrefix}current`;
   const peerHeartbeatMilliseconds = 500;
   const peerExpiryMilliseconds = 1500;
+  const cleanupWaitMilliseconds =
+    peerExpiryMilliseconds + peerHeartbeatMilliseconds;
   const logoutIntentLockName = 'spellbook.auth.session.provider-logout-lock.v1';
   const tabId = createMarker();
   const signOutHandlers = [];
@@ -23,6 +25,9 @@
   let storageListenerInstalled = false;
   let resumeListenerInstalled = false;
   let pagehideListenerInstalled = false;
+  let presenceSuspended = false;
+  let presenceRevision = 0;
+  let reconciledMarker = '';
 
   function readCookieMarker() {
     if (typeof document === 'undefined') return '';
@@ -244,6 +249,7 @@
   }
 
   function publishPresence(replyRequested) {
+    if (presenceSuspended) return;
     try {
       localStorage.setItem(presenceKeyPrefix + tabId, String(Date.now()));
     } catch {
@@ -254,6 +260,7 @@
       } catch {
       }
     }
+    refreshPeerMembership();
   }
 
   function leavePresence() {
@@ -267,6 +274,12 @@
       } catch {
       }
     }
+  }
+
+  function suspendPresence() {
+    presenceSuspended = true;
+    presenceRevision += 1;
+    leavePresence();
   }
 
   function markPeer(peerId, seenAt = Date.now()) {
@@ -287,6 +300,7 @@
         const peerId = key.slice(presenceKeyPrefix.length);
         const seenAt = Number(localStorage.getItem(key) || '0');
         if (seenAt > 0 &&
+            seenAt <= now &&
             now - seenAt <= peerExpiryMilliseconds) {
           markPeer(peerId, seenAt);
         } else {
@@ -298,7 +312,8 @@
     } catch {
     }
     for (const [peerId, seenAt] of peers) {
-      if (now - seenAt > peerExpiryMilliseconds)
+      if (seenAt > now ||
+          now - seenAt > peerExpiryMilliseconds)
         peers.delete(peerId);
     }
   }
@@ -351,8 +366,21 @@
     }
     try {
       localStorage.setItem(
-        `${cleanupAckKeyPrefix}${createMarker()}`,
+        cleanupAckKey,
         JSON.stringify(acknowledgement));
+    } catch {
+    }
+  }
+
+  function removeLegacyCleanupAcknowledgements() {
+    try {
+      for (let index = 0; index < localStorage.length; index += 1) {
+        const key = localStorage.key(index);
+        if (!key?.startsWith(cleanupAckKeyPrefix) ||
+            key === cleanupAckKey) continue;
+        localStorage.removeItem(key);
+        index -= 1;
+      }
     } catch {
     }
   }
@@ -457,24 +485,40 @@
         throw new Error('No cross-tab sign-out event transport is available.');
 
       const initialMarkers = new Set(readDurableMarkers());
-      const handledMarkers = new Set();
-      const handleSignOut = (marker, replay = false) => {
+      if (!hasLogoutIntent())
+        reconciledMarker = selectMarker(initialMarkers);
+      const handledMarkers = new Map();
+      const handleSignOut = (marker, replay = false, force = false) => {
+        const existing = handledMarkers.get(marker);
+        if (existing)
+          return existing;
         if (!marker ||
-            handledMarkers.has(marker) ||
-            (initialMarkers.has(marker) &&
+            (!force &&
+              initialMarkers.has(marker) &&
               (!replay || !hasLogoutIntent())) ||
-            locallyPublishedMarkers.has(marker)) return;
-        handledMarkers.add(marker);
-        Promise.resolve(target.invokeMethodAsync('HandleRemoteSignOutAsync'))
+            locallyPublishedMarkers.has(marker)) return true;
+        const cleanup = Promise.resolve(target.invokeMethodAsync(
+            'HandleRemoteSignOutAsync'))
           .then(
-            () => acknowledgeCleanup(marker, true),
+            () => {
+              reconciledMarker = selectMarker([
+                reconciledMarker,
+                marker
+              ]);
+              acknowledgeCleanup(marker, true);
+              return true;
+            },
             () => {
               handledMarkers.delete(marker);
               acknowledgeCleanup(marker, false);
               console.error('Could not process a cross-tab account sign-out event.');
+              return false;
             });
+        handledMarkers.set(marker, cleanup);
+        return cleanup;
       };
       signOutHandlers.push(handleSignOut);
+      removeLegacyCleanupAcknowledgements();
       if (!storageListenerInstalled) {
         window.addEventListener('storage', event => {
           if (event.key?.startsWith(presenceKeyPrefix)) {
@@ -509,23 +553,38 @@
         storageListenerInstalled = true;
       }
       if (!pagehideListenerInstalled) {
-        window.addEventListener('pagehide', leavePresence);
+        window.addEventListener('pagehide', suspendPresence);
         pagehideListenerInstalled = true;
       }
       if (!resumeListenerInstalled) {
-        const reconcileMarkers = () => {
-          publishPresence(true);
+        const reconcileMarkers = async () => {
+          presenceSuspended = true;
+          const revision = ++presenceRevision;
+          leavePresence();
           const markers = readDurableMarkers();
-          signOutHandlers.forEach(handler => {
-            markers.forEach(marker => handler(marker));
-          });
+          const results = signOutHandlers.flatMap(handler =>
+            markers.map(marker =>
+              handler(marker, false, marker !== reconciledMarker)));
+          const completed = results.every(result => result === true);
+          const reconciled = completed
+            ? results
+            : await Promise.all(results);
+          if (revision !== presenceRevision ||
+              reconciled.some(result => result === false)) {
+            return false;
+          }
+          presenceSuspended = false;
+          publishPresence(true);
+          return true;
         };
         window.addEventListener('pageshow', reconcileMarkers);
         if (typeof document !== 'undefined' &&
             typeof document.addEventListener === 'function') {
           document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible')
-              reconcileMarkers();
+            if (document.visibilityState === 'hidden')
+              suspendPresence();
+            else if (document.visibilityState === 'visible')
+              return reconcileMarkers();
           });
         }
         resumeListenerInstalled = true;

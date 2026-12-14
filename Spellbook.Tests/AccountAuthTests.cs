@@ -344,6 +344,93 @@ public sealed class AccountAuthTests
     }
 
     [TestMethod]
+    public async Task BrowserAccountSessionSignalForwardsMethodsAndRelaysSubscriptionCallback()
+    {
+        var runtime = new RecordingAccountSessionJsRuntime
+        {
+            PublishResult = "published-generation",
+            HasPendingResult = true,
+            ExpectedClearGeneration = "expected-generation",
+            SignOutMarker = "marker-generation",
+            Publication = new ProviderLogoutPublicationState("local-generation", true)
+        };
+        var signal = new BrowserAccountSessionSignal(runtime);
+        var callbackCount = 0;
+        using var cancellation = new CancellationTokenSource();
+
+        await signal.SubscribeAsync(() =>
+        {
+            callbackCount++;
+            return Task.CompletedTask;
+        }, cancellation.Token);
+
+        var subscription = TestChecks.Single(runtime.Invocations);
+        TestChecks.AreEqual("spellbookAuthSession.subscribe", subscription.Identifier);
+        TestChecks.AreEqual(cancellation.Token, subscription.CancellationToken);
+        var reference = TestChecks.Single(subscription.Arguments);
+        Assert.IsNotNull(reference);
+        await InvokeRemoteSignOutAsync(reference);
+        TestChecks.AreEqual(1, callbackCount);
+
+        TestChecks.AreEqual("published-generation", await signal.PublishSignOutAsync());
+        TestChecks.IsTrue(await signal.HasPendingProviderLogoutAsync());
+        TestChecks.IsFalse(await signal.ClearPendingProviderLogoutAsync("stale-generation"));
+        TestChecks.IsTrue(await signal.ClearPendingProviderLogoutAsync("expected-generation"));
+        TestChecks.AreEqual("marker-generation", await signal.GetSignOutMarkerAsync());
+        TestChecks.AreEqual(runtime.Publication, await signal.GetLocalProviderLogoutPublicationAsync());
+
+        var identifiers = runtime.Invocations.Select(call => call.Identifier).ToArray();
+        CollectionAssert.AreEqual(
+            new[]
+            {
+                "spellbookAuthSession.subscribe",
+                "spellbookAuthSession.publishSignOut",
+                "spellbookAuthSession.hasPendingProviderLogout",
+                "spellbookAuthSession.clearPendingProviderLogout",
+                "spellbookAuthSession.clearPendingProviderLogout",
+                "spellbookAuthSession.getSignOutGeneration",
+                "spellbookAuthSession.getLocalProviderLogoutPublication"
+            },
+            identifiers);
+        var clearInvocations = runtime.Invocations.Where(
+            call => call.Identifier == "spellbookAuthSession.clearPendingProviderLogout");
+        CollectionAssert.AreEqual(
+            new[] { "stale-generation", "expected-generation" },
+            clearInvocations
+                .Select(call => TestChecks.Single(call.Arguments))
+                .ToArray());
+    }
+
+    [TestMethod]
+    public async Task BrowserAccountSessionSignalDisposesFailedAndCancelledSubscriptions()
+    {
+        var failureRuntime = new RecordingAccountSessionJsRuntime
+        {
+            SubscribeException = new JSException("subscription failed")
+        };
+        var failedSignal = new BrowserAccountSessionSignal(failureRuntime);
+
+        await TestChecks.ThrowsAsync<JSException>(
+            () => failedSignal.SubscribeAsync(() => Task.CompletedTask));
+        AssertSubscriptionReferenceDisposed(
+            TestChecks.Single(
+                TestChecks.Single(failureRuntime.Invocations).Arguments));
+
+        var cancellationRuntime = new RecordingAccountSessionJsRuntime();
+        var cancelledSignal = new BrowserAccountSessionSignal(cancellationRuntime);
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        await TestChecks.ThrowsAsync<OperationCanceledException>(
+            () => cancelledSignal.SubscribeAsync(
+                () => Task.CompletedTask,
+                cancellation.Token));
+        AssertSubscriptionReferenceDisposed(
+            TestChecks.Single(
+                TestChecks.Single(cancellationRuntime.Invocations).Arguments));
+    }
+
+    [TestMethod]
     public async Task SessionBoundarySupportsTwoIndependentUsersIsolationExpiryAndGuestFallback()
     {
         var clock = new FakeTimeProvider(BaseTime);
@@ -486,6 +573,17 @@ public sealed class AccountAuthTests
         TestChecks.IsTrue(guestPanel.Find("button").HasAttribute("disabled"));
         TestChecks.Contains("guest mode", guestPanel.Markup);
         TestChecks.Contains("Sign in (unavailable)", guestPanel.Markup);
+
+        var productionSignalRuntime = new RecordingAccountSessionJsRuntime
+        {
+            HasPendingResult = true
+        };
+        var unconfiguredProductionBoundary = new AccountSessionBoundary(
+            sessionSignal: new BrowserAccountSessionSignal(
+                productionSignalRuntime));
+        context.Render<AccountControls>(
+            p => p.Add(x => x.Session, unconfiguredProductionBoundary));
+        TestChecks.Empty(productionSignalRuntime.Invocations);
 
         // Configured guest view starts a PKCE request and supports sign-in -> sign-out -> expired states.
         var clock = new FakeTimeProvider(BaseTime);
@@ -711,6 +809,74 @@ public sealed class AccountAuthTests
             return ValueTask.FromResult(result is null ? default! : (TValue)result);
         }
     }
+
+    private static async Task InvokeRemoteSignOutAsync(object reference)
+    {
+        var value = reference.GetType().GetProperty("Value")!.GetValue(reference)!;
+        var method = value.GetType().GetMethod("HandleRemoteSignOutAsync")!;
+        await (Task)method.Invoke(value, null)!;
+    }
+
+    private static void AssertSubscriptionReferenceDisposed(object? reference)
+    {
+        Assert.IsNotNull(reference);
+        var exception = TestChecks.Throws<System.Reflection.TargetInvocationException>(
+            () => reference.GetType().GetProperty("Value")!.GetValue(reference));
+        TestChecks.IsType<ObjectDisposedException>(exception.InnerException);
+    }
+
+    private sealed class RecordingAccountSessionJsRuntime : IJSRuntime
+    {
+        public List<JsInvocation> Invocations { get; } = [];
+        public Exception? SubscribeException { get; set; }
+        public string PublishResult { get; set; } = string.Empty;
+        public bool HasPendingResult { get; set; }
+        public string? ExpectedClearGeneration { get; set; }
+        public string SignOutMarker { get; set; } = string.Empty;
+        public ProviderLogoutPublicationState? Publication { get; set; }
+
+        public ValueTask<TValue> InvokeAsync<TValue>(
+            string identifier,
+            object?[]? args) =>
+            InvokeAsync<TValue>(
+                identifier,
+                CancellationToken.None,
+                args);
+
+        public ValueTask<TValue> InvokeAsync<TValue>(
+            string identifier,
+            CancellationToken cancellationToken,
+            object?[]? args)
+        {
+            Invocations.Add(new JsInvocation(
+                identifier,
+                cancellationToken,
+                args ?? []));
+            cancellationToken.ThrowIfCancellationRequested();
+            if (identifier == "spellbookAuthSession.subscribe" &&
+                SubscribeException is not null)
+            {
+                throw SubscribeException;
+            }
+
+            object? result = identifier switch
+            {
+                "spellbookAuthSession.publishSignOut" => PublishResult,
+                "spellbookAuthSession.hasPendingProviderLogout" => HasPendingResult,
+                "spellbookAuthSession.clearPendingProviderLogout" =>
+                    args?.FirstOrDefault()?.ToString() == ExpectedClearGeneration,
+                "spellbookAuthSession.getSignOutGeneration" => SignOutMarker,
+                "spellbookAuthSession.getLocalProviderLogoutPublication" => Publication,
+                _ => null
+            };
+            return ValueTask.FromResult(result is null ? default! : (TValue)result);
+        }
+    }
+
+    private sealed record JsInvocation(
+        string Identifier,
+        CancellationToken CancellationToken,
+        object?[] Arguments);
 
     private sealed class FakeSettingsStorage : IJSRuntime
     {
