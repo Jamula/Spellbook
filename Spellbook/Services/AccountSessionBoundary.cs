@@ -1752,12 +1752,23 @@ public sealed class AccountSessionBoundary
         {
             await work;
         }
-        catch (Exception ex) when (
-            ex is OperationCanceledException or
-            JSException or
-            InvalidOperationException or
-            HttpRequestException or
-            IOException)
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (JSException)
+        {
+            return;
+        }
+        catch (InvalidOperationException)
+        {
+            return;
+        }
+        catch (HttpRequestException)
+        {
+            return;
+        }
+        catch (IOException)
         {
             return;
         }
