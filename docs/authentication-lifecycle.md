@@ -86,7 +86,7 @@ Evaluated on 2026-12-05 against official provider documentation for compatibilit
 3. **Session Expiry & iPhone Safari Recovery:** When a session expires (or Safari ITP clears third-party state), private cached state is cleared immediately, private API calls fail closed with HTTP 401, local guest decks remain usable, and Settings prompts clean re-authentication.
 4. **Sign-Out & Account Switching:** Clears active session, pending PKCE state, and private cached state so User B never sees User A's cached data; local guest decks are preserved.
 5. **Data Export:** Users can export lossless JSON backups at any time in Settings (using sanitized handle while signed in, `local` as guest).
-6. **Cloud Deck Data Deletion (paired with #30):** Explicit user confirmation deletes the owner's server-side deck data and retires retry/recovery state while preserving guest decks. This is not Auth0 identity/profile deletion or token revocation, and it does not automatically sign the user out. Provider-account deletion requires a separately specified lifecycle flow.
+6. **Cloud Deck Data Deletion (paired with #30):** Explicit user confirmation deletes the owner's server-side deck data, retires server retry payloads and clears the private in-memory cache while preserving guest decks. Local recovery drafts are retired only if browser-storage cleanup succeeds; cleanup failure can leave drafts available and puts the sync service in `ErrorPreservingLocal` with an explicit error even after server deletion succeeds. This is not Auth0 identity/profile deletion or token revocation, and it does not automatically sign the user out. Provider-account deletion requires a separately specified lifecycle flow.
 
 ---
 
