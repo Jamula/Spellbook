@@ -21,12 +21,13 @@
   const peerExpiryMilliseconds = 1500;
   const cleanupWaitMilliseconds =
     peerExpiryMilliseconds + peerHeartbeatMilliseconds;
+  const peerSuspensionExpiryMilliseconds = peerExpiryMilliseconds;
   const logoutIntentLockName = 'spellbook.auth.session.provider-logout-lock.v1';
   const tabId = createMarker();
   const signOutHandlers = [];
   const locallyPublishedMarkers = new Set();
   const peers = new Map();
-  const suspendedPeers = new Set();
+  const suspendedPeers = new Map();
   let channel = null;
   let pendingCleanup = null;
   let heartbeatTimer = null;
@@ -348,31 +349,43 @@
   }
 
   function persistPeerSuspension(peerId) {
+    const suspendedAt = String(Date.now());
     let storageStored = false;
     try {
-      localStorage.setItem(suspendedKeyPrefix + peerId, '1');
+      localStorage.setItem(
+        suspendedKeyPrefix + peerId,
+        suspendedAt);
       storageStored =
-        localStorage.getItem(suspendedKeyPrefix + peerId) === '1';
+        localStorage.getItem(suspendedKeyPrefix + peerId) === suspendedAt;
     } catch {
     }
     if (typeof document !== 'undefined') try {
       const secure = typeof location !== 'undefined' &&
         location.protocol === 'https:' ? '; Secure' : '';
       document.cookie =
-        `${suspendedCookiePrefix}${peerId}=1; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
+        `${suspendedCookiePrefix}${peerId}=${suspendedAt}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
     } catch {
     }
     return storageStored || readCookie(
-      `${suspendedCookiePrefix}${peerId}`) === '1';
+      `${suspendedCookiePrefix}${peerId}`) === suspendedAt;
   }
 
-  function markPeerSuspended(peerId) {
+  function isPeerSuspensionCurrent(suspendedAt, now = Date.now()) {
+    return Number.isFinite(suspendedAt) &&
+      suspendedAt > 0 &&
+      suspendedAt <= now &&
+      now - suspendedAt <= peerSuspensionExpiryMilliseconds;
+  }
+
+  function markPeerSuspended(peerId, suspendedAt = Date.now()) {
     if (!peerId || peerId === tabId) return;
-    suspendedPeers.add(peerId);
-    if (pendingCleanup) {
-      pendingCleanup.peers.add(peerId);
-      publishSignOutMarker(pendingCleanup.marker);
+    const timestamp = Number(suspendedAt);
+    if (!isPeerSuspensionCurrent(timestamp)) {
+      confirmPeerSuspendedCleanup(peerId);
+      return;
     }
+    peers.delete(peerId);
+    suspendedPeers.set(peerId, timestamp);
   }
 
   function confirmPeerSuspendedCleanup(peerId) {
@@ -420,6 +433,7 @@
 
   function refreshPeerMembership() {
     const now = Date.now();
+    const suspensions = new Map();
     try {
       for (let index = 0; index < localStorage.length; index += 1) {
         const key = localStorage.key(index);
@@ -436,7 +450,12 @@
             index -= 1;
           }
         } else if (key?.startsWith(suspendedKeyPrefix)) {
-          markPeerSuspended(key.slice(suspendedKeyPrefix.length));
+          const peerId = key.slice(suspendedKeyPrefix.length);
+          const suspendedAt =
+            Number(localStorage.getItem(key) || '0');
+          suspensions.set(
+            peerId,
+            Math.max(suspensions.get(peerId) || 0, suspendedAt));
         }
       }
     } catch {
@@ -449,9 +468,24 @@
         const peerId = value
           .slice(suspendedCookiePrefix.length)
           .split('=', 1)[0];
-        markPeerSuspended(peerId);
+        const suspendedAt = Number(
+          value.slice(suspendedCookiePrefix.length + peerId.length + 1) ||
+          '0');
+        suspensions.set(
+          peerId,
+          Math.max(suspensions.get(peerId) || 0, suspendedAt));
       }
     } catch {
+    }
+    for (const [peerId, suspendedAt] of suspendedPeers) {
+      if (!suspensions.has(peerId))
+        suspensions.set(peerId, suspendedAt);
+    }
+    for (const [peerId, suspendedAt] of suspensions) {
+      if (isPeerSuspensionCurrent(suspendedAt, now))
+        markPeerSuspended(peerId, suspendedAt);
+      else
+        confirmPeerSuspendedCleanup(peerId);
     }
     for (const [peerId, seenAt] of peers) {
       if (seenAt > now ||
@@ -534,10 +568,7 @@
 
   function beginCleanupWait(marker) {
     refreshPeerMembership();
-    const expectedPeers = new Set([
-      ...peers.keys(),
-      ...suspendedPeers
-    ]);
+    const expectedPeers = new Set(peers.keys());
     let resolvePromise;
     let rejectPromise;
     let timeout;
@@ -575,7 +606,7 @@
       if (pendingCleanup !== cleanup) return;
       refreshPeerMembership();
       for (const peerId of cleanup.peers) {
-        if (!peers.has(peerId) && !suspendedPeers.has(peerId))
+        if (!peers.has(peerId))
           cleanup.peers.delete(peerId);
       }
       cleanup.discoveryComplete = true;
@@ -631,7 +662,7 @@
             }
             if (event.data?.type === 'suspend') {
               peers.delete(String(event.data.tabId || ''));
-              markPeerSuspended(String(event.data.tabId || ''));
+              markPeerSuspended(String(event.data.tabId || ''), Date.now());
               return;
             }
             if (event.data?.type === 'sign-out-ack') {
@@ -693,7 +724,7 @@
               peers.delete(peerId);
               suspendedPeers.delete(peerId);
             } else {
-              markPeerSuspended(peerId);
+              markPeerSuspended(peerId, Number(event.newValue));
             }
             return;
           }

@@ -1194,6 +1194,77 @@ test('cross-tab sign-out removes BFCache pages from live peers and restores them
     false);
 });
 
+test('cross-tab sign-out recovers an abandoned suspension marker from a discarded token-free document', async () => {
+  const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
+  let now = Date.now();
+  const values = new Map([
+    [
+      'spellbook.auth.session.suspended.v1.discarded-tab',
+      String(now - 5000)
+    ]
+  ]);
+  const cookieJar = new Map([
+    [
+      'spellbook-auth-session-suspended-v1-discarded-tab',
+      String(now - 5000)
+    ]
+  ]);
+  const window = {
+    addEventListener() {
+    }
+  };
+  const document = {};
+  Object.defineProperty(document, 'cookie', {
+    get() {
+      return [...cookieJar]
+        .map(([name, value]) => `${name}=${value}`)
+        .join('; ');
+    },
+    set(value) {
+      const [pair] = value.split(';', 1);
+      const [name, next] = pair.split('=');
+      if (value.toLowerCase().includes('max-age=0'))
+        cookieJar.delete(name);
+      else
+        cookieJar.set(name, next);
+    }
+  });
+  const localStorage = {
+    get length() {
+      return values.size;
+    },
+    key(index) {
+      return [...values.keys()][index] ?? null;
+    },
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: key => values.delete(key)
+  };
+  vm.runInContext(script, vm.createContext({
+    window,
+    document,
+    localStorage,
+    console,
+    Date: { now: () => now },
+    Math,
+    setTimeout,
+    clearTimeout
+  }));
+  window.spellbookAuthSession.subscribe({
+    invokeMethodAsync: async () => {}
+  });
+
+  await window.spellbookAuthSession.publishSignOut();
+  assert.equal(
+    [...values.keys()].some(key =>
+      key.startsWith('spellbook.auth.session.suspended.v1.')),
+    false);
+  assert.equal(
+    [...cookieJar.keys()].some(key =>
+      key.startsWith('spellbook-auth-session-suspended-v1-')),
+    false);
+});
+
 test('cross-tab sign-out retires permanently unloaded suspended peers', async () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const values = new Map();
@@ -1298,7 +1369,7 @@ test('cross-tab sign-out retires permanently unloaded suspended peers', async ()
   await publication;
 });
 
-test('cross-tab sign-out waits for suspended token-owning tabs to acknowledge cleanup', async () => {
+test('cross-tab sign-out excludes suspended documents and reconciles them after resume', async () => {
   const script = readFileSync(new URL('../Spellbook/wwwroot/js/auth-session.js', import.meta.url), 'utf8');
   const values = new Map();
   const tabs = [];
@@ -1386,9 +1457,7 @@ test('cross-tab sign-out waits for suspended token-owning tabs to acknowledge cl
   const firstPublication = publisher.api.publishSignOut();
   await new Promise(resolve => setImmediate(resolve));
   publisher.timers.at(-1)?.();
-  await assert.rejects(
-    firstPublication,
-    /did not acknowledge sign-out cleanup/i);
+  await firstPublication;
   assert.equal(suspendedCleanups, 0);
 
   suspended.suspended = false;
