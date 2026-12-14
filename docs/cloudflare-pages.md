@@ -1,6 +1,6 @@
 # Deploy Spellbook to Cloudflare Pages (free-first)
 
-Spellbook is a **static .NET 10 Blazor WebAssembly** app. No server process or database is needed for its current features. After a successful HTTPS load, its service worker caches the versioned Blazor app shell so a previously visited installation can reload offline; deck edits remain in browser `localStorage`. Network-backed card lookup and account features still require connectivity. Hosting must remain on a free tier, with paid features disabled unless the owner explicitly approves them.
+Spellbook is a **static .NET 10 Blazor WebAssembly** app. No server process or database is needed for core guest deck editing. Optional feedback and account features use Pages Functions; private account storage additionally requires owner-configured D1. After a successful HTTPS load, its service worker caches the versioned Blazor app shell so a previously visited installation can reload offline; deck edits remain in browser `localStorage`. Network-backed card lookup and account features still require connectivity. Hosting must remain on a free tier, with paid features disabled unless the owner explicitly approves them.
 
 ## Build locally or in GitHub Actions
 
@@ -24,7 +24,7 @@ bash /tmp/dotnet-install.sh --version "$sdk_version" --install-dir /tmp/dotnet &
 /tmp/dotnet/dotnet publish Spellbook/Spellbook.csproj -c Release --no-restore -o publish
 ```
 
-Output directory remains `publish/wwwroot`. The production branch and preview settings were not changed. Do not substitute a floating SDK channel; update SDK and generated lockfiles together. Preview verification is tracked in #101. Do not create another project.
+Output directory remains `publish/wwwroot`. This records the build configuration used to resolve #101, not proof of the current production settings. Preserve previews and follow the owner-reviewed production transition in [releases.md](releases.md). Do not substitute a floating SDK channel; update SDK and generated lockfiles together. Do not create another project.
 
 ## Create a free Pages project (new installations only)
 
@@ -45,14 +45,14 @@ The existing project uses Git integration for previews. The owner-reviewed
 activation plan in [releases.md](releases.md) supersedes automatic main-to-production
 deployment; do not add another production job or retain a competing Git path.
 
-When the Pages project exists and the user chooses to automate releases, create a narrowly scoped Cloudflare API token and save it as a GitHub Actions secret named `CLOUDFLARE_API_TOKEN`. Set `CLOUDFLARE_ACCOUNT_ID` as a repository variable. Have the workflow publish and upload `publish/wwwroot` using Wrangler; do not put secrets in a Blazor client app or repository.
+The existing candidate and promotion workflows already implement this route. With explicit owner authorization, configure `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in the protected GitHub **production environment** as described in [releases.md](releases.md). Promote only the immutable, verified release ZIP containing both `site/` and its matching `functions/`; do not rebuild or upload repository HEAD as production. Verify the public release manifest and complete the observed rollback drill under #31. Never put secrets in a Blazor client app, repository or issue.
 
 ## Verify on an iPhone
 
 1. Open the HTTPS `*.pages.dev` URL in Safari.
 2. Create a deck, add and adjust a card, reload the page and confirm it persists.
 3. Export JSON to Files and import it again.
-4. Confirm the file picker can select a photo and video (the starter **does not recognize cards**).
+4. Select synthetic photos/video for local card recognition and editable review; verify names explicitly and confirm cancellation/recovery. The scanner does not upload media.
 5. Add the web app to the Home Screen and test launching it.
 6. Disconnect the network, relaunch the installed app, add or edit a disposable deck, reload, and confirm the local changes survive.
 7. Check that no external images/videos or deck data are uploaded during ordinary editing.
