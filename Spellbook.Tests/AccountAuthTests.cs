@@ -382,6 +382,24 @@ public sealed class AccountAuthTests
         TestChecks.IsTrue(await signal.HasPendingSignOutCleanupAsync());
         TestChecks.IsTrue(await signal.ClearPendingSignOutCleanupAsync());
         TestChecks.IsFalse(await signal.HasPendingSignOutCleanupAsync());
+        var recoveryMarker =
+            await signal.EnsureProviderLogoutRecoveryMarkerAsync();
+        Assert.IsNotNull(recoveryMarker);
+        TestChecks.IsTrue(recoveryMarker.Length >= 32);
+        TestChecks.AreEqual(
+            recoveryMarker,
+            await signal.GetProviderLogoutRecoveryMarkerAsync());
+        TestChecks.AreEqual(
+            recoveryMarker,
+            await signal.EnsureProviderLogoutRecoveryMarkerAsync());
+        TestChecks.IsTrue(
+            await signal.ConsumeProviderLogoutRecoveryMarkerAsync(
+                recoveryMarker));
+        TestChecks.IsNull(
+            await signal.GetProviderLogoutRecoveryMarkerAsync());
+        TestChecks.IsFalse(
+            await signal.ConsumeProviderLogoutRecoveryMarkerAsync(
+                recoveryMarker));
 
         var identifiers = runtime.Invocations.Select(call => call.Identifier).ToArray();
         CollectionAssert.AreEqual(
@@ -398,6 +416,16 @@ public sealed class AccountAuthTests
                 "sessionStorage.getItem",
                 "sessionStorage.getItem",
                 "sessionStorage.removeItem",
+                "sessionStorage.getItem",
+                "sessionStorage.getItem",
+                "sessionStorage.getItem",
+                "sessionStorage.setItem",
+                "sessionStorage.getItem",
+                "sessionStorage.getItem",
+                "sessionStorage.getItem",
+                "sessionStorage.getItem",
+                "sessionStorage.removeItem",
+                "sessionStorage.getItem",
                 "sessionStorage.getItem",
                 "sessionStorage.getItem"
             },
@@ -845,6 +873,7 @@ public sealed class AccountAuthTests
         public string SignOutMarker { get; set; } = string.Empty;
         public ProviderLogoutPublicationState? Publication { get; set; }
         public bool PendingCleanup { get; set; }
+        public string? ProviderLogoutRecoveryMarker { get; set; }
 
         public ValueTask<TValue> InvokeAsync<TValue>(
             string identifier,
@@ -878,13 +907,38 @@ public sealed class AccountAuthTests
                     args?.FirstOrDefault()?.ToString() == ExpectedClearGeneration,
                 "spellbookAuthSession.getSignOutGeneration" => SignOutMarker,
                 "spellbookAuthSession.getLocalProviderLogoutPublication" => Publication,
-                "sessionStorage.getItem" => PendingCleanup ? "1" : null,
+                "sessionStorage.getItem" =>
+                    args?.FirstOrDefault()?.ToString() ==
+                        "spellbook.auth.session.provider-logout-recovery.v1"
+                        ? ProviderLogoutRecoveryMarker
+                        : PendingCleanup ? "1" : null,
                 _ => null
             };
             if (identifier == "sessionStorage.setItem")
-                PendingCleanup = true;
+            {
+                if (args?.FirstOrDefault()?.ToString() ==
+                    "spellbook.auth.session.provider-logout-recovery.v1")
+                {
+                    ProviderLogoutRecoveryMarker =
+                        args.Skip(1).FirstOrDefault()?.ToString();
+                }
+                else
+                {
+                    PendingCleanup = true;
+                }
+            }
             else if (identifier == "sessionStorage.removeItem")
-                PendingCleanup = false;
+            {
+                if (args?.FirstOrDefault()?.ToString() ==
+                    "spellbook.auth.session.provider-logout-recovery.v1")
+                {
+                    ProviderLogoutRecoveryMarker = null;
+                }
+                else
+                {
+                    PendingCleanup = false;
+                }
+            }
             return ValueTask.FromResult(result is null ? default! : (TValue)result);
         }
     }

@@ -370,6 +370,7 @@ public sealed class AccountSessionCleanupTests
 
     private sealed class RecordingSessionSignal : IAccountSessionSignal
     {
+        private string? recoveryMarker;
         public int PublishCount { get; private set; }
         public Task SubscribeAsync(
             Func<Task> onRemoteSignOut,
@@ -381,6 +382,13 @@ public sealed class AccountSessionCleanupTests
         {
             PublishCount++;
             return ValueTask.FromResult("published-marker");
+        }
+
+        public ValueTask<string?> EnsureProviderLogoutRecoveryMarkerAsync(
+            CancellationToken cancellationToken = default)
+        {
+            recoveryMarker ??= "recording-provider-logout-recovery";
+            return ValueTask.FromResult<string?>(recoveryMarker);
         }
     }
 }

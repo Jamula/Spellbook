@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Microsoft.JSInterop;
 
 namespace Spellbook.Services;
@@ -27,6 +28,16 @@ public interface IAccountSessionSignal
     ValueTask<bool> ClearPendingSignOutCleanupAsync(
         CancellationToken cancellationToken = default) =>
         ValueTask.FromResult(true);
+    ValueTask<string?> GetProviderLogoutRecoveryMarkerAsync(
+        CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult<string?>(null);
+    ValueTask<string?> EnsureProviderLogoutRecoveryMarkerAsync(
+        CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult<string?>(null);
+    ValueTask<bool> ConsumeProviderLogoutRecoveryMarkerAsync(
+        string expectedMarker,
+        CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult(true);
 }
 
 public sealed record ProviderLogoutPublicationState(
@@ -37,6 +48,8 @@ public sealed class BrowserAccountSessionSignal(IJSRuntime js) : IAccountSession
 {
     private const string PendingSignOutCleanupKey =
         "spellbook.auth.session.pending-revocation-cleanup.v1";
+    private const string ProviderLogoutRecoveryMarkerKey =
+        "spellbook.auth.session.provider-logout-recovery.v1";
     private readonly List<DotNetObjectReference<SignalRelay>> relays = [];
 
     public async Task SubscribeAsync(
@@ -124,6 +137,49 @@ public sealed class BrowserAccountSessionSignal(IJSRuntime js) : IAccountSession
             cancellationToken,
             PendingSignOutCleanupKey);
         return !await HasPendingSignOutCleanupAsync(cancellationToken);
+    }
+
+    public ValueTask<string?> GetProviderLogoutRecoveryMarkerAsync(
+        CancellationToken cancellationToken = default) =>
+        js.InvokeAsync<string?>(
+            "sessionStorage.getItem",
+            cancellationToken,
+            ProviderLogoutRecoveryMarkerKey);
+
+    public async ValueTask<string?> EnsureProviderLogoutRecoveryMarkerAsync(
+        CancellationToken cancellationToken = default)
+    {
+        var existing = await GetProviderLogoutRecoveryMarkerAsync(cancellationToken);
+        if (!string.IsNullOrWhiteSpace(existing))
+            return existing;
+
+        var marker = Convert.ToHexString(
+            RandomNumberGenerator.GetBytes(32));
+        await js.InvokeVoidAsync(
+            "sessionStorage.setItem",
+            cancellationToken,
+            ProviderLogoutRecoveryMarkerKey,
+            marker);
+        var persisted = await GetProviderLogoutRecoveryMarkerAsync(cancellationToken);
+        return string.Equals(persisted, marker, StringComparison.Ordinal)
+            ? marker
+            : null;
+    }
+
+    public async ValueTask<bool> ConsumeProviderLogoutRecoveryMarkerAsync(
+        string expectedMarker,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedMarker);
+        var persisted = await GetProviderLogoutRecoveryMarkerAsync(cancellationToken);
+        if (!string.Equals(persisted, expectedMarker, StringComparison.Ordinal))
+            return false;
+
+        await js.InvokeVoidAsync(
+            "sessionStorage.removeItem",
+            cancellationToken,
+            ProviderLogoutRecoveryMarkerKey);
+        return await GetProviderLogoutRecoveryMarkerAsync(cancellationToken) is null;
     }
 
     private sealed class SignalRelay(Func<Task> onRemoteSignOut)
