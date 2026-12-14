@@ -5,9 +5,9 @@ import vm from 'node:vm';
 
 const source = await readFile(new URL('../Spellbook/wwwroot/js/storage.js', import.meta.url), 'utf8');
 
-function client(localStorage) {
+function client(localStorage, navigator) {
   const window = {};
-  vm.runInNewContext(source, { window, localStorage });
+  vm.runInNewContext(source, { window, localStorage, navigator });
   return window.spellbookStorage;
 }
 
@@ -51,4 +51,47 @@ test('invalid prefixes and unavailable localStorage fail closed', () => {
   });
   assert.throws(() => blocked.keys('recovery:'), /storage denied/);
   assert.throws(() => blocked.remove('recovery:alice:1'), /storage denied/);
+});
+
+test('deck compare exchange serializes competing tabs under the same exclusive Web Lock', async () => {
+  const data = storage({ 'spellbook.decks.v1': 'original' });
+  let queue = Promise.resolve();
+  const names = [];
+  const navigator = { locks: { request(name, options, action) {
+    names.push([name, options.mode]);
+    const result = queue.then(action);
+    queue = result.catch(() => {});
+    return result;
+  } } };
+  const a = client(data, navigator);
+  const b = client(data, navigator);
+  assert.deepEqual(await Promise.all([
+    a.compareExchangeDecks('spellbook.decks.v1', 'first', 'original'),
+    b.compareExchangeDecks('spellbook.decks.v1', 'second', 'original')
+  ]), [true, false]);
+  assert.equal(data.getItem('spellbook.decks.v1'), 'first');
+  assert.deepEqual(names, [['spellbook.decks.v1', 'exclusive'], ['spellbook.decks.v1', 'exclusive']]);
+  assert.equal(await b.compareExchangeDecks('spellbook.decks.v1', 'merged', 'first'), true);
+  assert.equal(data.getItem('spellbook.decks.v1'), 'merged');
+});
+
+test('unsupported coordination, storage denial and quota failures do not fall back to unsafe deck writes', async () => {
+  const key = 'spellbook.decks.v1';
+  const data = storage({ [key]: 'keep raw' });
+  for (const navigator of [undefined, {}, { locks: {} }]) {
+    await assert.rejects(client(data, navigator).compareExchangeDecks(key, 'replace', 'keep raw'), /unavailable/);
+    assert.equal(data.getItem(key), 'keep raw');
+  }
+  const navigator = { locks: { request: async (_key, _options, action) => action() } };
+  const api = client(data, navigator);
+  await assert.rejects(api.compareExchangeDecks('wrong key', 'replace', null), /Invalid deck storage key/);
+  assert.throws(() => api.set(key, 'unsafe'), /cross-tab coordination/);
+  for (const failingOperation of ['getItem', 'setItem']) {
+    const failing = { ...data, [failingOperation]() { throw new Error('Storage denied or quota exceeded'); } };
+    await assert.rejects(client(failing, navigator).compareExchangeDecks(key, 'replace', 'keep raw'), /denied or quota/);
+    assert.equal(data.getItem(key), 'keep raw');
+  }
+  data.removeItem(key);
+  assert.equal(await api.compareExchangeDecks(key, 'resurrect', 'keep raw'), false);
+  assert.equal(data.getItem(key), null);
 });

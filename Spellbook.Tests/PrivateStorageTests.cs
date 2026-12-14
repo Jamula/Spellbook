@@ -909,7 +909,12 @@ public sealed class PrivateStorageTests
             LastCall = identifier;
             LastArgs = args ?? [];
             if (identifier == "spellbookStorage.get") return ValueTask.FromResult((TValue)(object?)_stored!);
-            if (identifier == "spellbookStorage.set") _stored = (string)LastArgs[1]!;
+            if (identifier == "spellbookStorage.compareExchangeDecks")
+            {
+                if (_stored != (string?)LastArgs[2]) return ValueTask.FromResult((TValue)(object)false);
+                _stored = (string)LastArgs[1]!;
+                return ValueTask.FromResult((TValue)(object)true);
+            }
             return ValueTask.FromResult(default(TValue)!);
         }
     }
