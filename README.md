@@ -34,12 +34,12 @@ Run the component workflow, persistence, import validation, export, and card-cou
 ```bash
 dotnet test --project Spellbook.Tests/Spellbook.Tests.csproj -c Release --results-directory coverage --coverage --coverage-output-format cobertura --coverage-output coverage.cobertura.xml --coverage-settings coverage.runsettings --report-trx --report-trx-filename tests.trx
 cp coverage/coverage.cobertura.xml coverage.cobertura.xml
-dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj -c Release -- coverage.cobertura.xml
+dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj -c Release -- coverage.cobertura.xml --require-branch
 ```
 
 Use a fresh `coverage` directory for each run. Coverage measures the application assembly, including UI code; test code and generated build files are excluded. Component tests exercise deck/card editing, restoration, import/export and media workflows using a fake browser storage boundary. They do not measure JavaScript or replace browser testing.
 
-GitHub Actions runs the tests, enforces a 97% minimum application line coverage, saves a downloadable Cobertura report, and uploads it directly to GitHub's built-in coverage service. No separate service, secret, or paid API is required. Fork PRs run tests and retain the report without requesting write access to the base repository. The `Test coverage` check should be required in branch rules so merging waits for coverage upload. Coverage on `main` establishes the baseline after merge.
+GitHub Actions runs the tests, enforces at least 97% application line coverage and 90% application branch coverage fail-closed, saves a downloadable Cobertura report, and uploads it directly to GitHub's built-in coverage service. No separate service, secret, or paid API is required. Fork PRs run tests and retain the report without requesting write access to the base repository. The `Test coverage` check is required in the default-branch ruleset alongside the build, mobile browser, release-readiness, policy and CodeQL checks. Coverage on `main` establishes the baseline after merge.
 
 ## Cost & privacy safeguards
 - No Azure resources, paid APIs, or external services are required.
@@ -51,7 +51,7 @@ GitHub Actions runs the tests, enforces a 97% minimum application line coverage,
 
 ## Roadmap and repository
 
-See the [roadmap](https://github.com/Jamula/Spellbook/issues/1) and [open issues](https://github.com/Jamula/Spellbook/issues) for current delivery scope, acceptance gates and dependencies. Authentication and private cross-device persistence remain future work; no account sync is enabled.
+See the [roadmap](https://github.com/Jamula/Spellbook/issues/1) and [open issues](https://github.com/Jamula/Spellbook/issues) for current delivery scope, acceptance gates and dependencies. Authentication and private-storage foundations are implemented, but live account configuration and cross-device acceptance remain gated on [#29](https://github.com/Jamula/Spellbook/issues/29) and [#30](https://github.com/Jamula/Spellbook/issues/30). The private-storage panel supports listing, migration, recovery and export; a usable account-backed deck editor/create/delete flow is still tracked in [#151](https://github.com/Jamula/Spellbook/issues/151). Guest deck editing remains browser-local; no account sync is enabled in the reviewed live configuration.
 
 ## Settings-based JSON backups and cloud-file folders
 
@@ -59,13 +59,14 @@ Open **Settings > Deck backup and restore** to export, share, import, or recover
 
 - **Export filename format:** Every downloaded or shared JSON backup is named `yyyy-MM-dd-<user>-decks-<appversion>-<uniqueid>.json`:
   - `yyyy-MM-dd` is the user's local calendar date at export time.
-  - `<user>` is a sanitized account handle once sign-in ([#29](https://github.com/Jamula/Spellbook/issues/29)) is available. Until sign-in exists—or if an identifier is missing, unusable, or looks like an email address or access token—it falls back to `local`.
+  - `<user>` is a sanitized account handle when sign-in ([#29](https://github.com/Jamula/Spellbook/issues/29)) is configured and active. In guest mode—or if an identifier is missing, unusable, or looks like an email address or access token—it falls back to `local`.
   - `<appversion>` is the compiled app version (with any `+` build metadata stripped), falling back to `unknown` if unavailable.
   - `<uniqueid>` is a 32-character lowercase hexadecimal identifier that prevents otherwise-identical exports on the same day from sharing a suggested filename.
   - Only filesystem-safe ASCII characters (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`) are emitted.
 - **Backward compatibility:** Importing legacy `spellbook-decks.json` and any other valid Spellbook JSON backup continues to work without data loss. The filename is informational metadata, not a trust or validation boundary; every import validates the JSON structure and appends imported decks as new entries without overwriting existing decks.
 - **Native cloud-file providers ($0 cost, user-controlled):** On iPhone Safari and supported devices, **Export JSON backup**, **Share JSON backup** (using the OS Share Sheet when supported, falling back to browser download), and the native **Import JSON backup** file picker can save to or open from user-configured Files locations such as **iCloud Drive**, **OneDrive**, or **Google Drive**. This is strictly user-directed local file access—Spellbook does not embed OAuth credentials, connect to cloud provider APIs, incur cloud costs, or perform automatic sync. Account-backed cloud storage remains gated on [#29](https://github.com/Jamula/Spellbook/issues/29) and [#30](https://github.com/Jamula/Spellbook/issues/30).
 - **Damaged storage recovery:** If saved browser data becomes unreadable, Spellbook refuses to overwrite it silently and directs you to Settings to download the raw saved data and explicitly confirm before restoring a validated JSON backup.
+- **Local save safety:** Autosave validates the same deck/card rules as JSON restore before writing: up to 500 decks, 1,000 distinct entries per deck, 200 characters per card name, quantities of 1-250, and 10,000,000 UTF-8 bytes per collection. Invalid edits leave the last saved collection intact; manual Add keeps your input for correction or retry and rejects combined quantities above 250 rather than truncating them. Guest decks do not have the smaller cloud per-deck size cap. Browser storage does not sync across devices.
 
 ## Deck-list text and CSV interchange
 

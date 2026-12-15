@@ -44,6 +44,19 @@ public static class DeckValidation
     {
         if (deck is null)
             return "Deck is required.";
+        var error = ValidateLocalDeck(deck);
+        if (error is not null)
+            return error;
+
+        var byteCount = GetPersistedPayloadByteCount(deck);
+        if (byteCount > PrivateStorageLimits.MaxDeckPayloadBytes)
+            return $"Deck payload exceeds the {PrivateStorageLimits.MaxDeckPayloadBytes} byte limit.";
+
+        return null;
+    }
+
+    public static string? ValidateLocalDeck(Deck deck)
+    {
         if (string.IsNullOrWhiteSpace(deck.Name) || deck.Name.Length > 160)
             return "Each deck needs a name of at most 160 characters.";
         if (string.IsNullOrWhiteSpace(deck.Format) || deck.Format.Length > 80)
@@ -74,10 +87,6 @@ public static class DeckValidation
             if (!seen.Add(card.Section.Trim() + "\u001f" + card.Name.Trim()))
                 return "Duplicate card entries were found in a deck.";
         }
-
-        var byteCount = GetPersistedPayloadByteCount(deck);
-        if (byteCount > PrivateStorageLimits.MaxDeckPayloadBytes)
-            return $"Deck payload exceeds the {PrivateStorageLimits.MaxDeckPayloadBytes} byte limit.";
 
         return null;
     }
