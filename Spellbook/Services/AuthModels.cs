@@ -105,6 +105,9 @@ public sealed record OidcClientConfiguration
     public string Scope { get; }
     public string? Audience { get; }
 
+    public bool UsesRefreshTokens =>
+        Scope.Split(' ', StringSplitOptions.RemoveEmptyEntries).Contains("offline_access", StringComparer.Ordinal);
+
     private OidcClientConfiguration(
         string authority,
         Uri authorizationEndpoint,
@@ -240,7 +243,8 @@ public sealed record PkceAuthRequest(
     string CodeChallenge,
     string ReturnUrl,
     DateTimeOffset CreatedAtUtc,
-    DateTimeOffset ExpiresAtUtc)
+    DateTimeOffset ExpiresAtUtc,
+    string? SignOutMarker = null)
 {
     public override string ToString() =>
         $"PkceAuthRequest(ReturnUrl={ReturnUrl}, ExpiresAtUtc={ExpiresAtUtc:O}, Secrets=[REDACTED])";

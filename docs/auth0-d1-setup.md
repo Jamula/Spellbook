@@ -36,11 +36,13 @@ All private routes enforce:
    - **Allowed Web Origins:** `https://spellbook-ag4.pages.dev`
    - Do **not** use wildcard URLs (`*`).
    - Under **Refresh Token Rotation**, enable **Rotation** and **Reuse Detection** (required for iPhone Safari ITP resilience; never store tokens in `localStorage`).
+   - Disable **Refresh Token Revocation Deletes Grant**. Spellbook revokes only a submitted refresh token; grant-wide revocation could invalidate a newer replacement sign-in that belongs to the same authorization grant. Leave auth disabled until this per-token revocation behavior is confirmed in the tenant.
    - Confirm **Grant Types** includes `Authorization Code` (and `Refresh Token` if using rotation); disable `Implicit` and `Password`.
 3. Create an **API** under **Applications -> APIs**:
    - **Name:** `Spellbook Private Decks API`
    - **Identifier (Audience):** `https://spellbook-ag4.pages.dev/api`
    - **Signing Algorithm:** `RS256`
+   - Enable **Allow Offline Access** so the public SPA can request the `offline_access` scope and receive rotating refresh tokens.
 4. Verify your tenant's public JWKS document is reachable at:
    `https://<your-tenant-domain>/.well-known/jwks.json`
 
@@ -111,5 +113,6 @@ In **Cloudflare Dashboard -> Workers & Pages -> `spellbook` -> Settings**:
    - Open `https://spellbook-ag4.pages.dev` without signing in and confirm deck creation, editing, card search, and JSON export/import remain completely local and functional.
 4. **End-to-end acceptance before closing #29 and #30:**
    - Verify two independent Auth0 test accounts on desktop and physical iPhone Safari (including standalone Home Screen PWA mode): sign-in, deck CRUD, cross-user `404` isolation, `If-Match` `409` conflict handling, export, confirmed account deletion, sign-out, and session expiry recovery.
+   - Verify **Refresh Token Revocation Deletes Grant** remains disabled, then overlap two sign-in attempts for the same test account; when the older exchange is superseded, confirm the newer session can still refresh while the older returned refresh token is either not revoked locally or cannot delete the newer grant.
 5. **Instant $0 rollback:**
    - Removing `AUTH0_DOMAIN` (or `DECKS_DB`) immediately returns `/api/auth/config` to `{ "enabled": false, ... }` (or `storageEnabled: false`) and private routes to fail-closed `503` without affecting local guest `localStorage` decks.

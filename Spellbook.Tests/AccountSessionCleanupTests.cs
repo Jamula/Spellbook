@@ -99,7 +99,12 @@ public sealed class AccountSessionCleanupTests
     {
         var clock = new FixedTimeProvider(BaseTime);
         var store = new FaultyTransactionStore();
-        var boundary = new AccountSessionBoundary(CreateTestConfig(), clock, transactionStore: store);
+        var signal = new RecordingSessionSignal();
+        var boundary = new AccountSessionBoundary(
+            CreateTestConfig(),
+            clock,
+            transactionStore: store,
+            sessionSignal: signal);
         var alice = AccountIdentity.Create("https://auth.example.test/tenant", "sub-alice", "Alice");
         boundary.CompleteSignIn(alice, BaseTime.AddMinutes(15));
 
@@ -115,6 +120,7 @@ public sealed class AccountSessionCleanupTests
         TestChecks.AreEqual(AccountSessionStatus.Guest, boundary.GetSession().Status);
         TestChecks.AreEqual(1, notifications);
         TestChecks.Throws<UnauthorizedAccessException>(() => boundary.RequireAuthorizedOwner());
+        TestChecks.AreEqual(1, signal.PublishCount);
     }
 
     [TestMethod]
@@ -339,6 +345,15 @@ public sealed class AccountSessionCleanupTests
             return ValueTask.CompletedTask;
         }
 
+        public ValueTask DiscardAsync(
+            PkceAuthRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            if (stored?.State == request.State)
+                stored = null;
+            return ValueTask.CompletedTask;
+        }
+
         public ValueTask RevokeAsync(CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -350,6 +365,30 @@ public sealed class AccountSessionCleanupTests
 
             currentGeneration++;
             return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class RecordingSessionSignal : IAccountSessionSignal
+    {
+        private string? recoveryMarker;
+        public int PublishCount { get; private set; }
+        public Task SubscribeAsync(
+            Func<Task> onRemoteSignOut,
+            CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public ValueTask<string> PublishSignOutAsync(
+            CancellationToken cancellationToken = default)
+        {
+            PublishCount++;
+            return ValueTask.FromResult("published-marker");
+        }
+
+        public ValueTask<string?> EnsureProviderLogoutRecoveryMarkerAsync(
+            CancellationToken cancellationToken = default)
+        {
+            recoveryMarker ??= "recording-provider-logout-recovery";
+            return ValueTask.FromResult<string?>(recoveryMarker);
         }
     }
 }

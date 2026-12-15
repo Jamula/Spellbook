@@ -19,6 +19,7 @@ else
 }
 
 @code {
+    private static readonly TimeSpan SignOutRevocationWait = TimeSpan.FromSeconds(1);
     private string? errorMessage;
 
     protected override async Task OnInitializedAsync()
@@ -43,6 +44,87 @@ else
             return;
         }
 
+        if (!await boundary.EnsureCrossTabSubscriptionAsync())
+        {
+            errorMessage = "Cross-tab account sign-out is unavailable, so this sign-in cannot be completed safely. Enable browser storage and cookies, then start sign-in again.";
+            return;
+        }
+
+        if (!await boundary.RestorePendingProviderLogoutAsync(
+                new Uri(Navigation.Uri)))
+        {
+            errorMessage = "Provider logout completed, but its recovery state could not be cleared. Keep this page open and reload to retry.";
+            return;
+        }
+
+        if (boundary.PendingProviderLogout is not null)
+        {
+            if (!await boundary.RetryCrossTabSignOutAsync())
+            {
+                errorMessage = "Pending provider logout could not be published to other browser tabs. Keep this page open and reload to retry.";
+                return;
+            }
+
+            var cleanupResult =
+                await boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
+            if (cleanupResult == SignOutCleanupResult.TimedOut)
+            {
+                errorMessage = "Pending provider logout is still cleaning up. Keep this page open and reload to retry.";
+                return;
+            }
+            if (cleanupResult == SignOutCleanupResult.Failed)
+            {
+                errorMessage = "Pending provider logout cleanup failed. Keep this page open and reload to retry.";
+                return;
+            }
+            if (cleanupResult == SignOutCleanupResult.RecoveryRequired)
+            {
+                errorMessage = "The previous sign-out could not recover its token revocation safely. Close this tab and reopen Spellbook.";
+                return;
+            }
+
+            var pendingLogout = boundary.PendingProviderLogout;
+            if (pendingLogout is null)
+            {
+                errorMessage = "The pending provider logout completed before sign-in could continue. Return to Settings and start sign-in again.";
+                return;
+            }
+            if (pendingLogout.IsRemote)
+            {
+                errorMessage = "Another browser tab is still completing the sign-out. Keep this page open and reload after that tab finishes.";
+                return;
+            }
+            if (pendingLogout.LogoutUri is not null)
+            {
+                Navigation.NavigateTo(
+                    pendingLogout.LogoutUri.AbsoluteUri,
+                    forceLoad: true);
+                return;
+            }
+        }
+        else
+        {
+            var cleanupResult =
+                await boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
+            if (cleanupResult == SignOutCleanupResult.TimedOut)
+            {
+                errorMessage = "The previous sign-out cleanup is still finishing. Keep this page open and reload to retry.";
+                return;
+            }
+            if (cleanupResult == SignOutCleanupResult.Failed)
+            {
+                errorMessage = "The previous sign-out cleanup failed. Return to Settings and retry sign-out.";
+                return;
+            }
+            if (cleanupResult == SignOutCleanupResult.RecoveryRequired)
+            {
+                boundary.DeferProviderLogout(null, "/settings");
+                errorMessage = "The previous sign-out could not recover its token revocation safely. Close this tab and reopen Spellbook.";
+                return;
+            }
+        }
+
+        var exchangeConfiguration = boundary.Configuration;
         var parameters = ParseCallbackParameters(Navigation.Uri);
         AuthCallbackResult validation;
         try
@@ -61,9 +143,11 @@ else
             return;
         }
 
-        var exchange = await tokenClient.ExchangeCodeAsync(boundary.Configuration, validation);
+        using var pendingCodeExchange = boundary.TrackPendingCodeExchange();
+        var exchange = await tokenClient.ExchangeCodeAsync(exchangeConfiguration, validation);
         if (!exchange.Succeeded || exchange.Identity is null || exchange.ExpiresAtUtc is null)
         {
+            boundary.RevokeRejectedTokenGrant(exchangeConfiguration, exchange);
             errorMessage = exchange.ErrorMessage ?? "Sign-in could not be completed. Your local decks remain available in guest mode.";
             return;
         }
@@ -74,7 +158,9 @@ else
                 exchange.Identity,
                 exchange.ExpiresAtUtc.Value,
                 validation.SignInAttemptGeneration,
-                exchange.AccessToken);
+                exchange.AccessToken,
+                exchange.RefreshToken,
+                exchangeConfiguration);
         }
         catch (InvalidOperationException)
         {

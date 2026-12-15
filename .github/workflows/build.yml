@@ -257,6 +257,8 @@ jobs:
         run: dotnet restore Spellbook.Tests/Spellbook.Tests.csproj --locked-mode
       - name: Verify privacy consent and no-network boundary
         run: node --test scripts/privacy.test.cjs
+      - name: Test application bootstrap document
+        run: node --test tests/app-bootstrap.test.mjs
       - name: Test Cloudflare feedback security boundary
         run: node --test tests/feedback-worker.test.mjs
       - name: Test Cloudflare deck import proxy security boundary

@@ -14,8 +14,8 @@
     else if (CurrentSession.Status == AccountSessionStatus.Expired)
     {
         <p role="alert">Your account session expired. Local guest decks remain available in this browser.</p>
-        <button type="button" disabled="@(!Boundary.IsSignInConfigured)" @onclick="StartSignIn">
-            @(Boundary.IsSignInConfigured ? "Sign in again" : "Sign in (unavailable)")
+        <button type="button" disabled="@(!Boundary.IsSignInConfigured || signOutInProgress || signInInProgress)" @onclick="StartSignIn">
+            @(Boundary.PendingProviderLogout is not null ? "Retry sign-out" : (Boundary.IsSignInConfigured ? "Sign in again" : "Sign in (unavailable)"))
         </button>
     }
     else
@@ -29,8 +29,8 @@
         {
             <p>Optional account sign-in uses managed OIDC Authorization Code + PKCE (no client secrets, no custom password store) and is disabled until an identity provider is approved and configured.</p>
         }
-        <button type="button" disabled="@(!Boundary.IsSignInConfigured)" @onclick="StartSignIn">
-            @(Boundary.IsSignInConfigured ? "Sign in" : "Sign in (unavailable)")
+        <button type="button" disabled="@(!Boundary.IsSignInConfigured || signOutInProgress || signInInProgress)" @onclick="StartSignIn">
+            @(Boundary.PendingProviderLogout is not null ? "Retry sign-out" : (Boundary.IsSignInConfigured ? "Sign in" : "Sign in (unavailable)"))
         </button>
     }
     @if (!string.IsNullOrEmpty(signInError))
@@ -41,12 +41,17 @@
 </details>
 
 @code {
+    private static readonly TimeSpan SignOutRevocationWait = TimeSpan.FromSeconds(1);
+
     [Parameter] public AccountSessionBoundary? Session { get; set; }
     [Parameter] public EventCallback<PkceAuthRequest> OnSignInRequested { get; set; }
     [Parameter] public EventCallback<string> OnSignedOut { get; set; }
 
     private AccountSessionBoundary? fallbackBoundary;
     private AccountSessionBoundary? subscribedBoundary;
+    private bool signOutInProgress;
+    private bool signInInProgress;
+    private bool pendingOnSignedOut;
     private string? signInError;
     private AccountSessionBoundary Boundary =>
         Session
@@ -74,42 +79,262 @@
         {
             await configClient.EnsureLoadedAsync(Boundary);
         }
+
+        if (Boundary.IsSignInConfigured)
+            await Boundary.EnsureCrossTabSubscriptionAsync();
+
+        if (Boundary.IsSignInConfigured &&
+            !await Boundary.RestorePendingProviderLogoutAsync(
+                new Uri(Navigation.Uri)))
+        {
+            signInError = "Provider logout completed, but its recovery state could not be cleared. Reload to retry.";
+        }
     }
 
     private async Task StartSignIn()
     {
-        signInError = null;
-        PkceAuthRequest? request;
+        if (signOutInProgress || signInInProgress)
+            return;
+
+        signInInProgress = true;
         try
         {
-            request = await Boundary.BeginSignInAsync("/settings");
+            if (!await Boundary.EnsureCrossTabSubscriptionAsync())
+            {
+                signInError = "Could not subscribe to cross-tab account sign-out events. Enable browser storage and cookies, then try again.";
+                return;
+            }
+
+            var wasRetryingLogout = Boundary.PendingProviderLogout is not null;
+            if (!await Boundary.RestorePendingProviderLogoutAsync(
+                    new Uri(Navigation.Uri)))
+            {
+                signInError = "Provider logout completed, but its recovery state could not be cleared. Reload to retry.";
+                return;
+            }
+            if (wasRetryingLogout && Boundary.PendingProviderLogout is null)
+            {
+                signInError = null;
+                await InvokeAsync(StateHasChanged);
+                return;
+            }
+
+            if (Boundary.PendingProviderLogout is not null)
+            {
+                if (!await Boundary.RetryCrossTabSignOutAsync())
+                {
+                    signInError = "Could not notify other browser tabs that you signed out. Free browser storage or enable cookies, then retry.";
+                    return;
+                }
+
+                var pendingCleanup =
+                    await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
+                if (pendingCleanup == SignOutCleanupResult.TimedOut)
+                {
+                    signInError = "Sign-out cleanup is still finishing. Keep this page open and retry; no navigation occurred.";
+                    return;
+                }
+                if (pendingCleanup == SignOutCleanupResult.Failed)
+                {
+                    signInError = "Refresh-token revocation failed again. Keep this page open and retry sign-out before continuing.";
+                    return;
+                }
+                if (pendingCleanup == SignOutCleanupResult.RecoveryRequired)
+                {
+                    signInError = "The previous sign-out could not recover its token revocation safely. Sign-in remains blocked; close this tab and reopen Spellbook.";
+                    return;
+                }
+
+                var pendingLogout = Boundary.PendingProviderLogout;
+                if (pendingLogout is null)
+                {
+                    pendingOnSignedOut = false;
+                    signInError = null;
+                    await InvokeAsync(StateHasChanged);
+                    return;
+                }
+                if (pendingLogout.IsRemote)
+                {
+                    signInError = "Another browser tab is still completing the sign-out. Keep this page open and retry after that tab finishes.";
+                    return;
+                }
+
+                var notifySignedOut = pendingOnSignedOut;
+                if (notifySignedOut &&
+                    !await Boundary.ClearPendingProviderLogoutAsync())
+                {
+                    Boundary.DeferProviderLogout(
+                        pendingLogout.LogoutUri,
+                        pendingLogout.ReturnPath);
+                    signInError = "Could not clear provider logout recovery state. Keep this page open and retry.";
+                    return;
+                }
+                pendingOnSignedOut = false;
+                signInError = null;
+                if (notifySignedOut)
+                {
+                    Boundary.TakePendingProviderLogout();
+                    await OnSignedOut.InvokeAsync(pendingLogout.ReturnPath);
+                }
+                else if (pendingLogout.LogoutUri is not null)
+                    Navigation.NavigateTo(
+                        pendingLogout.LogoutUri.AbsoluteUri,
+                        forceLoad: true);
+                else
+                {
+                    Boundary.TakePendingProviderLogout();
+                    Navigation.NavigateTo(pendingLogout.ReturnPath);
+                }
+                return;
+            }
+
+            if (Boundary.LastCrossTabSignalError is not null &&
+                !await Boundary.EnsureCrossTabSubscriptionAsync())
+            {
+                signInError = "Could not notify other browser tabs that you signed out. Free browser storage or enable cookies, then try again.";
+                return;
+            }
+
+            var cleanupResult =
+                await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
+            if (cleanupResult == SignOutCleanupResult.TimedOut)
+            {
+                signInError = "Sign-out cleanup is still finishing. Keep this page open and retry; no authorization navigation occurred.";
+                return;
+            }
+            if (cleanupResult == SignOutCleanupResult.Failed)
+            {
+                Boundary.DeferProviderLogout(
+                    Boundary.BuildLogoutUri(),
+                    "/settings");
+                signInError = "Refresh-token revocation failed. Retry sign-out to finish Auth0 logout; local sign-out remains complete.";
+                return;
+            }
+            if (cleanupResult == SignOutCleanupResult.RecoveryRequired)
+            {
+                signInError = "The previous sign-out could not recover its token revocation safely. Sign-in remains blocked; close this tab and reopen Spellbook.";
+                Boundary.DeferProviderLogout(
+                    null,
+                    "/settings");
+                return;
+            }
+
+            signInError = null;
+            PkceAuthRequest? request;
+            try
+            {
+                request = await Boundary.BeginSignInAsync("/settings");
+            }
+            catch (Exception ex) when (ex is JSException or InvalidOperationException)
+            {
+                signInError = "Browser session storage is unavailable, so sign-in could not start. Enable storage and try again; your local decks remain available in guest mode.";
+                return;
+            }
+
+            if (request is null)
+                return;
+
+            if (OnSignInRequested.HasDelegate)
+                await OnSignInRequested.InvokeAsync(request);
+            else
+                Navigation.NavigateTo(request.AuthorizationUri.AbsoluteUri, forceLoad: true);
         }
-        catch (Exception ex) when (ex is JSException or InvalidOperationException)
+        finally
         {
-            signInError = "Browser session storage is unavailable, so sign-in could not start. Enable storage and try again; your local decks remain available in guest mode.";
-            return;
+            signInInProgress = false;
         }
-
-        if (request is null)
-            return;
-
-        if (OnSignInRequested.HasDelegate)
-            await OnSignInRequested.InvokeAsync(request);
-        else
-            Navigation.NavigateTo(request.AuthorizationUri.AbsoluteUri, forceLoad: true);
     }
 
     private async Task SignOut()
     {
-        signInError = null;
-        var logoutUri = Boundary.BuildLogoutUri();
-        var returnPath = await Boundary.SignOutAsync("/settings");
-        if (OnSignedOut.HasDelegate)
-            await OnSignedOut.InvokeAsync(returnPath);
-        else if (logoutUri is not null)
-            Navigation.NavigateTo(logoutUri.AbsoluteUri, forceLoad: true);
+        if (signOutInProgress)
+            return;
+
+        signOutInProgress = true;
+        try
+        {
+            signInError = null;
+            var returnPath = await Boundary.SignOutAsync("/settings");
+            var logoutUri = await Boundary.BuildLogoutUriAsync();
+            if (Boundary.LastCrossTabSignalError is not null)
+            {
+                signInError = "Signed out in this tab, but other tabs could not be notified. Free browser storage or enable cookies, then retry sign-in or sign-out before continuing.";
+                Boundary.DeferProviderLogout(logoutUri, returnPath);
+                pendingOnSignedOut = OnSignedOut.HasDelegate;
+                await InvokeAsync(StateHasChanged);
+                return;
+            }
+            var cleanupResult =
+                await Boundary.WaitForSignOutRevocationAsync(SignOutRevocationWait);
+            if (cleanupResult == SignOutCleanupResult.TimedOut)
+            {
+                Boundary.DeferProviderLogout(logoutUri, returnPath);
+                pendingOnSignedOut = OnSignedOut.HasDelegate;
+                signInError = "Signed out locally, but cleanup is still finishing. Keep this page open and retry sign-out before continuing.";
+                await InvokeAsync(StateHasChanged);
+                return;
+            }
+            if (cleanupResult == SignOutCleanupResult.Failed)
+            {
+                Boundary.DeferProviderLogout(logoutUri, returnPath);
+                pendingOnSignedOut = OnSignedOut.HasDelegate;
+                signInError = "Signed out locally, but refresh-token revocation failed. Retry sign-out to finish Auth0 logout.";
+                await InvokeAsync(StateHasChanged);
+                return;
+            }
+            if (cleanupResult == SignOutCleanupResult.RecoveryRequired)
+            {
+                Boundary.DeferProviderLogout(null, returnPath);
+                signInError = "The sign-out was interrupted before refresh-token revocation could be confirmed. Sign-in remains blocked to protect the account.";
+                await InvokeAsync(StateHasChanged);
+                return;
+            }
+
+            if (OnSignedOut.HasDelegate)
+            {
+                if (!await Boundary.ClearPendingProviderLogoutAsync())
+                {
+                    Boundary.DeferProviderLogout(logoutUri, returnPath);
+                    pendingOnSignedOut = true;
+                    signInError = "Could not clear provider logout recovery state. Keep this page open and retry.";
+                    return;
+                }
+                await OnSignedOut.InvokeAsync(returnPath);
+            }
+            else if (logoutUri is not null)
+            {
+                Boundary.DeferProviderLogout(logoutUri, returnPath);
+                pendingOnSignedOut = false;
+                Navigation.NavigateTo(logoutUri.AbsoluteUri, forceLoad: true);
+            }
+            else
+            {
+                if (!await Boundary.ClearPendingProviderLogoutAsync())
+                {
+                    Boundary.DeferProviderLogout(null, returnPath);
+                    pendingOnSignedOut = false;
+                    signInError = "Could not clear provider logout recovery state. Keep this page open and retry.";
+                    return;
+                }
+                Navigation.NavigateTo(returnPath);
+            }
+        }
+        finally
+        {
+            signOutInProgress = false;
+        }
+    }
+
+    private async Task CompletePendingProviderLogoutAsync()
+    {
+        var pending = Boundary.TakePendingProviderLogout()
+            ?? throw new InvalidOperationException("Pending provider logout disappeared.");
+        if (pendingOnSignedOut)
+            await OnSignedOut.InvokeAsync(pending.ReturnPath);
+        else if (pending.LogoutUri is not null)
+            Navigation.NavigateTo(pending.LogoutUri.AbsoluteUri, forceLoad: true);
         else
-            Navigation.NavigateTo(returnPath);
+            Navigation.NavigateTo(pending.ReturnPath);
     }
 
     private void OnSessionChanged() => _ = InvokeAsync(StateHasChanged);

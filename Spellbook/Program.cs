@@ -14,6 +14,7 @@ builder.Services.AddScoped(sp =>
     return ExternalDeckImportService.CreateWithPagesProxy(httpClient, httpClient.BaseAddress);
 });
 builder.Services.AddScoped<IPkceAuthRequestStore, BrowserPkceAuthRequestStore>();
+builder.Services.AddScoped<IAccountSessionSignal, BrowserAccountSessionSignal>();
 builder.Services.AddScoped<AuthConfigClient>(sp => new AuthConfigClient(sp.GetRequiredService<HttpClient>()));
 builder.Services.AddScoped<OidcTokenClient>(sp => new OidcTokenClient(sp.GetRequiredService<HttpClient>()));
 builder.Services.AddScoped<AccountSessionBoundary>(sp =>
@@ -21,7 +22,9 @@ builder.Services.AddScoped<AccountSessionBoundary>(sp =>
         configuration: null,
         timeProvider: null,
         onPrivateStateCleared: null,
-        transactionStore: sp.GetRequiredService<IPkceAuthRequestStore>()));
+        transactionStore: sp.GetRequiredService<IPkceAuthRequestStore>(),
+        tokenClient: sp.GetRequiredService<OidcTokenClient>(),
+        sessionSignal: sp.GetRequiredService<IAccountSessionSignal>()));
 builder.Services.AddScoped<ILocalDeckBackingStore, DeckStoreLocalBackingStore>();
 builder.Services.AddScoped<IPrivateDeckRepository, HttpPrivateDeckRepository>();
 builder.Services.AddScoped<PrivateDeckSyncService>(sp =>
