@@ -29,7 +29,7 @@ else if (selected is not null)
                 <label>Deck name<input maxlength="160" @bind="selected.Name" @bind:after="Persist" /></label>
                 <label>Game format<select @bind="selected.Format" @bind:after="Persist"><option>Casual 60-card</option><option>Two-Headed Giant</option><option>Standard</option><option>Modern</option><option>Commander</option><option>Other</option></select></label>
                 <h3>Add a card</h3>
-                <div class="toolbar"><input aria-label="Card name" placeholder="Search Magic cards" role="combobox" aria-autocomplete="list" aria-expanded="@(suggestions.Count > 0 ? "true" : "false")" aria-controls="card-suggestions" aria-activedescendant="@(activeSuggestionIndex >= 0 && activeSuggestionIndex < suggestions.Count ? $"card-suggestion-{activeSuggestionIndex}" : null)" @bind="cardName" @oninput="CardTyping" @onkeydown="HandleCardKeyDown" autocomplete="off" /><input class="qty" type="number" min="1" max="250" aria-label="Quantity" @bind="quantity" /><button @onclick="AddCard">Add</button></div>
+                <div class="toolbar"><input aria-label="Card name" placeholder="Search Magic cards" role="combobox" aria-autocomplete="list" aria-expanded="@(suggestions.Count > 0 ? "true" : "false")" aria-controls="card-suggestions" aria-activedescendant="@(activeSuggestionIndex >= 0 && activeSuggestionIndex < suggestions.Count ? $"card-suggestion-{activeSuggestionIndex}" : null)" @bind="cardName" @bind:after="MarkAddDraftChanged" @oninput="CardTyping" @onkeydown="HandleCardKeyDown" autocomplete="off" /><input class="qty" type="number" min="1" max="250" aria-label="Quantity" @bind="quantity" @bind:after="MarkAddDraftChanged" @oninput="_ => MarkAddDraftChanged()" /><button @onclick="AddCard" disabled="@addPending">Add</button></div>
                 @if (suggestions.Count > 0)
                 {
                     <div id="card-suggestions" class="card-suggestions" role="listbox" aria-label="Card suggestions">
@@ -221,6 +221,8 @@ else
     private string verificationMessage = "";
     private string? lastVerifiedName;
     private int quantity = 1;
+    private bool addPending;
+    private int addDraftRevision;
     private string message = "";
     private List<string> mediaNames = [];
     private string? previewDataUrl;
@@ -285,6 +287,7 @@ else
     }
     private async Task CardTyping(ChangeEventArgs e)
     {
+        MarkAddDraftChanged();
         cardName = e.Value?.ToString() ?? "";
         var generation = ++searchGeneration;
         suggestions.Clear();
@@ -315,6 +318,7 @@ else
 
     private void ChooseSuggestion(ScryfallCard suggestion)
     {
+        MarkAddDraftChanged();
         cardName = suggestion.Name;
         selectedCardMetadata = suggestion;
         suggestions.Clear();
@@ -357,29 +361,64 @@ else
         }
     }
 
+    private void MarkAddDraftChanged() => addDraftRevision++;
+
     private async Task<bool> AddCard()
     {
-        if (selected is null || string.IsNullOrWhiteSpace(cardName) || quantity < 1 || quantity > 250) return false;
-        var existing = selected.Cards.FirstOrDefault(c => string.Equals(c.Section.Trim(), "Main", StringComparison.OrdinalIgnoreCase) && string.Equals(c.Name, cardName.Trim(), StringComparison.OrdinalIgnoreCase));
-        if (existing is not null)
+        if (selected is null || addPending) return false;
+        var name = cardName.Trim();
+        if (string.IsNullOrWhiteSpace(name) || name.Length > 200)
         {
-            existing.Quantity = Math.Min(250, existing.Quantity + quantity);
-            if (selectedCardMetadata is not null && string.Equals(selectedCardMetadata.Name, cardName.Trim(), StringComparison.OrdinalIgnoreCase))
-                existing.Details = MergeScryfallDetails(existing.Details, selectedCardMetadata);
+            message = "Enter a card name with 1-200 characters.";
+            return false;
         }
-        else
+        if (quantity is < 1 or > 250)
         {
-            var card = new DeckCard { Name = cardName.Trim(), Quantity = quantity };
-            if (selectedCardMetadata is not null && string.Equals(selectedCardMetadata.Name, cardName.Trim(), StringComparison.OrdinalIgnoreCase))
-                card.Details = MergeScryfallDetails(null, selectedCardMetadata);
-            selected.Cards.Add(card);
+            message = "Card quantity must be between 1 and 250.";
+            return false;
         }
-        cardName = ""; quantity = 1; suggestions.Clear(); activeSuggestionIndex = -1; searchGeneration++;
-        selectedCardMetadata = null;
-        var saved = await Persist();
-        if (saved && Services.GetService(typeof(AnalyticsConsentService)) is AnalyticsConsentService analytics)
-            await analytics.TrackEventAsync(AnalyticsEventAllowlist.CardAdded);
-        return saved;
+        var existing = selected.Cards.FirstOrDefault(c => string.Equals(c.Section.Trim(), "Main", StringComparison.OrdinalIgnoreCase) && string.Equals(c.Name.Trim(), name, StringComparison.OrdinalIgnoreCase));
+        if (existing is null && selected.Cards.Count >= 1000)
+        {
+            message = "A deck cannot contain more than 1,000 distinct card entries.";
+            return false;
+        }
+        if (existing is not null && existing.Quantity + quantity > 250)
+        {
+            message = "The combined card quantity cannot exceed 250. Reduce the quantity and try again.";
+            return false;
+        }
+        var submittedRevision = addDraftRevision;
+        var submittedName = cardName;
+        var submittedQuantity = quantity;
+        addPending = true;
+        try
+        {
+            if (existing is not null)
+            {
+                existing.Quantity += quantity;
+                if (selectedCardMetadata is not null && string.Equals(selectedCardMetadata.Name, name, StringComparison.OrdinalIgnoreCase))
+                    existing.Details = MergeScryfallDetails(existing.Details, selectedCardMetadata);
+            }
+            else
+            {
+                var card = new DeckCard { Name = name, Quantity = quantity };
+                if (selectedCardMetadata is not null && string.Equals(selectedCardMetadata.Name, name, StringComparison.OrdinalIgnoreCase))
+                    card.Details = MergeScryfallDetails(null, selectedCardMetadata);
+                selected.Cards.Add(card);
+            }
+            if (!await Persist()) return false;
+            if (addDraftRevision == submittedRevision && cardName == submittedName && quantity == submittedQuantity)
+            {
+                cardName = ""; quantity = 1; suggestions.Clear(); activeSuggestionIndex = -1; searchGeneration++;
+                selectedCardMetadata = null;
+            }
+            message = "";
+            if (Services.GetService(typeof(AnalyticsConsentService)) is AnalyticsConsentService analytics)
+                await analytics.TrackEventAsync(AnalyticsEventAllowlist.CardAdded);
+            return true;
+        }
+        finally { addPending = false; }
     }
     private async Task HandleCardKeyDown(KeyboardEventArgs e)
     {

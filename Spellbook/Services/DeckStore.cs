@@ -80,61 +80,31 @@ public sealed class DeckStore(IJSRuntime js)
         var data = JsonSerializer.Deserialize<List<Deck>>(json, Options)
             ?? throw new InvalidDataException("Invalid deck file.");
 
-        if (data.Count > MaxDeckCount)
+        ValidateCollection(data);
+        return data;
+    }
+
+    private static void ValidateCollection(List<Deck> decks)
+    {
+        if (decks.Count > MaxDeckCount)
             throw new InvalidDataException("A backup can contain at most 500 decks.");
 
-        foreach (var deck in data)
+        foreach (var deck in decks)
         {
             if (deck is null)
                 throw new InvalidDataException("A deck entry is missing.");
-            if (string.IsNullOrWhiteSpace(deck.Name) || deck.Name.Length > 160)
-                throw new InvalidDataException("Each deck needs a name of at most 160 characters.");
-            if (string.IsNullOrWhiteSpace(deck.Format) || deck.Format.Length > 80)
-                throw new InvalidDataException("Each deck needs a valid format.");
-            if (deck.Cards is null || deck.Cards.Count > 1000)
-                throw new InvalidDataException("A deck cannot contain more than 1,000 distinct card entries.");
-
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var card in deck.Cards)
-            {
-                if (card is null || string.IsNullOrWhiteSpace(card.Name) || card.Name.Length > 200)
-                    throw new InvalidDataException("Every card entry must have a valid name.");
-                if (card.Quantity is < 1 or > 250)
-                    throw new InvalidDataException("Card quantity must be between 1 and 250.");
-                if (string.IsNullOrWhiteSpace(card.Section) || card.Section.Length > 80)
-                    throw new InvalidDataException("Every card entry needs a valid section.");
-
-                if (card.Details is { } details)
-                {
-                    var colors = details.Colors?.Trim().ToUpperInvariant();
-                    if (details.ManaValue is double mana && (!double.IsFinite(mana) || mana < 0 || mana > 1000) ||
-                        details.TypeLine?.Length > 500 || details.Colors?.Length > 5 || details.ManaCost?.Length > 100 ||
-                        (details.ImageUrl is not null && !IsScryfallImageUrl(details.ImageUrl)) ||
-                        (!string.IsNullOrEmpty(colors) && (colors.Any(c => !"WUBRGC".Contains(c)) || (colors.Contains('C') && colors.Length != 1))))
-                        throw new InvalidDataException("Card details contain an invalid mana value, type line, color code, mana cost, or image URL.");
-                }
-
-                // A repeated name in the same section is ambiguous for the quantity editor.
-                if (!seen.Add(card.Section.Trim() + "\u001f" + card.Name.Trim()))
-                    throw new InvalidDataException("Duplicate card entries were found in a deck.");
-            }
+            var error = DeckValidation.ValidateLocalDeck(deck);
+            if (error is not null)
+                throw new InvalidDataException(error);
         }
-
-        return data;
     }
 
     private static string SerializeCollection(List<Deck> decks)
     {
-        if (decks.Count > MaxDeckCount)
-            throw new InvalidDataException("A backup can contain at most 500 decks.");
+        ValidateCollection(decks);
         var json = JsonSerializer.Serialize(decks, Options);
         if (Encoding.UTF8.GetByteCount(json) > MaxBackupBytes)
             throw new InvalidDataException("Backup must be smaller than 10 MB.");
         return json;
     }
-
-    private static bool IsScryfallImageUrl(string value) =>
-        Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
-        uri.Scheme == Uri.UriSchemeHttps &&
-        uri.Host.Equals("cards.scryfall.io", StringComparison.OrdinalIgnoreCase);
 }

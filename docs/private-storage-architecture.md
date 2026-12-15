@@ -3,7 +3,9 @@
 Tracking: [#30](https://github.com/Jamula/Spellbook/issues/30) (Phase 3; depends on [#29](https://github.com/Jamula/Spellbook/issues/29) authentication/authorization boundary).
 Contract reference: [account-storage-contract.md](account-storage-contract.md).
 
-**Status:** Owner approved **Cloudflare D1 Free** paired with **Auth0 Free** (2026-12-05, $0 / no credit card). The live Cloudflare Pages Function routes (`functions/api/decks/index.js`, `functions/api/decks/[id].js`, `functions/api/account/export.js`, `functions/api/account/data.js`) and initial D1 schema migration (`migrations/0001_private_decks.sql`) are implemented and tested locally, failing closed (`503`) until the owner provisions D1 and binds `DECKS_DB` + `AUTH0_*` in Cloudflare Pages ([docs/auth0-d1-setup.md](auth0-d1-setup.md)). No credentials are stored in this repository, core recurring cost remains **$0**, and browser-local `localStorage` decks + JSON export remain the default workflow.
+**Acceptance gap:** The service/repository layer implements account-backed CRUD, revisions, drafts and recovery, but the Settings panel currently lists cloud decks rather than offering a per-deck editor/create/delete workflow. [#151](https://github.com/Jamula/Spellbook/issues/151) tracks that missing UI slice of #30. Live configuration and two-device acceptance remain separate; guest decks must never upload automatically on sign-in.
+
+**Status:** Owner approved **Cloudflare D1 Free** paired with **Auth0 Free** (2026-12-05, $0 / no credit card). The Cloudflare Pages Function routes (`functions/api/decks/index.js`, `functions/api/decks/[id].js`, `functions/api/account/export.js`, `functions/api/account/data.js`) and initial D1 schema migration (`migrations/0001_private_decks.sql`) are implemented and tested locally. The routes fail closed (`503`) without the required `DECKS_DB` binding and `AUTH0_*` configuration ([docs/auth0-d1-setup.md](auth0-d1-setup.md)); the reviewed live capability remains disabled. Provisioning or binding history alone does not establish current configuration or acceptance. No credentials are stored in this repository, core recurring cost remains **$0**, and browser-local `localStorage` decks + JSON export remain the default workflow.
 
 ---
 
@@ -51,7 +53,7 @@ Every stored deck record is wrapped in a versioned envelope (`StoredDeckEnvelope
 {
   "schemaVersion": 1,
   "deckId": "8b72a25d-5d6f-4d7c-9b81-2f1f3f1d7b11",
-  "ownerId": "<verified sha256(issuer + \\u001f + subject)>",
+  "ownerId": "<verified sha256(issuer + newline + subject)>",
   "revision": 3,
   "createdUtc": "2026-12-05T20:00:00Z",
   "updatedUtc": "2026-12-05T21:15:00Z",
@@ -113,7 +115,7 @@ CREATE INDEX IF NOT EXISTS idx_private_deck_idempotency_created
 
 ## 3. Server-Enforced API & Concurrency Contract
 
-Implemented in `functions/_lib/deck-storage-boundary.js` (unmounted library until owner approves live deployment) and mirrored in C# by `IPrivateDeckRepository` / `InMemoryPrivateDeckRepository`.
+Implemented in `functions/_lib/deck-storage-boundary.js`, mounted by the Pages Function routes listed above, and mirrored in C# by `IPrivateDeckRepository` / `InMemoryPrivateDeckRepository`. These routes fail closed until their required live configuration is available.
 
 | Endpoint | Behavior & Security Invariants |
 | --- | --- |
@@ -148,15 +150,15 @@ Implemented in `Spellbook/Services/PrivateDeckSyncService.cs`:
      - Different `DeckId`, same display name -> `KeepBothAsCopy` (explicitly surfaced as a name collision)
      - New local deck -> `UploadNew`
   3. `ExecuteMigrationAsync` requires `userConfirmed == true` and verifies the active owner still matches `preview.OwnerId`.
-  4. **Mandatory recovery export runs first** via `ILocalDeckBackingStore.ExportRecoveryBackupAsync`. If export fails or exceeds the existing 2,000,000-byte restore limit, migration aborts with zero cloud writes.
+  4. **Mandatory recovery export runs first** via `ILocalDeckBackingStore.ExportRecoveryBackupAsync`. If export fails or exceeds the sync service's 2,000,000-byte recovery-backup cap, migration aborts with zero cloud writes. This is a narrower service cap, not the guest collection restore limit of 10,000,000 UTF-8 bytes and 500 decks.
   5. Each reviewed preview has its own operation identity. Decision keys also distinguish the local payload, action, copy name and target revision; identical retries reuse their key, while later previews do not replay old writes. Local decks are preserved regardless of partial or full failure.
 
 ---
 
 ## 5. Export, Deletion & Retention
 
-- **User Export:** The account API returns a versioned `UserAccountExport`. The client downloads a compatible deck-array backup, subject to the 2,000,000-byte restore limit.
-- **Account Data Deletion:** Requires explicit confirmation (`userConfirmed == true` client-side, `{ "confirm": true }` server-side). Permanently removes all `private_decks` and `private_deck_idempotency` rows for that `owner_id`, clears in-memory private state, and preserves local guest decks.
+- **User Export:** The account API returns a versioned `UserAccountExport`. The client downloads compatible deck-array backups, chunked to at most 500 decks and 2,000,000 UTF-8 bytes per file. Guest JSON restore allows up to 10,000,000 UTF-8 bytes per collection; cloud per-deck writes retain the separate 256 KiB cap.
+- **Cloud Deck Data Deletion:** Requires explicit confirmation (`userConfirmed == true` client-side, `{ "confirm": true }` server-side). Deletes all `private_decks` rows for that owner, scrubs server retry receipt payloads to temporary tombstones, clears the private in-memory cache, and preserves local guest decks. Local recovery drafts are retired only when browser-storage cleanup succeeds; cleanup failure can preserve drafts and sets `ErrorPreservingLocal` with an explicit cleanup error even though server deletion succeeded. It does not delete the Auth0 identity/profile, revoke provider tokens, or automatically sign out.
 - **Retention:**
   - Active `private_decks` rows are retained until the user deletes a deck or deletes their account data.
   - Retry receipts expire after 24 hours; subsequent keyed writes opportunistically prune up to 100 expired records across owners. Without writes, expired records remain until cleanup resumes. Deleting a deck removes its receipt snapshots while retaining tombstones until expiry, so stale retries cannot resurrect it within the retry window.
@@ -177,5 +179,5 @@ Implemented in `Spellbook/Services/PrivateDeckSyncService.cs`:
 
 ### Feature Rollback (Zero-Downtime, Zero-Cost Fallback)
 1. Disable the cloud sync configuration flag / remove the `/api/decks` Pages Function binding and redeploy the previous known-good `spellbook-site` artifact (`docs/releases.md`).
-2. Signed-in clients automatically fall back to `GuestLocalOnly` / local JSON export mode; existing browser `localStorage` decks remain readable and editable.
+2. Verify that unavailable private APIs produce honest offline/error state without exposing another account's data. Guest editing and local JSON export remain available, and existing browser `localStorage` decks must remain readable and editable; disabling the server does not itself guarantee a client transition to `GuestLocalOnly`.
 3. Schema migrations must remain additive (expand-and-contract) so rolling back application code never breaks existing rows in `private_decks`.
