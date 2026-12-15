@@ -17,8 +17,8 @@ Evaluated on 2026-12-05 against official provider documentation for compatibilit
 | **Supabase Auth (Free)** | Up to **50,000 MAU** (with 2 free projects, 500 MB DB, 5 GB bandwidth) | **No credit card required** | **Free projects are paused after 1 week of inactivity** (unreachable until manually restored). Built-in email sender capped at **2 emails/hour** without custom SMTP; 429 on rate-limit bursts. | Supports PKCE + JWT/JWKS, but 1-week inactivity pause breaks infrequent deck-building sessions unless paid ($25/mo Pro) or coupled with external maintenance. | Unsuitable as a reliable zero-maintenance auth layer on Free due to 1-week inactivity pause and 2 emails/hour default SMTP cap. |
 | **Microsoft Entra External ID** | First **50,000 MAU/month** free | **Requires an Azure subscription** beyond the 30-day trial | Billed per MAU above 50,000 on the linked Azure subscription (and add-ons such as SMS/M2M incur charges). | Native MSAL / Blazor WASM OIDC + PKCE support; strong Safari compatibility via PKCE + refresh tokens. | **Fails the strict no-payment-method / no-billable-subscription prerequisite** unless the owner explicitly approves linking an Azure subscription with hard spend alerts/controls. |
 
-### Evaluation Summary (Awaiting Owner Selection)
-- **Leading $0 / no-card candidate:** **Auth0 Free** (standard OIDC Authorization Code + PKCE, native Blazor WASM support, Refresh Token Rotation immune to iPhone Safari ITP third-party cookie blocking, no credit card required, no 1-week inactivity pause).
+### Evaluation Summary (Auth0 Free Selected; Live Activation Pending)
+- **Selected $0 / no-card candidate:** **Auth0 Free** (standard OIDC Authorization Code + PKCE, native Blazor WASM support, Refresh Token Rotation avoids relying on third-party-cookie silent refresh, no credit card required, no 1-week inactivity pause). This does not establish physical Safari acceptance or immunity to network/session failures.
 - **Alternative if owner explicitly approves an Azure subscription:** **Microsoft Entra External ID** (first 50,000 MAU free, first-party .NET/Blazor integration, requires linking an Azure subscription).
 - **Not recommended on Free for #29:** **Supabase Auth** (1-week inactivity pause + 2 emails/hour built-in email cap) and **Clerk** (non-standard Blazor WASM OIDC wiring).
 
@@ -36,6 +36,7 @@ Evaluated on 2026-12-05 against official provider documentation for compatibilit
 ## 2. Implemented Groundwork & Security Boundaries
 
 ### Client-Side Blazor WASM Boundary (`Spellbook/Services/` & `Spellbook/Layout/AccountControls.razor`)
+- **Actual implementation:** Spellbook uses its own `PkceAuthFlow`, `OidcTokenClient`, `AuthConfigClient` and session boundary, not the native authentication library listed in the provider evaluation. Open PR #145 owns additional token-validation/refresh hardening; its review and physical acceptance remain separate from merged foundations.
 - **Guest-first default:** `AccountSessionBoundary` starts in `Guest` mode with zero network requests, zero remote scripts in `index.html`, and zero changes to `localStorage` deck storage.
 - **Authorization Code + PKCE (`PkceAuthFlow` & `OidcClientConfiguration`):**
   - Enforces HTTPS OIDC authority, an exact HTTPS `AuthorizationEndpoint` (configured from OIDC discovery `authorization_endpoint`, such as Entra's `https://tenant.ciamlogin.com/<tenant-id>/oauth2/v2.0/authorize`, or defaulting to `{Authority}/authorize` when omitted), exact redirect/post-logout origins (no wildcards, credentials, queries, or fragments), `openid` scope, and **omits any client secret** (public SPA model).
@@ -55,7 +56,7 @@ Evaluated on 2026-12-05 against official provider documentation for compatibilit
   - `AccountControls.razor` in Settings surfaces honest guest/unconfigured status today (disabled Sign in button, zero JS calls) and supports authenticated/expired recovery UI when a provider is configured.
 
 ### Server-Side Authorization Boundary (`functions/_lib/auth-boundary.js`)
-- Pure Web Crypto ES module (zero npm packages, zero public routes exported yet).
+- Pure Web Crypto ES module (zero npm packages), composed into the Pages Function routes by `account-runtime.js`; live availability remains configuration-gated.
 - **Fail-closed JWT verification (`verifyAccessToken`):**
   - Rejects unconfigured issuer/audience/JWKS (HTTP 503) and missing/malformed tokens (HTTP 401 with `Cache-Control: no-store` and `WWW-Authenticate: Bearer`).
   - Strict asymmetric algorithm allowlist (`RS256`, `ES256` only) — rejects `alg: "none"`, `HS256` confusion, `jwk`/`jku`/`x5u`/`x5c`/`crit` header injection, and `typ: "logout+jwt"`.
@@ -81,11 +82,11 @@ Evaluated on 2026-12-05 against official provider documentation for compatibilit
 
 ### Lifecycle Flows
 1. **Guest / Local-Only (Default):** Full deck editing, card search, scanner, and lossless JSON export/import work without an account. Backup filenames use `local`.
-2. **Sign-In (Future, after provider approval):** User clicks Sign in -> PKCE S256 redirect to approved OIDC issuer -> callback validates single-use `state` and `code` -> session activates -> safe return navigation. Local decks remain untouched until explicit user consent in the #30 migration flow.
+2. **Sign-In (Implemented, after live configuration):** User clicks Sign in -> PKCE S256 redirect to approved OIDC issuer -> callback validates single-use `state` and `code` -> session activates -> safe return navigation. Local decks remain untouched until explicit user consent in the #30 migration flow.
 3. **Session Expiry & iPhone Safari Recovery:** When a session expires (or Safari ITP clears third-party state), private cached state is cleared immediately, private API calls fail closed with HTTP 401, local guest decks remain usable, and Settings prompts clean re-authentication.
 4. **Sign-Out & Account Switching:** Clears active session, pending PKCE state, and private cached state so User B never sees User A's cached data; local guest decks are preserved.
 5. **Data Export:** Users can export lossless JSON backups at any time in Settings (using sanitized handle while signed in, `local` as guest).
-6. **Account Deletion (paired with #30):** Explicit user confirmation deletes all server-side decks and account profile records owned by `ownerId`, revokes/ends the active session, and leaves local browser decks intact unless the user separately chooses to clear local browser data.
+6. **Cloud Deck Data Deletion (paired with #30):** Explicit user confirmation deletes the owner's server-side deck data, retires server retry payloads and clears the private in-memory cache while preserving guest decks. Local recovery drafts are retired only if browser-storage cleanup succeeds; cleanup failure can leave drafts available and puts the sync service in `ErrorPreservingLocal` with an explicit error even after server deletion succeeds. This is not Auth0 identity/profile deletion or token revocation, and it does not automatically sign the user out. Provider-account deletion requires a separately specified lifecycle flow.
 
 ---
 
@@ -94,4 +95,4 @@ Evaluated on 2026-12-05 against official provider documentation for compatibilit
 1. **Provider Selection & Approval (Complete — 2026-12-05):** Owner approved **Auth0 Free** ($0, no credit card, OIDC + PKCE with Refresh Token Rotation).
 2. **Server-Side Pages Function Wiring (Built):** `functions/_lib/account-runtime.js` and `functions/api/auth/config.js` compose `functions/_lib/auth-boundary.js` with cached Auth0 JWKS verification (RS256/ES256) and fail closed when env vars are incomplete.
 3. **Tenant & Redirect Registration (Owner-provisioned):** Follow [docs/auth0-d1-setup.md](auth0-d1-setup.md) to register the Auth0 Free public SPA client (no client secret) and API (`https://spellbook-ag4.pages.dev/api`), and set non-secret Cloudflare Pages env vars (`AUTH0_DOMAIN`, `AUTH0_CLIENT_ID`, `AUTH0_AUDIENCE`).
-4. **Client Live OIDC Wiring & Physical iPhone Safari Acceptance:** Connect the Blazor WASM UI flow to `/api/auth/config` + Auth0 PKCE callback/refresh/logout, and verify two independent test accounts signing in, signing out, expiring/recovering, and remaining isolated on both desktop and physical iPhone Safari (including standalone Home Screen PWA mode).
+4. **Client Live OIDC Activation & Physical iPhone Safari Acceptance:** The Blazor configuration/callback/token/session foundations are implemented; complete independent review of PR #145, configure `/api/auth/config` + Auth0, and verify two independent test accounts signing in, signing out, expiring/recovering, and remaining isolated on both desktop and physical iPhone Safari (including standalone Home Screen PWA mode). Configuration and green emulation do not replace this acceptance.

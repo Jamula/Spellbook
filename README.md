@@ -34,12 +34,12 @@ Run the component workflow, persistence, import validation, export, and card-cou
 ```bash
 dotnet test --project Spellbook.Tests/Spellbook.Tests.csproj -c Release --results-directory coverage --coverage --coverage-output-format cobertura --coverage-output coverage.cobertura.xml --coverage-settings coverage.runsettings --report-trx --report-trx-filename tests.trx
 cp coverage/coverage.cobertura.xml coverage.cobertura.xml
-dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj -c Release -- coverage.cobertura.xml
+dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj -c Release -- coverage.cobertura.xml --require-branch
 ```
 
 Use a fresh `coverage` directory for each run. Coverage measures the application assembly, including UI code; test code and generated build files are excluded. Component tests exercise deck/card editing, restoration, import/export and media workflows using a fake browser storage boundary. They do not measure JavaScript or replace browser testing.
 
-GitHub Actions runs the tests, enforces a 97% minimum application line coverage, saves a downloadable Cobertura report, and uploads it directly to GitHub's built-in coverage service. No separate service, secret, or paid API is required. Fork PRs run tests and retain the report without requesting write access to the base repository. The `Test coverage` check should be required in branch rules so merging waits for coverage upload. Coverage on `main` establishes the baseline after merge.
+GitHub Actions runs the tests, enforces at least 97% application line coverage and 90% application branch coverage fail-closed, saves a downloadable Cobertura report, and uploads it directly to GitHub's built-in coverage service. No separate service, secret, or paid API is required. Fork PRs run tests and retain the report without requesting write access to the base repository. The `Test coverage` check is required in the default-branch ruleset alongside the build, mobile browser, release-readiness, policy and CodeQL checks. Coverage on `main` establishes the baseline after merge.
 
 ## Cost & privacy safeguards
 - No Azure resources, paid APIs, or external services are required.
@@ -51,7 +51,7 @@ GitHub Actions runs the tests, enforces a 97% minimum application line coverage,
 
 ## Roadmap and repository
 
-See the [roadmap](https://github.com/Jamula/Spellbook/issues/1) and [open issues](https://github.com/Jamula/Spellbook/issues) for current delivery scope, acceptance gates and dependencies. Authentication and private cross-device persistence remain future work; no account sync is enabled.
+See the [roadmap](https://github.com/Jamula/Spellbook/issues/1) and [open issues](https://github.com/Jamula/Spellbook/issues) for current delivery scope, acceptance gates and dependencies. Authentication and private-storage foundations are implemented, but live account configuration and cross-device acceptance remain gated on [#29](https://github.com/Jamula/Spellbook/issues/29) and [#30](https://github.com/Jamula/Spellbook/issues/30). The private-storage panel supports listing, migration, recovery and export; a usable account-backed deck editor/create/delete flow is still tracked in [#151](https://github.com/Jamula/Spellbook/issues/151). Guest deck editing remains browser-local; no account sync is enabled in the reviewed live configuration.
 
 ## Settings-based JSON backups and cloud-file folders
 
@@ -59,7 +59,7 @@ Open **Settings > Deck backup and restore** to export, share, import, or recover
 
 - **Export filename format:** Every downloaded or shared JSON backup is named `yyyy-MM-dd-<user>-decks-<appversion>-<uniqueid>.json`:
   - `yyyy-MM-dd` is the user's local calendar date at export time.
-  - `<user>` is a sanitized account handle once sign-in ([#29](https://github.com/Jamula/Spellbook/issues/29)) is available. Until sign-in exists—or if an identifier is missing, unusable, or looks like an email address or access token—it falls back to `local`.
+  - `<user>` is a sanitized account handle when sign-in ([#29](https://github.com/Jamula/Spellbook/issues/29)) is configured and active. In guest mode—or if an identifier is missing, unusable, or looks like an email address or access token—it falls back to `local`.
   - `<appversion>` is the compiled app version (with any `+` build metadata stripped), falling back to `unknown` if unavailable.
   - `<uniqueid>` is a 32-character lowercase hexadecimal identifier that prevents otherwise-identical exports on the same day from sharing a suggested filename.
   - Only filesystem-safe ASCII characters (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`) are emitted.
