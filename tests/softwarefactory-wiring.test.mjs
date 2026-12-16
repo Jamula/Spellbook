@@ -3251,7 +3251,29 @@ test('read-only evaluators never execute consumer PR code with write permissions
 test('policy validation runs for merge queue candidates without shadow evaluation', () => {
   const automode = read(workflowPaths['reusable-automode-enqueue.yml']);
   assert.match(automode, /^  merge_group:$/m);
-  assert.match(automode, /^  evaluate:\n    if: github\.event_name != 'merge_group'$/m);
+  const evaluate = automode.split('\n  evaluate:\n')[1];
+  assert.ok(evaluate, 'Missing evaluate job');
+  const condition = evaluate.match(/^    if: >-\n((?:      .+\n)+)/m)?.[1];
+  assert.ok(condition, 'Missing evaluate job condition');
+  assert.deepEqual(condition.trim().split('\n').map(line => line.trim()), [
+    "(github.event_name != 'merge_group' && github.event_name != 'workflow_run') ||",
+    '(',
+    "github.repository == 'Jamula/Spellbook' &&",
+    "github.repository_id == '1448979947' &&",
+    "github.event.workflow_run.head_repository.full_name == 'Jamula/Spellbook' &&",
+    "github.event.workflow_run.head_branch == 'main' &&",
+    "github.event.workflow_run.head_sha == github.sha &&",
+    "github.event.workflow_run.conclusion == 'success'",
+    ')'
+  ]);
+});
+
+test('automode refreshes exact main shadow evidence only after successful required workflows', () => {
+  const automode = read(workflowPaths['reusable-automode-enqueue.yml']);
+  assert.match(
+    automode,
+    /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL\]\n    branches: \[main\]\n    types: \[completed\]$/m
+  );
 });
 
 test('Pages deployment requires the verified main-branch bundle', () => {
