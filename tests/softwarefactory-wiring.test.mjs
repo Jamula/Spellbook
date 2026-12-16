@@ -3260,6 +3260,16 @@ test('policy validation runs for merge queue candidates without shadow evaluatio
     '(',
     "github.repository == 'Jamula/Spellbook' &&",
     "github.repository_id == '1448979947' &&",
+    '(',
+    '(',
+    "github.event.workflow_run.name == 'Build Spellbook' &&",
+    "github.event.workflow_run.event == 'push'",
+    ') ||',
+    '(',
+    "github.event.workflow_run.name == 'CodeQL' &&",
+    "github.event.workflow_run.event == 'dynamic'",
+    ')',
+    ') &&',
     "github.event.workflow_run.head_repository.full_name == 'Jamula/Spellbook' &&",
     "github.event.workflow_run.head_branch == 'main' &&",
     "github.event.workflow_run.head_sha == github.sha &&",
@@ -3273,6 +3283,31 @@ test('automode refreshes exact main shadow evidence only after successful requir
   assert.match(
     automode,
     /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL\]\n    branches: \[main\]\n    types: \[completed\]$/m
+  );
+  const concurrency = automode.match(
+    /^concurrency:\n  group: (.+)\n  cancel-in-progress: true$/m
+  )?.[1];
+  assert.ok(concurrency, 'Missing automode concurrency group');
+  for (const predicate of [
+    "github.event.workflow_run.name == 'Build Spellbook' && github.event.workflow_run.event == 'push'",
+    "github.event.workflow_run.name == 'CodeQL' && github.event.workflow_run.event == 'dynamic'",
+    "github.event.workflow_run.head_repository.full_name == 'Jamula/Spellbook'",
+    "github.event.workflow_run.head_branch == 'main'",
+    "github.event.workflow_run.head_sha == github.sha",
+    "github.event.workflow_run.conclusion == 'success'"
+  ]) {
+    assert.ok(
+      concurrency.includes(predicate),
+      `Concurrency group must include the evaluate admission predicate: ${predicate}`
+    );
+  }
+  assert.ok(
+    concurrency.includes("github.event_name != 'workflow_run'"),
+    'Concurrency must preserve cancellation grouping for non-workflow_run events'
+  );
+  assert.ok(
+    concurrency.includes('|| github.run_id'),
+    'Rejected workflow_run completions must use isolated concurrency keys'
   );
 });
 

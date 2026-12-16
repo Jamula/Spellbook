@@ -22,10 +22,12 @@ with `code-quality: write`.
 
 The automode caller also reevaluates read-only shadow receipts after successful
 `Build Spellbook` and `CodeQL` workflow runs. A post-check run is admitted only
-when the triggering run belongs to `Jamula/Spellbook`, targets `main`, matches
-the exact current `github.sha`, and completed successfully. This gives the
-initial push-time receipt a later exact-head health check after required work
-finishes; it does not enable live dispatch or merge behavior.
+for a successful, same-repository `Build Spellbook` `push` or managed CodeQL
+`dynamic` event that targets `main` and matches the exact current `github.sha`.
+Rejected or stale completion events use isolated concurrency keys so they
+cannot cancel an admitted refresh. This gives the initial push-time receipt a
+later exact-head health check after required work finishes; it does not enable
+live dispatch or merge behavior.
 
 The synthetic shadow replay is pinned separately, does not consume the
 consumer policy, and does not observe the automode/telemetry stop inputs or
