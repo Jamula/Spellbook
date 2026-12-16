@@ -22,8 +22,9 @@ with `code-quality: write`.
 
 The automode caller also reevaluates read-only shadow receipts after successful
 `Build Spellbook` and `CodeQL` workflow runs. A post-check run is admitted only
-for a successful, same-repository `Build Spellbook` `push` or managed CodeQL
-`dynamic` event that targets `main` and matches the exact current `github.sha`.
+for a successful, same-repository `Build Spellbook` `push` or
+`workflow_dispatch`, or the managed CodeQL workflow's `dynamic` event, that
+targets `main` and matches the exact current `github.sha`.
 Rejected or stale completion events use isolated concurrency keys so they
 cannot cancel an admitted refresh. This gives the initial push-time receipt a
 later exact-head health check after required work finishes; it does not enable

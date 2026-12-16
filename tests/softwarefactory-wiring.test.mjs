@@ -3263,10 +3263,13 @@ test('policy validation runs for merge queue candidates without shadow evaluatio
     '(',
     '(',
     "github.event.workflow_run.name == 'Build Spellbook' &&",
-    "github.event.workflow_run.event == 'push'",
+    '(',
+    "github.event.workflow_run.event == 'push' ||",
+    "github.event.workflow_run.event == 'workflow_dispatch'",
+    ')',
     ') ||',
     '(',
-    "github.event.workflow_run.name == 'CodeQL' &&",
+    "github.event.workflow_run.workflow_id == 410513992 &&",
     "github.event.workflow_run.event == 'dynamic'",
     ')',
     ') &&',
@@ -3289,8 +3292,8 @@ test('automode refreshes exact main shadow evidence only after successful requir
   )?.[1];
   assert.ok(concurrency, 'Missing automode concurrency group');
   for (const predicate of [
-    "github.event.workflow_run.name == 'Build Spellbook' && github.event.workflow_run.event == 'push'",
-    "github.event.workflow_run.name == 'CodeQL' && github.event.workflow_run.event == 'dynamic'",
+    "github.event.workflow_run.name == 'Build Spellbook' && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')",
+    "github.event.workflow_run.workflow_id == 410513992 && github.event.workflow_run.event == 'dynamic'",
     "github.event.workflow_run.head_repository.full_name == 'Jamula/Spellbook'",
     "github.event.workflow_run.head_branch == 'main'",
     "github.event.workflow_run.head_sha == github.sha",
