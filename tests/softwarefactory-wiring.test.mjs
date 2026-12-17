@@ -3211,7 +3211,10 @@ test('read-only evaluators never execute consumer PR code with write permissions
 
   const automodePath = '.github/workflows/softwarefactory-automode.yml';
   const automode = read(automodePath);
-  assert.match(automode, /^permissions:\n  contents: read\n  pull-requests: read\n  checks: read$/m);
+  assert.match(
+    automode,
+    /^permissions:\n  contents: read\n  pull-requests: read\n  checks: read$/m
+  );
   assert.doesNotMatch(
     automode,
     /ref:[ \t]*main(?:[ \t]+#.*)?$/m
@@ -3288,7 +3291,7 @@ test('automode refreshes exact main shadow evidence only after successful requir
     /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL\]\n    branches: \[main\]\n    types: \[completed\]$/m
   );
   const concurrency = automode.match(
-    /^concurrency:\n  group: (.+)\n  cancel-in-progress: true$/m
+    /^concurrency:\n  group: (.+)\n  cancel-in-progress: \$\{\{ github\.event_name != 'workflow_run' \}\}$/m
   )?.[1];
   assert.ok(concurrency, 'Missing automode concurrency group');
   for (const predicate of [

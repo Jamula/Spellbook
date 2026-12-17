@@ -26,9 +26,10 @@ for a successful, same-repository `Build Spellbook` `push` or
 `workflow_dispatch`, or the managed CodeQL workflow's `dynamic` event, that
 targets `main` and matches the exact current `github.sha`.
 Rejected or stale completion events use isolated concurrency keys so they
-cannot cancel an admitted refresh. This gives the initial push-time receipt a
-later exact-head health check after required work finishes; it does not enable
-live dispatch or merge behavior.
+cannot cancel an admitted refresh, and admitted completion events queue rather
+than cancel another refresh already in progress. This gives the initial
+push-time receipt a later exact-head health check after required work finishes;
+it does not enable live dispatch or merge behavior.
 
 The synthetic shadow replay is pinned separately, does not consume the
 consumer policy, and does not observe the automode/telemetry stop inputs or
