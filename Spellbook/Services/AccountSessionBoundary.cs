@@ -1694,6 +1694,7 @@ public sealed class AccountSessionBoundary
         {
             if (!ownsPendingCleanupRecovery)
                 return !pendingCleanupPersistenceFailed &&
+                    !inheritedPendingCleanupRecovery &&
                     !HasOutstandingCleanupWorkLocked();
             if (inheritedPendingCleanupRecovery)
                 return false;
