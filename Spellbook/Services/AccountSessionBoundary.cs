@@ -1693,9 +1693,7 @@ public sealed class AccountSessionBoundary
         lock (revocationSync)
         {
             if (!ownsPendingCleanupRecovery)
-                return !pendingCleanupPersistenceFailed &&
-                    !inheritedPendingCleanupRecovery &&
-                    !HasOutstandingCleanupWorkLocked();
+                return false;
             if (inheritedPendingCleanupRecovery)
                 return false;
             expectedGeneration = cleanupRecoveryGeneration;

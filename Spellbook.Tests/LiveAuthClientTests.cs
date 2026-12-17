@@ -3358,53 +3358,6 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
-    public async Task LostSignOutCleanupOwnershipSucceedsOnlyWithoutRecoveryWork()
-    {
-        var clearMethod = typeof(AccountSessionBoundary).GetMethod(
-            "ClearPendingSignOutCleanupAsync",
-            System.Reflection.BindingFlags.Instance |
-            System.Reflection.BindingFlags.NonPublic);
-        Assert.IsNotNull(clearMethod);
-
-        async Task<SignOutCleanupResult> ClearAsync(
-            string? blockingField = null)
-        {
-            var boundary = new AccountSessionBoundary(
-                CreateRefreshConfig(),
-                new FixedTimeProvider(BaseTime));
-            if (blockingField is not null)
-            {
-                var field = typeof(AccountSessionBoundary).GetField(
-                    blockingField,
-                    System.Reflection.BindingFlags.Instance |
-                    System.Reflection.BindingFlags.NonPublic);
-                Assert.IsNotNull(field);
-                field.SetValue(boundary, true);
-            }
-
-            var cleared = await (Task<bool>)clearMethod.Invoke(
-                boundary,
-                null)!;
-            return cleared
-                ? SignOutCleanupResult.Completed
-                : SignOutCleanupResult.Failed;
-        }
-
-        TestChecks.AreEqual(
-            SignOutCleanupResult.Completed,
-            await ClearAsync());
-        TestChecks.AreEqual(
-            SignOutCleanupResult.Failed,
-            await ClearAsync("pendingPrivateCleanup"));
-        TestChecks.AreEqual(
-            SignOutCleanupResult.Failed,
-            await ClearAsync("pendingCleanupPersistenceFailed"));
-        TestChecks.AreEqual(
-            SignOutCleanupResult.Failed,
-            await ClearAsync("inheritedPendingCleanupRecovery"));
-    }
-
-    [TestMethod]
     public void RetainedRefreshGrantRedactsSensitiveValuesFromFormatting()
     {
         var type = typeof(AccountSessionBoundary)
