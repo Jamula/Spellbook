@@ -45,6 +45,10 @@ The reusable workflows themselves read the policy from the default branch, so
 their green PR runs do not prove that the proposed policy has been loaded by
 those workflows.
 
+The Blazor project keeps the `WebAssembly` and ILLink workload pack versions
+at the .NET SDK's bundled patch level. This prevents a preinstalled newer host
+runtime from changing implicit package references during locked restore.
+
 The Live Board caller deploys only a verified bundle from `main`; enabling it
 does not itself establish a working GitHub Pages site. The owner opted in to
 local learning receipts. The pinned telemetry implementation stores sanitized
