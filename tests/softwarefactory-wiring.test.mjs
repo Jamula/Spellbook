@@ -3267,32 +3267,11 @@ test('policy validation runs for merge queue candidates without shadow evaluatio
   assert.match(automode, /^  merge_group:$/m);
   const evaluate = automode.split('\n  evaluate:\n')[1];
   assert.ok(evaluate, 'Missing evaluate job');
-  const condition = evaluate.match(/^    if: >-\n((?:      .+\n)+)/m)?.[1];
-  assert.ok(condition, 'Missing evaluate job condition');
-  assert.deepEqual(condition.trim().split('\n').map(line => line.trim()), [
-    "(github.event_name != 'merge_group' && github.event_name != 'workflow_run') ||",
-    '(',
-    "github.repository == 'Jamula/Spellbook' &&",
-    "github.repository_id == '1448979947' &&",
-    '(',
-    '(',
-    "github.event.workflow_run.name == 'Build Spellbook' &&",
-    '(',
-    "github.event.workflow_run.event == 'push' ||",
-    "github.event.workflow_run.event == 'workflow_dispatch'",
-    ')',
-    ') ||',
-    '(',
-    "github.event.workflow_run.workflow_id == 410513992 &&",
-    "github.event.workflow_run.event == 'dynamic'",
-    ')',
-    ') &&',
-    "github.event.workflow_run.head_repository.full_name == 'Jamula/Spellbook' &&",
-    "github.event.workflow_run.head_branch == 'main' &&",
-    "github.event.workflow_run.head_sha == github.sha &&",
-    "github.event.workflow_run.conclusion == 'success'",
-    ')'
-  ]);
+  assert.equal(
+    scalarValue(evaluate, 'if', 4),
+    "github.event_name != 'merge_group'",
+    'The final queued workflow_run must still evaluate current main health'
+  );
 });
 
 test('automode refreshes exact main shadow evidence only after successful required workflows', () => {

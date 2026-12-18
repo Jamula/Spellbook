@@ -20,17 +20,19 @@ Node wiring test, but its token remains read-only. Other workflows are
 outside this guarantee: for example, `build.yml` executes pull-request tests
 with `code-quality: write`.
 
-The automode caller also reevaluates read-only shadow receipts after successful
-`Build Spellbook` and `CodeQL` workflow runs. A post-check run is admitted only
-for a successful, same-repository `Build Spellbook` `push` or
-`workflow_dispatch`, or the managed CodeQL workflow's `dynamic` event, that
-targets `main` and matches the exact current `github.sha`.
+The automode caller also reevaluates read-only shadow receipts after
+`Build Spellbook` and `CodeQL` workflow runs. Its read-only evaluator still
+requires current main health and every configured exact-head gate, so stale or
+failed upstream completions cannot bypass validation.
 All completion events for the same main ref share one concurrency group, so
 rejected validation cannot overlap and poison an admitted refresh with pending
 observer evidence. Admitted completions and manual workflow dispatches queue
 rather than cancel another refresh already in progress. This gives the initial
-push-time receipt a later exact-head health check after required work finishes;
-it does not enable live dispatch or merge behavior.
+push-time receipt a later exact-head health check after required work finishes.
+Because GitHub retains only one pending run per concurrency group, the final
+queued completion always evaluates current main instead of losing the only
+refresh behind a later stale event. It does not enable live dispatch or merge
+behavior.
 
 The synthetic shadow replay is pinned separately, does not consume the
 consumer policy, and does not observe the automode/telemetry stop inputs or
