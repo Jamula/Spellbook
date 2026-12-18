@@ -3281,7 +3281,7 @@ test('automode refreshes exact main shadow evidence only after successful requir
     /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL\]\n    branches: \[main\]\n    types: \[completed\]$/m
   );
   const concurrency = automode.match(
-    /^concurrency:\n  group: (.+)\n  cancel-in-progress: \$\{\{ github\.event_name != 'workflow_run' && github\.event_name != 'workflow_dispatch' \}\}$/m
+    /^concurrency:\n  group: (.+)\n  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group' \}\}$/m
   )?.[1];
   assert.ok(concurrency, 'Missing automode concurrency group');
   assert.equal(
@@ -3290,8 +3290,8 @@ test('automode refreshes exact main shadow evidence only after successful requir
     'Every workflow_run completion for the same main ref must queue together'
   );
   assert.ok(
-    automode.includes("cancel-in-progress: ${{ github.event_name != 'workflow_run' && github.event_name != 'workflow_dispatch' }}"),
-    'Concurrency must preserve cancellation grouping for PR and push events'
+    automode.includes("cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}"),
+    'Only replaceable proposal and merge-group validations may cancel in progress'
   );
 });
 

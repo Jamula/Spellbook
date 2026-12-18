@@ -139,6 +139,18 @@ test('mobile WebKit loads Spellbook with PWA metadata and local icon', async () 
   }
 });
 
+test('fresh iPhone WebKit launch renders with service workers enabled without a reload', async () => {
+  const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin });
+  const page = await context.newPage();
+  try {
+    await page.goto('/', { waitUntil: 'domcontentloaded' });
+    await page.getByRole('button', { name: 'Create deck' }).waitFor({ timeout: 30000 });
+    await page.evaluate(async () => navigator.serviceWorker.ready);
+  } finally {
+    await context.close();
+  }
+});
+
 test('iPhone WebKit loads the installed app shell offline and preserves local edits', async () => {
   const offlineOrigin = 'http://127.0.0.1:4181';
   let server = startStaticServer(4181);

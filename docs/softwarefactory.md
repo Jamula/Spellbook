@@ -27,7 +27,9 @@ failed upstream completions cannot bypass validation.
 All completion events for the same main ref share one concurrency group, so
 rejected validation cannot overlap and poison an admitted refresh with pending
 observer evidence. Admitted completions and manual workflow dispatches queue
-rather than cancel another refresh already in progress. This gives the initial
+rather than cancel another refresh already in progress. Main push runs,
+including reruns, use the same non-cancelling behavior; only replaceable pull
+request and merge-group validations cancel in progress. This gives the initial
 push-time receipt a later exact-head health check after required work finishes.
 Because GitHub retains only one pending run per concurrency group, the final
 queued completion always evaluates current main instead of losing the only
