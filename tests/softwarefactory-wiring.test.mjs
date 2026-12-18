@@ -2616,6 +2616,13 @@ test('consumer policy keeps the requested safeguards for the selected configurat
   }
 });
 
+test('consumer app uses the bundled runtime patch for locked restore', () => {
+  assert.match(
+    readFileSync(join(root, 'Spellbook/Spellbook.csproj'), 'utf8'),
+    /<TargetLatestRuntimePatch>false<\/TargetLatestRuntimePatch>/
+  );
+});
+
 test('all factory callers use one immutable matching pin and valid independent enablement', () => {
   const pins = [];
   for (const [workflow, path] of Object.entries(workflowPaths)) {
