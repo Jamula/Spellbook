@@ -4,7 +4,7 @@
     <Version>0.1.1</Version>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <TargetLatestRuntimePatch>false</TargetLatestRuntimePatch>
+    <RuntimeFrameworkVersion>10.0.15</RuntimeFrameworkVersion>
     <ServiceWorkerAssetsManifest>service-worker-assets.js</ServiceWorkerAssetsManifest>
   </PropertyGroup>
   <Target Name="PinBundledWorkloadPacks" BeforeTargets="ProcessFrameworkReferences">

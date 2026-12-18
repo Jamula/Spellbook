@@ -2618,7 +2618,7 @@ test('consumer policy keeps the requested safeguards for the selected configurat
 
 test('consumer app uses the bundled runtime patch for locked restore', () => {
   const project = readFileSync(join(root, 'Spellbook/Spellbook.csproj'), 'utf8');
-  assert.match(project, /<TargetLatestRuntimePatch>false<\/TargetLatestRuntimePatch>/);
+  assert.match(project, /<RuntimeFrameworkVersion>10\.0\.15<\/RuntimeFrameworkVersion>/);
   assert.match(
     project,
     /<Target Name="PinBundledWorkloadPacks" BeforeTargets="ProcessFrameworkReferences">/
