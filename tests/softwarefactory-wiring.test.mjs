@@ -3291,7 +3291,7 @@ test('automode refreshes exact main shadow evidence only after successful requir
     /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL\]\n    branches: \[main\]\n    types: \[completed\]$/m
   );
   const concurrency = automode.match(
-    /^concurrency:\n  group: (.+)\n  cancel-in-progress: \$\{\{ github\.event_name != 'workflow_run' \}\}$/m
+    /^concurrency:\n  group: (.+)\n  cancel-in-progress: \$\{\{ github\.event_name != 'workflow_run' && github\.event_name != 'workflow_dispatch' \}\}$/m
   )?.[1];
   assert.ok(concurrency, 'Missing automode concurrency group');
   for (const predicate of [
@@ -3309,7 +3309,7 @@ test('automode refreshes exact main shadow evidence only after successful requir
   }
   assert.ok(
     concurrency.includes("github.event_name != 'workflow_run'"),
-    'Concurrency must preserve cancellation grouping for non-workflow_run events'
+    'Concurrency must preserve cancellation grouping for PR and push events'
   );
   assert.ok(
     concurrency.includes('|| github.run_id'),
