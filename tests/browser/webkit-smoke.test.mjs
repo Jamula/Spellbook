@@ -147,8 +147,7 @@ test('iPhone WebKit loads the installed app shell offline and preserves local ed
     await waitForServer(offlineOrigin, server);
     context = await browser.newContext({ ...devices['iPhone 13'], baseURL: offlineOrigin });
     const page = await context.newPage();
-    await page.goto('/', { waitUntil: 'domcontentloaded' });
-    await page.getByRole('button', { name: 'Create deck' }).waitFor({ timeout: 30000 });
+    await openAppReady(page);
     const workerUrl = await page.evaluate(async () => {
       const registration = await Promise.race([
         navigator.serviceWorker.ready,
