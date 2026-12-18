@@ -3294,26 +3294,14 @@ test('automode refreshes exact main shadow evidence only after successful requir
     /^concurrency:\n  group: (.+)\n  cancel-in-progress: \$\{\{ github\.event_name != 'workflow_run' && github\.event_name != 'workflow_dispatch' \}\}$/m
   )?.[1];
   assert.ok(concurrency, 'Missing automode concurrency group');
-  for (const predicate of [
-    "github.event.workflow_run.name == 'Build Spellbook' && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')",
-    "github.event.workflow_run.workflow_id == 410513992 && github.event.workflow_run.event == 'dynamic'",
-    "github.event.workflow_run.head_repository.full_name == 'Jamula/Spellbook'",
-    "github.event.workflow_run.head_branch == 'main'",
-    "github.event.workflow_run.head_sha == github.sha",
-    "github.event.workflow_run.conclusion == 'success'"
-  ]) {
-    assert.ok(
-      concurrency.includes(predicate),
-      `Concurrency group must include the evaluate admission predicate: ${predicate}`
-    );
-  }
-  assert.ok(
-    concurrency.includes("github.event_name != 'workflow_run'"),
-    'Concurrency must preserve cancellation grouping for PR and push events'
+  assert.equal(
+    concurrency,
+    "${{ github.workflow }}-${{ (github.event_name == 'workflow_run' && github.ref) || github.event.pull_request.number || github.ref }}",
+    'Every workflow_run completion for the same main ref must queue together'
   );
   assert.ok(
-    concurrency.includes('|| github.run_id'),
-    'Rejected workflow_run completions must use isolated concurrency keys'
+    automode.includes("cancel-in-progress: ${{ github.event_name != 'workflow_run' && github.event_name != 'workflow_dispatch' }}"),
+    'Concurrency must preserve cancellation grouping for PR and push events'
   );
 });
 

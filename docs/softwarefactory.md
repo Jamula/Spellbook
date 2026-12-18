@@ -25,12 +25,12 @@ The automode caller also reevaluates read-only shadow receipts after successful
 for a successful, same-repository `Build Spellbook` `push` or
 `workflow_dispatch`, or the managed CodeQL workflow's `dynamic` event, that
 targets `main` and matches the exact current `github.sha`.
-Rejected or stale completion events use isolated concurrency keys so they
-cannot cancel an admitted refresh, and admitted completion events queue rather
-than cancel another refresh already in progress. Manual workflow dispatches on
-the same main ref also queue rather than cancel an admitted refresh. This gives
-the initial push-time receipt a later exact-head health check after required
-work finishes; it does not enable live dispatch or merge behavior.
+All completion events for the same main ref share one concurrency group, so
+rejected validation cannot overlap and poison an admitted refresh with pending
+observer evidence. Admitted completions and manual workflow dispatches queue
+rather than cancel another refresh already in progress. This gives the initial
+push-time receipt a later exact-head health check after required work finishes;
+it does not enable live dispatch or merge behavior.
 
 The synthetic shadow replay is pinned separately, does not consume the
 consumer policy, and does not observe the automode/telemetry stop inputs or
