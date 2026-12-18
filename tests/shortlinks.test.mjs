@@ -7,13 +7,16 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = (relativePath) => readFileSync(join(root, relativePath), 'utf8').replace(/\r\n/g, '\n');
 
-test('shortlinks/_redirects preserves the /spellbook 302 redirect to the direct Pages URL', () => {
+test('shortlinks/_redirects preserves Spellbook and Singapore trip 302 redirects', () => {
   const rules = read('shortlinks/_redirects')
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith('#'));
 
-  assert.deepEqual(rules, ['/spellbook https://spellbook-ag4.pages.dev/ 302']);
+  assert.deepEqual(rules, [
+    '/spellbook https://spellbook-ag4.pages.dev/ 302',
+    '/singapore https://singapore-trip-december-2026.cyrusj.chatgpt.site/ 302',
+  ]);
 });
 
 test('shortlinks/index.html links to /spellbook with no external links or scripts', () => {
