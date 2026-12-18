@@ -7,6 +7,16 @@
     <TargetLatestRuntimePatch>false</TargetLatestRuntimePatch>
     <ServiceWorkerAssetsManifest>service-worker-assets.js</ServiceWorkerAssetsManifest>
   </PropertyGroup>
+  <Target Name="PinBundledWorkloadPacks" BeforeTargets="ProcessFrameworkReferences">
+    <ItemGroup>
+      <KnownILLinkPack
+        Update="Microsoft.NET.ILLink.Tasks"
+        ILLinkPackVersion="10.0.15" />
+      <KnownWebAssemblySdkPack
+        Update="Microsoft.NET.Sdk.WebAssembly.Pack"
+        WebAssemblySdkPackVersion="10.0.15" />
+    </ItemGroup>
+  </Target>
   <ItemGroup>
     <ServiceWorker Include="wwwroot\service-worker.js" PublishedContent="wwwroot\service-worker.published.js" />
   </ItemGroup>

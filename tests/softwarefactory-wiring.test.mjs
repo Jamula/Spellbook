@@ -2617,10 +2617,14 @@ test('consumer policy keeps the requested safeguards for the selected configurat
 });
 
 test('consumer app uses the bundled runtime patch for locked restore', () => {
+  const project = readFileSync(join(root, 'Spellbook/Spellbook.csproj'), 'utf8');
+  assert.match(project, /<TargetLatestRuntimePatch>false<\/TargetLatestRuntimePatch>/);
   assert.match(
-    readFileSync(join(root, 'Spellbook/Spellbook.csproj'), 'utf8'),
-    /<TargetLatestRuntimePatch>false<\/TargetLatestRuntimePatch>/
+    project,
+    /<Target Name="PinBundledWorkloadPacks" BeforeTargets="ProcessFrameworkReferences">/
   );
+  assert.match(project, /ILLinkPackVersion="10\.0\.15"/);
+  assert.match(project, /WebAssemblySdkPackVersion="10\.0\.15"/);
 });
 
 test('all factory callers use one immutable matching pin and valid independent enablement', () => {
