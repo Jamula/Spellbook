@@ -145,7 +145,11 @@ test('fresh iPhone WebKit launch renders with service workers enabled without a 
   try {
     await page.goto('/', { waitUntil: 'domcontentloaded' });
     await page.getByRole('button', { name: 'Create deck' }).waitFor({ timeout: 30000 });
-    await page.evaluate(async () => navigator.serviceWorker.ready);
+    await page.evaluate(async () => Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise((_, reject) => setTimeout(
+        () => reject(new Error('Service worker did not become ready.')), 60000))
+    ]));
   } finally {
     await context.close();
   }
