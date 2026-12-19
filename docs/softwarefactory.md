@@ -20,6 +20,22 @@ Node wiring test, but its token remains read-only. Other workflows are
 outside this guarantee: for example, `build.yml` executes pull-request tests
 with `code-quality: write`.
 
+The automode caller also reevaluates read-only shadow receipts after
+`Build Spellbook` and `CodeQL` workflow runs. Its read-only evaluator still
+requires current main health and every configured exact-head gate, so stale or
+failed upstream completions cannot bypass validation.
+All completion events for the same main ref share one concurrency group, so
+rejected validation cannot overlap and poison an admitted refresh with pending
+observer evidence. Admitted completions and manual workflow dispatches queue
+rather than cancel another refresh already in progress. Main push runs,
+including reruns, use the same non-cancelling behavior; only replaceable pull
+request and merge-group validations cancel in progress. This gives the initial
+push-time receipt a later exact-head health check after required work finishes.
+Because GitHub retains only one pending run per concurrency group, the final
+queued completion always evaluates current main instead of losing the only
+refresh behind a later stale event. It does not enable live dispatch or merge
+behavior.
+
 The synthetic shadow replay is pinned separately, does not consume the
 consumer policy, and does not observe the automode/telemetry stop inputs or
 `FACTORY_KILL_SWITCH`. It runs the pinned factory's synthetic tests with
@@ -32,6 +48,12 @@ validates the proposed merge tree's policy using that pinned factory validator.
 The reusable workflows themselves read the policy from the default branch, so
 their green PR runs do not prove that the proposed policy has been loaded by
 those workflows.
+
+The Blazor project uses runtime and `WebAssembly`/ILLink workload pack patch
+`10.0.15`, the servicing version bundled with the pinned .NET SDK
+`10.0.404`. This prevents a preinstalled newer host runtime from changing
+implicit package references during locked restore without disabling runtime
+servicing updates by default.
 
 The Live Board caller deploys only a verified bundle from `main`; enabling it
 does not itself establish a working GitHub Pages site. The owner opted in to

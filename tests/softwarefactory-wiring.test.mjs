@@ -2616,6 +2616,21 @@ test('consumer policy keeps the requested safeguards for the selected configurat
   }
 });
 
+test('consumer app uses the bundled runtime patch for locked restore', () => {
+  const project = readFileSync(join(root, 'Spellbook/Spellbook.csproj'), 'utf8');
+  const globalJson = JSON.parse(
+    readFileSync(join(root, 'global.json'), 'utf8')
+  );
+  assert.equal(globalJson.sdk.version, '10.0.404');
+  assert.match(project, /<RuntimeFrameworkVersion>10\.0\.15<\/RuntimeFrameworkVersion>/);
+  assert.match(
+    project,
+    /<Target Name="PinBundledWorkloadPacks" BeforeTargets="ProcessFrameworkReferences">/
+  );
+  assert.match(project, /ILLinkPackVersion="10\.0\.15"/);
+  assert.match(project, /WebAssemblySdkPackVersion="10\.0\.15"/);
+});
+
 test('all factory callers use one immutable matching pin and valid independent enablement', () => {
   const pins = [];
   for (const [workflow, path] of Object.entries(workflowPaths)) {
@@ -3211,7 +3226,10 @@ test('read-only evaluators never execute consumer PR code with write permissions
 
   const automodePath = '.github/workflows/softwarefactory-automode.yml';
   const automode = read(automodePath);
-  assert.match(automode, /^permissions:\n  contents: read\n  pull-requests: read\n  checks: read$/m);
+  assert.match(
+    automode,
+    /^permissions:\n  contents: read\n  pull-requests: read\n  checks: read$/m
+  );
   assert.doesNotMatch(
     automode,
     /ref:[ \t]*main(?:[ \t]+#.*)?$/m
@@ -3251,7 +3269,34 @@ test('read-only evaluators never execute consumer PR code with write permissions
 test('policy validation runs for merge queue candidates without shadow evaluation', () => {
   const automode = read(workflowPaths['reusable-automode-enqueue.yml']);
   assert.match(automode, /^  merge_group:$/m);
-  assert.match(automode, /^  evaluate:\n    if: github\.event_name != 'merge_group'$/m);
+  const evaluate = automode.split('\n  evaluate:\n')[1];
+  assert.ok(evaluate, 'Missing evaluate job');
+  assert.equal(
+    scalarValue(evaluate, 'if', 4),
+    "github.event_name != 'merge_group'",
+    'The final queued workflow_run must still evaluate current main health'
+  );
+});
+
+test('automode refreshes exact main shadow evidence only after successful required workflows', () => {
+  const automode = read(workflowPaths['reusable-automode-enqueue.yml']);
+  assert.match(
+    automode,
+    /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL\]\n    branches: \[main\]\n    types: \[completed\]$/m
+  );
+  const concurrency = automode.match(
+    /^concurrency:\n  group: (.+)\n  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group' \}\}$/m
+  )?.[1];
+  assert.ok(concurrency, 'Missing automode concurrency group');
+  assert.equal(
+    concurrency,
+    "${{ github.workflow }}-${{ (github.event_name == 'workflow_run' && github.ref) || github.event.pull_request.number || github.ref }}",
+    'Every workflow_run completion for the same main ref must queue together'
+  );
+  assert.ok(
+    automode.includes("cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}"),
+    'Only replaceable proposal and merge-group validations may cancel in progress'
+  );
 });
 
 test('Pages deployment requires the verified main-branch bundle', () => {
