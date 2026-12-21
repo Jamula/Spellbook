@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -436,10 +437,14 @@ public sealed class CoverageGapTests
             backing.LoadRecoveryDraftsAsync("alice"));
         StringAssert.Contains(error.Message, "does not match");
 
-        var fresh = new DeckStoreLocalBackingStore(new DeckStore(new DictionaryJsRuntime()), new DictionaryJsRuntime());
+        var freshJs = new DictionaryJsRuntime();
+        var fresh = new DeckStoreLocalBackingStore(new DeckStore(freshJs), freshJs);
         await fresh.DeleteRecoveryDraftAsync(
             "alice",
             new PrivateDeckSyncService.RecoveryDraft("retry", null, null, new Deck { Name = "Gone" }, Now));
+
+        var removal = freshJs.Invocations.Single(call => call.Identifier == "spellbookStorage.remove");
+        Assert.AreEqual(RecoveryDraftStorageKey("alice", "retry"), removal.Arguments[0]);
     }
 
     [TestMethod]
@@ -488,16 +493,44 @@ public sealed class CoverageGapTests
         var panel = context.Render<AccountStoragePanel>();
         var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
         var item = new MigrationPlanItem(new Deck { Name = "Local" }, null, null, MigrationAction.UploadNew, "new");
+        var preview = new MigrationPreview(Alice.OwnerId, [item], 1, 0, 0, 0);
+        Assert.IsFalse((bool)typeof(AccountStoragePanel).GetMethod("HasValidMigrationTargets", flags)!
+            .Invoke(panel.Instance, null)!, "A missing preview is not a confirmable migration.");
+        var selectedActions = (Dictionary<int, MigrationAction>)typeof(AccountStoragePanel)
+            .GetField("selectedActions", flags)!.GetValue(panel.Instance)!;
+        selectedActions[item.ItemIndex] = MigrationAction.UploadNew;
+        typeof(AccountStoragePanel).GetField("migrationPreview", flags)!.SetValue(panel.Instance, preview);
 
         typeof(AccountStoragePanel).GetMethod("UpdateDecision", flags)!
-            .Invoke(panel.Instance, [0, item, "not-a-migration-action"]);
-        Assert.IsFalse((bool)typeof(AccountStoragePanel).GetMethod("HasValidMigrationTargets", flags)!
+            .Invoke(panel.Instance, [item.ItemIndex, item, "not-a-migration-action"]);
+
+        Assert.AreEqual(1, selectedActions.Count);
+        Assert.AreEqual(MigrationAction.UploadNew, selectedActions[item.ItemIndex]);
+        Assert.IsTrue((bool)typeof(AccountStoragePanel).GetMethod("HasValidMigrationTargets", flags)!
             .Invoke(panel.Instance, null)!);
 
+        var calls = 0;
         var guarded = typeof(AccountStoragePanel).GetMethod("RunGuardedAsync", flags)!;
-        await (Task)guarded.Invoke(panel.Instance, [new Func<long, Task>(_ => Task.CompletedTask), 99L])!;
+        await (Task)guarded.Invoke(panel.Instance, [new Func<long, Task>(_ =>
+        {
+            calls++;
+            return Task.CompletedTask;
+        }), 99L])!;
         panel.Instance.GetType().GetField("busy", flags)!.SetValue(panel.Instance, true);
-        await (Task)guarded.Invoke(panel.Instance, [new Func<long, Task>(_ => Task.CompletedTask), null])!;
+        await (Task)guarded.Invoke(panel.Instance, [new Func<long, Task>(_ =>
+        {
+            calls++;
+            return Task.CompletedTask;
+        }), null])!;
+        Assert.AreEqual(0, calls);
+
+        panel.Instance.GetType().GetField("busy", flags)!.SetValue(panel.Instance, false);
+        await (Task)guarded.Invoke(panel.Instance, [new Func<long, Task>(_ =>
+        {
+            calls++;
+            return Task.CompletedTask;
+        }), null])!;
+        Assert.AreEqual(1, calls);
     }
 
     [TestMethod]
@@ -506,9 +539,20 @@ public sealed class CoverageGapTests
         using var context = new BunitContext();
         var first = new AccountSessionBoundary();
         var second = new AccountSessionBoundary();
+        var identity = AccountIdentity.Create("https://spellbook-test.example/", "auth0|bob", "Bob");
         var page = context.Render<AccountControls>(parameters => parameters.Add(component => component.Session, first));
         page.Render(parameters => parameters.Add(component => component.Session, second));
-        Assert.IsFalse(string.IsNullOrWhiteSpace(page.Markup));
+
+        Assert.IsFalse(HasAccountControlsSubscriber(first));
+        Assert.IsTrue(HasAccountControlsSubscriber(second));
+
+        var expiresAt = DateTimeOffset.UtcNow.AddHours(1);
+        first.CompleteSignIn(identity, expiresAt, accessToken: "token");
+        Assert.IsFalse(page.Markup.Contains("Signed in as"));
+
+        second.CompleteSignIn(identity, expiresAt, accessToken: "token");
+        page.WaitForAssertion(() => Assert.IsTrue(page.Markup.Contains("Signed in as")));
+        Assert.IsTrue(page.Markup.Contains("Bob"));
     }
 
     private static async Task<AnalyticsConsentService> RunInitializeRace(
@@ -542,6 +586,20 @@ public sealed class CoverageGapTests
         var service = new AnalyticsConsentService(js, configuration);
         js.Service = service;
         return await service.DeclineOrRevokeAsync();
+    }
+
+    private static string RecoveryDraftStorageKey(string ownerId, string retryKey)
+    {
+        static string Hash(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+        return $"spellbook.private-draft.v1.{Hash(ownerId)}.{Hash(retryKey)}";
+    }
+
+    private static bool HasAccountControlsSubscriber(AccountSessionBoundary boundary)
+    {
+        var handlers = typeof(AccountSessionBoundary)
+            .GetField("SessionChanged", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)?
+            .GetValue(boundary) as Delegate;
+        return handlers?.GetInvocationList().Any(handler => handler.Target is AccountControls) == true;
     }
 
     private static string RefreshJson(AccountIdentity identity, object expiresIn, bool includeIssuer, bool includeSubject)
@@ -619,6 +677,7 @@ public sealed class CoverageGapTests
     {
         private readonly Dictionary<string, string?> values = new(StringComparer.Ordinal);
         private string[] keys = [];
+        public List<(string Identifier, object?[] Arguments)> Invocations { get; } = [];
 
         public void SetKeys(string[] storageKeys) => keys = storageKeys;
         public void SetValue(string key, string? value) => values[key] = value;
@@ -628,6 +687,7 @@ public sealed class CoverageGapTests
 
         public ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
         {
+            Invocations.Add((identifier, args ?? []));
             object? result = identifier switch
             {
                 "spellbookStorage.keys" => keys,
