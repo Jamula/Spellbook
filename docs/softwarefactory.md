@@ -3,9 +3,28 @@
 Spellbook's [#103](https://github.com/Jamula/Spellbook/issues/103) wiring uses
 `mode: "shadow"` and `killSwitch: false`, with all three reusable-workflow
 callers enabled. The pinned automode workflow only evaluates in read-only
-shadow mode; it does not enqueue or merge pull requests. The caller does not
-yet supply the exact-head coverage evidence needed for eligible shadow
-decisions.
+shadow mode; it does not enqueue or merge pull requests. The default-branch
+coverage collector reads the exact-head `spellbook-coverage` artifact from a
+successful same-repository `Build Spellbook` pull-request run. It verifies the
+`Test coverage` job and artifact head, then passes measured application counts
+to the pinned evaluator as one component (`spellbook`). Missing, failed, fork,
+or stale evidence is not fabricated; malformed reports are omitted with a
+diagnostic. The collector is checked out from the trusted default branch, not
+the proposed PR, and has only read permissions. The proposed PR separately
+runs its collector tests. The first rollout PR can report unverified coverage
+until this collector is present on `main`. This does not bypass review,
+checks, native queue protections, or a Stage 2 owner gate.
+GitHub retains same-named artifacts across reruns; only an artifact created
+during the latest successful `Test coverage` job attempt is eligible.
+
+The organization [profile](https://github.com/Jamula/.github/blob/main/profile/README.md)
+puts people in control of agent actions, makes decisions traceable through
+issues/PRs/tests, favors provider choice and low cost, and excludes personal
+information and credentials from public reports. The [open organization
+guidelines](https://github.com/Jamula/.github/pull/2) are documentation, not
+proof of live organization settings; repository-specific protections below
+remain authoritative. No live organization Copilot instruction setting is
+inferred from either source.
 
 The reusable automode and telemetry workflows consume default-branch policy and
 repository metadata under read-only `GITHUB_TOKEN` permissions. A policy at
@@ -96,14 +115,33 @@ Do not treat the organization hard stops as authorization to activate the
 factory. Verify payer scope, remaining included capacity, applicable metered
 SKUs, and repository attribution before claiming zero incremental spend.
 
-Do not merge the activation change until GitHub Pages and the active ruleset
-are verified, including all six application/security checks plus
-`validate-policy`, independent approval with stale-review dismissal, and
-resolved threads. Verify native squash Merge Queue support and its required
-checks before enabling it. An owner "go" and separate learning consent were
-given for this activation; they are not evidence of working protections or
-billing controls. Recheck production deployment safety and select a bounded,
-non-overlapping pilot before any merge.
+## Current governance evidence
+
+The current `Default-Branch-Ruleset` (`26750893`) was read on 2026-12-21. It
+is active and now contains a native squash Merge Queue (`ALLGREEN`, 60-minute
+check timeout). It requires strict up-to-date status checks for `build`,
+`Test coverage`, `webkit-smoke`, `ios-safari-compat`, `release-readiness`,
+`validate-policy`, and `CodeQL`; it also requires resolved review threads and
+stale-review dismissal. Its live `required_approving_review_count` is **0**,
+and `require_last_push_approval` is **false**; the Spellbook policy still
+requires formal independent exact-head approval. The ruleset therefore does
+not prove a native formal independent-review gate. Older issue comments
+reporting no Merge Queue or one approval are stale; no setting was changed by
+this readiness work. Verify the current rules before relying on them, and do
+not bypass missing independent approval or current checks.
+
+Spellbook [#103](https://github.com/Jamula/Spellbook/issues/103) is closed.
+[PR #159](https://github.com/Jamula/Spellbook/pull/159) is merged (merge commit
+`d7d9145590adaae51d48e4528b6a15a56ad1ef66`); do not recreate it. The shadow
+refresh merged there does not itself establish Stage 2 authorization.
+[Jamula/SoftwareFactory#11](https://github.com/Jamula/SoftwareFactory/issues/11)
+remains the external acceptance issue; no live dispatch, deployment, approval,
+ruleset, credential, billing, or Merge Queue mutation is authorized here.
+Verify separate Spellbook-scoped owner approval, attributable $0/included
+capacity, independent exact-head approval, and a bounded non-overlapping pilot
+before any activation. An owner "go" and separate learning consent were
+recorded for earlier onboarding; they are not evidence of current protections
+or billing controls.
 
 To run the wiring checks locally, point `SOFTWAREFACTORY_DIR` at a checkout of
 the pinned factory revision and run
@@ -121,3 +159,5 @@ configuration, and each reusable caller's `enabled` input disabled
 independently, then runs the full wiring suite against each variant. Every run
 selects its configuration from those files, so the same checks validate
 production and stop paths without a scenario-only override.
+Run `node --test tests/softwarefactory-coverage.test.mjs` for mocked exact-head
+artifact selection, ZIP integrity, and Cobertura parsing without GitHub access.

@@ -3125,9 +3125,49 @@ test('required policy validation is emitted by automode and gates evaluation', (
   assert.ok(evaluate, `${automodePath} is missing the evaluate job`);
   assert.deepEqual(
     jobNeeds(evaluate),
-    ['validate-policy'],
-    'evaluate must depend on the required policy validation'
+    ['validate-policy', 'collect-coverage'],
+    'evaluate must depend on policy validation and trusted coverage collection'
   );
+  assert.equal(
+    jobWithValue(evaluate, 'coverage_evidence_json'),
+    '${{ needs.collect-coverage.outputs.evidence }}',
+    'evaluate must consume only the trusted exact-head coverage output'
+  );
+  const collect = jobs.find(job => job.id === 'collect-coverage');
+  assert.ok(collect, 'Missing exact-head coverage collector');
+  assert.equal(
+    protectedScalarValue(collect.body, 'if', 4, 'coverage collector'),
+    "github.event_name != 'merge_group'",
+    'merge group candidates must retain policy validation without requiring shadow evidence'
+  );
+  const collectSteps = workflowSteps(collect);
+  const checkout = collectSteps.find(step => isCheckoutStep(step.body));
+  assert.ok(checkout, 'Coverage collector must check out the trusted default branch');
+  assert.equal(
+    scalarValue(indentedBlock(checkout.body, 'with', stepFieldIndent(checkout)), 'ref', stepFieldIndent(checkout) + 2),
+    '${{ github.event.repository.default_branch }}',
+    'The coverage collector must not execute proposed PR code'
+  );
+  assertCheckoutCredentialsDisabled(checkout, automodePath);
+  const collectStep = collectSteps.find(step =>
+    step.name === 'Collect exact-head application coverage from successful same-repository PR runs'
+  );
+  assert.ok(
+    collectStep && stepRun(collectStep).includes('node .github/scripts/softwarefactory-coverage.mjs'),
+    'Coverage collector must execute the trusted collection script'
+  );
+  assert.equal(
+    protectedScalarValue(collectStep.body, 'id', stepFieldIndent(collectStep), 'coverage collector'),
+    'coverage',
+    'Coverage collector must publish the output consumed by evaluate'
+  );
+  assert.ok(
+    stepRun(collectStep).includes('evidence=%s\\n'),
+    'Coverage collector must publish the serialized evidence output'
+  );
+  const coverageTest = validationSteps.find(step => step.name === 'Test read-only exact-head coverage collection');
+  assert.ok(coverageTest, 'The proposed wiring job must test the collector');
+  assert.equal(stepRun(coverageTest), 'node --test tests/softwarefactory-coverage.test.mjs');
 
   const factoryPin = jobWithValue(evaluate, 'factory_ref');
   assert.ok(factoryPin, 'evaluate must define its pinned factory_ref');
