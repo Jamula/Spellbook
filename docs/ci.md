@@ -100,7 +100,7 @@ unsuccessful run fails validation. The job has a 15-minute limit; verify per-tes
 if the test or coverage gate fails, provided files were produced. The original
 test command's failed status is preserved. The static site artifact also lasts
 14 days; longer-lived release artifacts belong to the Phase2 release process.
-The existing coverage threshold and GitHub coverage upload remain enforced.
+The existing 97% line and 90% branch coverage threshold remains fail-closed. GitHub coverage upload stays best-effort while Code Quality is intentionally disabled, so an upload error does not fail the required job.
 
 ## Velocity and quality follow-up
 
