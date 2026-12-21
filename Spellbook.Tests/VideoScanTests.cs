@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Bunit;
+using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Forms;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.JSInterop;
@@ -848,6 +849,96 @@ public sealed class VideoScanTests
         context.JSInterop.Setup<JsonElement>("spellbookMedia.scanVideo", _ => true).SetResult(blankScan.RootElement);
         page.FindAll("button").Single(b => b.TextContent == "Scan video for cards").Click();
         page.WaitForAssertion(() => StringAssert.Contains(page.Markup, "tap Play once on the video preview"));
+    }
+
+    [TestMethod]
+    public void OversizedVideoIsRejectedBeforeLocalScanning()
+    {
+        using var context = new BunitContext();
+        context.Services.AddScoped<DeckStore>();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(new[] { new Deck { Name = "Video deck" } }));
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => Assert.IsTrue(page.Markup.Contains("Add a card")));
+
+        var method = typeof(Home).GetMethod("MediaSelected", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        var args = new InputFileChangeEventArgs([new SizedBrowserFile("clip.mp4", "video/mp4", 250_000_001)]);
+        page.InvokeAsync(() =>
+        {
+            ((Task)method!.Invoke(page.Instance, [args])!).GetAwaiter().GetResult();
+            typeof(ComponentBase).GetMethod(
+                "StateHasChanged",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .Invoke(page.Instance, null);
+        }).GetAwaiter().GetResult();
+
+        StringAssert.Contains(page.Markup, "Video exceeds the 250 MB limit.");
+        Assert.AreEqual(0, page.FindAll("#card-video-preview").Count);
+    }
+
+    [TestMethod]
+    public async Task ActiveVideoScanReportsProgressAndSurvivesAFailedCancel()
+    {
+        using var context = new BunitContext();
+        context.Services.AddScoped<DeckStore>();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(new[] { new Deck { Name = "Video deck" } }));
+        context.JSInterop.Setup<string>("spellbookMedia.prepareVideo", _ => true).SetResult("blob:video");
+        var scan = context.JSInterop.Setup<JsonElement>("spellbookMedia.scanVideo", _ => true);
+        context.JSInterop.SetupVoid("spellbookMedia.cancelVideoScan", _ => true)
+            .SetException(new JSException("frame in progress"));
+
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => Assert.IsTrue(page.Markup.Contains("Add a card")));
+        page.FindComponents<InputFile>()[0].UploadFiles(
+            InputFileContent.CreateFromBinary([1], "scan.mp4", contentType: "video/mp4"));
+        page.WaitForAssertion(() => Assert.AreEqual(1, page.FindAll("#card-video-preview").Count));
+
+        var click = page.FindAll("button").Single(button => button.TextContent == "Scan video for cards").ClickAsync();
+        page.WaitForAssertion(() => Assert.AreEqual(1, context.JSInterop.Invocations["spellbookMedia.scanVideo"].Count));
+        var generation = (int)context.JSInterop.Invocations["spellbookMedia.scanVideo"].Single().Arguments[2]!;
+        await page.InvokeAsync(() => page.Instance.OnVideoScanProgress(generation, 2, 5));
+        page.WaitForAssertion(() => StringAssert.Contains(page.Markup, "Scanning local frames: 2 of 5."));
+
+        page.FindAll("button").Single(button => button.TextContent == "Cancel video scan").Click();
+        page.WaitForAssertion(() => StringAssert.Contains(page.Markup, "Could not stop the scan"));
+
+        using var document = JsonDocument.Parse("""{"frames":[],"cancelled":true}""");
+        scan.SetResult(document.RootElement.Clone());
+        await click;
+    }
+
+    [TestMethod]
+    public void UnmatchedVideoCandidateNamesStayUnverified()
+    {
+        using var context = new BunitContext();
+        context.Services.AddScoped<DeckStore>();
+        context.JSInterop.Setup<string?>("spellbookStorage.get", _ => true)
+            .SetResult(JsonSerializer.Serialize(new[] { new Deck { Name = "Video deck" } }));
+        context.JSInterop.SetupVoid("spellbookStorage.set", _ => true).SetVoidResult();
+        context.JSInterop.Setup<string>("spellbookMedia.prepareVideo", _ => true).SetResult("blob:video");
+        using var scan = JsonDocument.Parse("""{"frames":[{"time":0,"text":"Not A Real Card","stackCountEstimate":null}],"cancelled":false}""");
+        context.JSInterop.Setup<JsonElement>("spellbookMedia.scanVideo", _ => true).SetResult(scan.RootElement);
+        context.JSInterop.Setup<ScryfallCard?>("spellbookScryfall.fuzzy", _ => true).SetResult(null);
+
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => Assert.IsTrue(page.Markup.Contains("Add a card")));
+        page.FindComponents<InputFile>()[0].UploadFiles(
+            InputFileContent.CreateFromBinary([1], "scan.mp4", contentType: "video/mp4"));
+        page.FindAll("button").Single(button => button.TextContent == "Scan video for cards").Click();
+        page.WaitForAssertion(() => Assert.AreEqual(1, page.FindAll(".video-candidate").Count));
+        page.FindAll("button").Single(button => button.TextContent == "Verify candidate names with Scryfall").Click();
+        page.WaitForAssertion(() => StringAssert.Contains(page.Markup, "did not match"));
+    }
+
+    private sealed class SizedBrowserFile(string name, string contentType, long size) : IBrowserFile
+    {
+        public string Name => name;
+        public DateTimeOffset LastModified => DateTimeOffset.UnixEpoch;
+        public long Size => size;
+        public string ContentType => contentType;
+        public Stream OpenReadStream(long maxAllowedSize = 512000, CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("The oversized video must be rejected before it is read.");
     }
 
     private sealed class DelayedFuzzyJsRuntime(IJSRuntime inner) : IJSRuntime

@@ -1297,6 +1297,33 @@ public sealed class DeckEditorTests
 
     private sealed record InitialDeckStorage(string Json);
 
+    [TestMethod]
+    public async Task RenameDoesNotSaveWhenSelectedCardDisappearsDuringLookup()
+    {
+        var deck = new Deck
+        {
+            Name = "Test deck",
+            Cards = [new DeckCard { Name = "Known card", Section = "Main", Quantity = 2 }]
+        };
+        using var context = CreateContext(JsonSerializer.Serialize(new[] { deck }));
+        var delayedJs = new DelayedExactJsRuntime(context.JSInterop.JSRuntime);
+        context.Services.AddSingleton<IJSRuntime>(delayedJs);
+        var page = context.Render<Home>();
+        page.WaitForAssertion(() => TestChecks.Contains("Known card", page.Markup));
+
+        page.Find("button[aria-label='Edit card name for Known card']").Click();
+        page.Find("input[aria-label='New card name for Known card']").Input("An alias");
+        var save = page.Find("button[aria-label='Save card name for Known card']").ClickAsync();
+        await delayedJs.LookupStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        page.Find("button[aria-label='Remove Known card']").Click();
+        delayedJs.Complete(new ScryfallCard { Name = "An alias", Colors = ["R"] });
+        await save;
+
+        TestChecks.Contains("The selected deck changed during lookup", page.Markup);
+        TestChecks.Empty(SavedDecks(context)[0].Cards);
+    }
+
     private sealed class DelayedExactJsRuntime(IJSRuntime inner) : IJSRuntime
     {
         private readonly TaskCompletionSource<ScryfallCard?> lookup = new(TaskCreationOptions.RunContinuationsAsynchronously);

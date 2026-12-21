@@ -344,3 +344,6 @@ jobs:
           file: coverage.cobertura.xml
           language: C#
           label: code-coverage/dotnet
+          # Code Quality is intentionally disabled org-wide. A 403 from this upload must not fail the required job.
+          # The CoverageChecker 97% line / 90% branch gate above remains fail-closed.
+          fail-on-error: false
