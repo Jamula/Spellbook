@@ -98,11 +98,33 @@ export function zipEntry(data, name) {
   return output.toString('utf8');
 }
 
+function coverageRoot(xml) {
+  let position = 0;
+  const skipWhitespace = () => {
+    while (position < xml.length && /\s/.test(xml[position])) position++;
+  };
+  skipWhitespace();
+  if (xml.startsWith('<?xml', position)) {
+    const end = xml.indexOf('?', position + 5);
+    if (end < 0 || xml[end + 1] !== '>') return null;
+    position = end + 2;
+    skipWhitespace();
+  }
+  // Consume each comment only once; nested matching can backtrack exponentially.
+  while (xml.startsWith('<!--', position)) {
+    const end = xml.indexOf('-->', position + 4);
+    if (end < 0) return null;
+    position = end + 3;
+    skipWhitespace();
+  }
+  return xml.slice(position).match(/^<coverage\b([^>]*)>/)?.[1];
+}
+
 export function coverageReport(xml, head) {
   if (!shaPattern.test(head) || typeof xml !== 'string' || xml.length > maxReport) {
     throw new Error('INVALID_COVERAGE_REPORT');
   }
-  const root = xml.match(/^\s*(?:<\?xml[^?]*\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<coverage\b([^>]*)>/)?.[1];
+  const root = coverageRoot(xml);
   const count = name => {
     const values = [...(root ?? '').matchAll(new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'g'))];
     if (values.length !== 1) throw new Error(`INVALID_COVERAGE_${name}`);

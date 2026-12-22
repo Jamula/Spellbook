@@ -10,8 +10,9 @@ successful same-repository `Build Spellbook` pull-request run. It verifies the
 time, and matching trusted default-branch measurement definitions, then passes
 well-formed Cobertura counts to the pinned evaluator as one component
 (`spellbook`). Missing, failed, fork, or stale evidence is not fabricated;
-malformed reports are omitted with a diagnostic. The collector is checked out from the trusted default branch, not
-the proposed PR, and has only read permissions. The proposed PR separately
+malformed reports are omitted with a diagnostic. Leading XML comments are
+scanned without backtracking. The collector is checked out from the trusted
+default branch, not the proposed PR, and has only read permissions. The proposed PR separately
 runs its collector tests. The first rollout PR can report unverified coverage
 until this collector is present on `main`. This does not bypass review,
 checks, native queue protections, or a Stage 2 owner gate.

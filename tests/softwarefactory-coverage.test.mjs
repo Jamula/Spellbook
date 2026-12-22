@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
 import {crc32, deflateRawSync} from 'node:zlib';
 import {test} from 'node:test';
 import {collectCoverage, coverageReport, zipEntry} from '../.github/scripts/softwarefactory-coverage.mjs';
@@ -161,6 +162,34 @@ test('Cobertura parsing rejects incomplete and unsafe measurements', () => {
     assert.throws(() => coverageReport(invalid, head), /INVALID_COVERAGE/);
   }
   assert.throws(() => coverageReport(report(), 'wrong'), /INVALID_COVERAGE/);
+});
+
+test('accepts adjacent and whitespace-separated Cobertura comments and rejects malformed prologs', () => {
+  const body = report().replace('<?xml version="1.0"?>', '');
+  for (const prolog of ['', '<?xml?>', '<?xml version="1.0"?>']) {
+    const xml = ` \n${prolog}<!--first--><!--second-->\n  <!--third-->\t${body}`;
+    assert.deepEqual(coverageReport(xml, head), {
+      component: 'spellbook', head, lines: 98, lineTotal: 100, branches: 91, branchTotal: 100
+    });
+  }
+  assert.equal(coverageReport('<!--item-->'.repeat(1000) + body, head).lines, 98);
+  assert.throws(() => coverageReport(`<?xml invalid? text?>${body}`, head), /INVALID_COVERAGE_ROOT/);
+  assert.throws(() => coverageReport(`<!--invalid--comment-->${body}`, head), /INVALID_COVERAGE_XML/);
+  assert.throws(() => coverageReport(`<!--unterminated${body}`, head), /INVALID_COVERAGE_ROOT/);
+});
+
+test('rejects adversarial comment delimiters without exponential backtracking', () => {
+  const module = new URL('../.github/scripts/softwarefactory-coverage.mjs', import.meta.url).href;
+  const probe = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import {coverageReport} from ${JSON.stringify(module)};
+    const head = 'a'.repeat(40);
+    const repeated = '--><!--'.repeat(32);
+    assert.throws(() => coverageReport('<!--' + repeated + '<coverage>', head), /INVALID_COVERAGE_ROOT/);
+    assert.throws(() => coverageReport('<!--' + repeated + '-->', head), /INVALID_COVERAGE_ROOT/);
+  `], {encoding: 'utf8', timeout: 5000});
+  assert.ifError(probe.error);
+  assert.equal(probe.status, 0, probe.stderr);
 });
 
 test('does not collect from fork, stale, failed or unrelated PR runs', () => {
