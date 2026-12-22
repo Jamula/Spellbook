@@ -4,6 +4,9 @@ import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { webkit, devices } from 'playwright';
 import { buildUnplayableHevcMov } from '../helpers/playable-mov.mjs';
+import { createWebKitDiagnostics } from './webkit-diagnostics.mjs';
+// The required WebKit job runs this entry point; also exercise failure diagnostics on green runs.
+import './webkit-diagnostics.test.mjs';
 
 const origin = process.env.SPELLBOOK_TEST_ORIGIN ?? 'http://127.0.0.1:4173';
 const appOrigin = new URL(origin).origin;
@@ -142,15 +145,22 @@ test('mobile WebKit loads Spellbook with PWA metadata and local icon', async () 
 test('fresh iPhone WebKit launch renders with service workers enabled without a reload', async () => {
   const context = await browser.newContext({ ...devices['iPhone 13'], baseURL: origin });
   const page = await context.newPage();
+  const diagnostics = createWebKitDiagnostics(page, appOrigin, 'fresh-service-worker-launch');
   try {
     await page.goto('/', { waitUntil: 'domcontentloaded' });
+    diagnostics.phase('waiting-for-create-deck');
     await page.getByRole('button', { name: 'Create deck' }).waitFor({ timeout: 30000 });
+    diagnostics.phase('waiting-for-service-worker-ready');
     await page.evaluate(async () => Promise.race([
       navigator.serviceWorker.ready,
       new Promise((_, reject) => setTimeout(
         () => reject(new Error('Service worker did not become ready.')), 60000))
     ]));
+  } catch (error) {
+    await diagnostics.report(error);
+    throw error;
   } finally {
+    diagnostics.dispose();
     await context.close();
   }
 });
@@ -309,12 +319,15 @@ test('iPhone WebKit creates a deck, edits a card and persists after reload', asy
 test('iPhone WebKit can find deck-list interchange under Settings Import', async () => {
   const context = await createTestContext({ ...devices['iPhone 13'], baseURL: origin });
   const page = await context.newPage();
+  const diagnostics = createWebKitDiagnostics(page, appOrigin, 'settings-import');
   try {
     await openAppReady(page);
+    diagnostics.phase('creating-existing-deck');
     await page.getByRole('textbox', { name: 'New deck name' }).fill('Existing mobile deck');
     await page.getByRole('button', { name: 'Create deck' }).click();
     await page.getByRole('heading', { name: 'Existing mobile deck', level: 1 }).waitFor();
 
+    diagnostics.phase('returning-from-existing-deck');
     await page.getByRole('button', { name: 'Menu' }).click();
     await page.getByRole('link', { name: 'Decks', exact: true }).click();
     await page.getByRole('heading', { name: 'My decks' }).waitFor();
@@ -322,6 +335,7 @@ test('iPhone WebKit can find deck-list interchange under Settings Import', async
     assert.equal(await page.getByText('Back up your decks').count(), 0);
     assert.equal(await page.getByRole('button', { name: 'Export JSON backup' }).count(), 0);
 
+    diagnostics.phase('opening-settings-import');
     await page.getByRole('button', { name: 'Menu' }).click();
     await page.getByRole('link', { name: 'Settings' }).click();
     await page.getByRole('heading', { name: 'Import', level: 2 }).waitFor();
@@ -331,6 +345,7 @@ test('iPhone WebKit can find deck-list interchange under Settings Import', async
 
     const deckNameInput = page.getByRole('textbox', { name: 'Imported deck name' });
     const deckListInput = page.getByRole('textbox', { name: 'Deck list' });
+    diagnostics.phase('reviewing-and-importing-deck-list');
     await deckListInput.fill('Not a valid card line');
     await page.getByRole('button', { name: 'Review deck list' }).click();
     await page.locator('.decklist-transfer [role="alert"]').waitFor();
@@ -350,6 +365,7 @@ test('iPhone WebKit can find deck-list interchange under Settings Import', async
     await page.locator('.decklist-transfer [role="status"]').getByText('Deck list imported as a new deck.').waitFor();
     assert.deepEqual(await exportSelect.locator('option').allInnerTexts(), ['Existing mobile deck', 'Mobile Imported Deck']);
 
+    diagnostics.phase('exporting-deck-list');
     await page.evaluate(() => {
       window.__spellbookExportCapture = [];
       const original = window.spellbookStorage.download;
@@ -371,6 +387,7 @@ test('iPhone WebKit can find deck-list interchange under Settings Import', async
     assert.match(exports[1].content, /4,"Lightning Bolt","Main"/);
     assert.match(exports[1].content, /2,"Negate","Sideboard"/);
 
+    diagnostics.phase('round-tripping-deck-lists');
     const expectedDecks = ['Existing mobile deck', 'Mobile Imported Deck'];
     for (const [roundTripName, content] of [['Round Trip TXT', exports[0].content], ['Round Trip CSV', exports[1].content]]) {
       await deckNameInput.fill(roundTripName);
@@ -387,6 +404,7 @@ test('iPhone WebKit can find deck-list interchange under Settings Import', async
       assert.deepEqual(await exportSelect.locator('option').allInnerTexts(), expectedDecks);
     }
 
+    diagnostics.phase('returning-to-my-decks');
     await page.getByRole('button', { name: 'Menu' }).click();
     await page.getByRole('link', { name: 'Decks', exact: true }).click();
     await page.getByRole('heading', { name: 'My decks' }).waitFor();
@@ -397,8 +415,11 @@ test('iPhone WebKit can find deck-list interchange under Settings Import', async
       await page.getByRole('textbox', { name: `Deck name for ${deckName}` }).waitFor();
     }
 
+    diagnostics.phase('reloading-my-decks');
     await page.reload({ waitUntil: 'domcontentloaded' });
+    diagnostics.phase('waiting-for-my-decks-after-reload');
     await page.getByRole('heading', { name: 'My decks' }).waitFor({ timeout: 30000 });
+    diagnostics.phase('checking-persisted-decks');
     for (const [deckName, cardCount] of [
       ['Existing mobile deck', 0],
       ['Mobile Imported Deck', 6],
@@ -411,7 +432,11 @@ test('iPhone WebKit can find deck-list interchange under Settings Import', async
       await tile.waitFor({ timeout: 30000 });
       await tile.getByText(`${cardCount} cards ·`).waitFor();
     }
+  } catch (error) {
+    await diagnostics.report(error);
+    throw error;
   } finally {
+    diagnostics.dispose();
     await context.close();
   }
 });
