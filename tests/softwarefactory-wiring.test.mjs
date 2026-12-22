@@ -3053,8 +3053,8 @@ test('required policy validation is emitted by automode and gates evaluation', (
   );
   assert.equal(
     protectedScalarValue(validatePolicy.body, 'if', 4, 'validate-policy job'),
-    null,
-    'validate-policy cannot be conditionally skipped'
+    "${{ github.event_name != 'workflow_run' || github.event.workflow_run.head_branch == 'main' || (github.event.workflow_run.name == 'Build Spellbook' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository) }}",
+    'validate-policy cannot be skipped for PRs or merge groups; only unrelated feature completions are excluded'
   );
   assert.equal(
     protectedScalarValue(
@@ -3130,16 +3130,18 @@ test('required policy validation is emitted by automode and gates evaluation', (
   );
   assert.equal(
     jobWithValue(evaluate, 'coverage_evidence_json'),
-    '${{ needs.collect-coverage.outputs.evidence }}',
+    "${{ needs.collect-coverage.outputs.evidence || '[]' }}",
     'evaluate must consume only the trusted exact-head coverage output'
   );
+  const evaluateCondition = scalarValue(evaluate.body, 'if', 4);
+  assert.ok(evaluateCondition?.includes("needs.validate-policy.result == 'success'"));
+  assert.ok(evaluateCondition?.includes('!cancelled()'));
   const collect = jobs.find(job => job.id === 'collect-coverage');
   assert.ok(collect, 'Missing exact-head coverage collector');
-  assert.equal(
-    protectedScalarValue(collect.body, 'if', 4, 'coverage collector'),
-    "github.event_name != 'merge_group'",
-    'merge group candidates must retain policy validation without requiring shadow evidence'
-  );
+  const collectCondition = scalarValue(collect.body, 'if', 4);
+  assert.ok(collectCondition?.includes("github.event_name != 'merge_group'"));
+  assert.ok(collectCondition?.includes("github.event.workflow_run.event == 'pull_request'"));
+  assert.ok(collectCondition?.includes('github.event.workflow_run.head_repository.full_name == github.repository'));
   const collectSteps = workflowSteps(collect);
   const checkout = collectSteps.find(step => isCheckoutStep(step.body));
   assert.ok(checkout, 'Coverage collector must check out the trusted default branch');
@@ -3311,27 +3313,34 @@ test('policy validation runs for merge queue candidates without shadow evaluatio
   assert.match(automode, /^  merge_group:$/m);
   const evaluate = automode.split('\n  evaluate:\n')[1];
   assert.ok(evaluate, 'Missing evaluate job');
-  assert.equal(
-    scalarValue(evaluate, 'if', 4),
-    "github.event_name != 'merge_group'",
-    'The final queued workflow_run must still evaluate current main health'
-  );
+  const condition = scalarValue(evaluate, 'if', 4);
+  assert.ok(condition?.includes("github.event_name != 'merge_group'"));
+  assert.ok(condition?.includes("needs.validate-policy.result == 'success'"));
 });
 
-test('automode refreshes exact main shadow evidence only after successful required workflows', () => {
+test('automode refreshes main and trusted PR build completion without suppressing rollback', () => {
   const automode = read(workflowPaths['reusable-automode-enqueue.yml']);
   assert.match(
     automode,
-    /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL\]\n    branches: \[main\]\n    types: \[completed\]$/m
+    /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL\]\n    types: \[completed\]$/m
   );
+  const trigger = automode.split('  workflow_run:\n')[1].split('  workflow_dispatch:')[0];
+  assert.doesNotMatch(trigger, /^    branches:/m);
+  const jobs = workflowJobs(automode);
+  for (const job of jobs.filter(item => item.id !== 'collect-coverage')) {
+    const condition = scalarValue(job.body, 'if', 4);
+    assert.ok(condition?.includes("github.event.workflow_run.head_branch == 'main'"));
+    assert.ok(condition?.includes("github.event.workflow_run.name == 'Build Spellbook'"));
+    assert.ok(condition?.includes("github.event.workflow_run.event == 'pull_request'"));
+  }
   const concurrency = automode.match(
     /^concurrency:\n  group: (.+)\n  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group' \}\}$/m
   )?.[1];
   assert.ok(concurrency, 'Missing automode concurrency group');
   assert.equal(
     concurrency,
-    "${{ github.workflow }}-${{ (github.event_name == 'workflow_run' && github.ref) || github.event.pull_request.number || github.ref }}",
-    'Every workflow_run completion for the same main ref must queue together'
+    "${{ github.workflow }}-${{ (github.event_name == 'workflow_run' && (github.event.workflow_run.pull_requests[0].number || (github.event.workflow_run.head_branch != 'main' && github.event.workflow_run.head_branch))) || github.event.pull_request.number || github.ref }}",
+    'Main completions queue together and feature completions retain PR-specific grouping'
   );
   assert.ok(
     automode.includes("cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}"),

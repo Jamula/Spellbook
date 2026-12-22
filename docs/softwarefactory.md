@@ -6,16 +6,20 @@ callers enabled. The pinned automode workflow only evaluates in read-only
 shadow mode; it does not enqueue or merge pull requests. The default-branch
 coverage collector reads the exact-head `spellbook-coverage` artifact from a
 successful same-repository `Build Spellbook` pull-request run. It verifies the
-`Test coverage` job and artifact head, then passes measured application counts
-to the pinned evaluator as one component (`spellbook`). Missing, failed, fork,
-or stale evidence is not fabricated; malformed reports are omitted with a
-diagnostic. The collector is checked out from the trusted default branch, not
+`Test coverage` job's measurement and upload steps, artifact head and upload
+time, and matching trusted default-branch measurement definitions, then passes
+well-formed Cobertura counts to the pinned evaluator as one component
+(`spellbook`). Missing, failed, fork, or stale evidence is not fabricated;
+malformed reports are omitted with a diagnostic. The collector is checked out from the trusted default branch, not
 the proposed PR, and has only read permissions. The proposed PR separately
 runs its collector tests. The first rollout PR can report unverified coverage
 until this collector is present on `main`. This does not bypass review,
 checks, native queue protections, or a Stage 2 owner gate.
 GitHub retains same-named artifacts across reruns; only an artifact created
-during the latest successful `Test coverage` job attempt is eligible.
+during the latest successful `Test coverage` upload step is eligible. The
+workflow completion must identify the same main-base PR; ambiguous attempt
+timestamps are rejected. A PR changing measurement definitions is unverified
+until those definitions are on trusted `main`.
 
 The organization [profile](https://github.com/Jamula/.github/blob/main/profile/README.md)
 puts people in control of agent actions, makes decisions traceable through
@@ -40,7 +44,8 @@ outside this guarantee: for example, `build.yml` executes pull-request tests
 with `code-quality: write`.
 
 The automode caller also reevaluates read-only shadow receipts after
-`Build Spellbook` and `CodeQL` workflow runs. Its read-only evaluator still
+`Build Spellbook` and `CodeQL` workflow runs on `main`, and after same-repository
+PR `Build Spellbook` completions for exact-head coverage refresh. Its read-only evaluator still
 requires current main health and every configured exact-head gate, so stale or
 failed upstream completions cannot bypass validation.
 All completion events for the same main ref share one concurrency group, so
@@ -54,6 +59,9 @@ Because GitHub retains only one pending run per concurrency group, the final
 queued completion always evaluates current main instead of losing the only
 refresh behind a later stale event. It does not enable live dispatch or merge
 behavior.
+If coverage collection fails after successful policy validation, evaluation
+still runs with empty coverage evidence so a disabled policy can emit its
+rollback receipt. The collection failure remains visible.
 
 The synthetic shadow replay is pinned separately, does not consume the
 consumer policy, and does not observe the automode/telemetry stop inputs or
