@@ -351,11 +351,7 @@ export function collectCoverage({api = gh, listItems = (path, key) => list(api, 
         throw new Error('AMBIGUOUS_COVERAGE_RUN_ATTEMPTS');
       }
       const run = runs[0];
-      const currentRun = process.env.COVERAGE_HEAD === head &&
-        String(run?.id) === process.env.COVERAGE_RUN_ID &&
-        String(run?.run_attempt) === process.env.COVERAGE_RUN_ATTEMPT;
-      if (!run || (run.status !== 'completed' || run.conclusion !== 'success') && !currentRun) continue;
-      if (currentRun && run.status === 'completed' && run.conclusion !== 'success') continue;
+      if (!run || run.status !== 'completed' || run.conclusion !== 'success') continue;
       const jobs = listItems(`repos/${repository}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`, 'jobs');
       const coverageJobs = jobs.filter(job => job.name === 'Test coverage');
       if (coverageJobs.length !== 1 || !trustedJob(coverageJobs[0], head, run)) continue;

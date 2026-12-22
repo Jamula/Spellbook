@@ -19,8 +19,9 @@ checks, native queue protections, or a Stage 2 owner gate.
 GitHub retains same-named artifacts across reruns; only an artifact created
 during the latest successful `Test coverage` upload step is eligible. PR-controlled
 Node boundary tests run after that upload and cannot poison its measurement.
-The
-workflow completion must identify the same main-base PR; ambiguous attempt
+The .NET tests use a separate trusted checkout for their subsequent verifier
+and gate, so runtime edits to the proposed checkout cannot change them.
+The workflow completion must identify the same main-base PR; ambiguous attempt
 timestamps are rejected for that PR only. A PR changing measurement definitions
 or adding build imports is unverified until those definitions are on trusted
 `main`. PR-local evidence failures are logged without discarding peer evidence.
@@ -49,9 +50,10 @@ with `code-quality: write`.
 
 The automode caller also reevaluates read-only shadow receipts after
 `Build Spellbook` and `CodeQL` workflow runs on `main`, and after same-repository
-exact-head coverage refresh. PR refresh runs from the Build workflow after the
-coverage job; it waits briefly for CodeQL and never attaches observer checks
-to `main`.
+exact-head coverage refresh. PR refresh uses a dedicated feature completion
+observer for successful Build and CodeQL runs, including reruns. It calls the
+pinned evaluator and ignores only its own pending main observer when all other
+main checks succeeded; it never ignores required checks or candidate failures.
 All completion observers share the default-ref group; `validate-policy`
 remains unconditional so excluded observer events cannot poison main health.
 Its read-only evaluator still

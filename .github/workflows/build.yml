@@ -245,6 +245,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Check out trusted coverage tooling separately
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+          persist-credentials: false
       - name: Set up Node.js 26.13.1
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -272,13 +278,13 @@ jobs:
           --report-trx --report-trx-filename tests.trx
       - name: Summarize test results and verify tests executed
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
-        run: python3 .github/scripts/check-test-results.py coverage/tests.trx
+        run: python3 trusted/.github/scripts/check-test-results.py coverage/tests.trx
       - name: Verify coverage gate boundary cases
-        run: bash .github/scripts/test-coverage-checker.sh
+        run: cd trusted && bash .github/scripts/test-coverage-checker.sh
       - name: Check application coverage is at least 97% lines and 90% branches
         run: |
           cp coverage/coverage.cobertura.xml coverage.cobertura.xml
-          dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj --configuration Release -- coverage.cobertura.xml --require-branch
+          dotnet run --project trusted/.github/scripts/CoverageChecker/CoverageChecker.csproj --configuration Release -- coverage.cobertura.xml --require-branch
       - name: Report uncovered application decision paths
         if: ${{ !cancelled() && hashFiles('coverage.cobertura.xml') != '' }}
         run: |
@@ -355,69 +361,3 @@ jobs:
         run: node --test tests/shortlinks.test.mjs
       - name: Verify SoftwareFactory wiring contract
         run: node --test tests/softwarefactory-wiring.test.mjs
-
-  shadow-coverage:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-    needs: coverage
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
-    outputs:
-      evidence: ${{ steps.coverage.outputs.evidence }}
-    steps:
-      - name: Check out trusted default-branch coverage collector
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          persist-credentials: false
-      - name: Set up Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '26.13.1'
-          package-manager-cache: false
-      - name: Collect exact-head coverage after Build Spellbook
-        id: coverage
-        env:
-          GH_TOKEN: ${{ github.token }}
-          COVERAGE_RUN_ID: ${{ github.run_id }}
-          COVERAGE_RUN_ATTEMPT: ${{ github.run_attempt }}
-          COVERAGE_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          for attempt in $(seq 1 24); do
-            if state=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${COVERAGE_HEAD}/check-runs?per_page=100" --jq '[.check_runs[] | select(.name == "CodeQL" and .app.id == 57789)] | if any(.[]; .status == "completed" and .conclusion == "success") then "success" elif any(.[]; .status == "completed" and .conclusion != "success") then "failed" else "pending" end'); then
-              :
-            else
-              echo '::warning::Could not query CodeQL; shadow evaluation may remain blocked.' >&2
-              state=pending
-              break
-            fi
-            if [ "$state" != pending ]; then break; fi
-            sleep 20
-          done
-          if [ "$state" != success ]; then
-            echo '::warning::CodeQL is not yet successful; shadow evaluation may remain blocked.' >&2
-          fi
-          if [ -f .github/scripts/softwarefactory-coverage.mjs ]; then
-            if evidence=$(node .github/scripts/softwarefactory-coverage.mjs); then
-              :
-            else
-              echo '::warning::Coverage collection failed; shadow evidence remains unverified.' >&2
-              evidence='[]'
-            fi
-          else
-            echo '::warning::Trusted default branch does not yet contain the coverage collector.' >&2
-            evidence='[]'
-          fi
-          printf 'evidence=%s\n' "$evidence" >> "$GITHUB_OUTPUT"
-
-  shadow-evaluate:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.shadow-coverage.result == 'success'
-    needs: shadow-coverage
-    uses: Jamula/SoftwareFactory/.github/workflows/reusable-automode-enqueue.yml@19b0e24f80fc2231bb6ee17b09e268c455a8d41d
-    with:
-      factory_ref: 19b0e24f80fc2231bb6ee17b09e268c455a8d41d
-      enabled: true
-      coverage_evidence_json: ${{ needs.shadow-coverage.outputs.evidence || '[]' }}

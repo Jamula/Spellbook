@@ -3,6 +3,7 @@ import {spawnSync} from 'node:child_process';
 import {crc32, deflateRawSync} from 'node:zlib';
 import {test} from 'node:test';
 import {collectCoverage, coverageReport, zipEntry} from '../.github/scripts/softwarefactory-coverage.mjs';
+import {candidate, mainHealth} from '../.github/scripts/softwarefactory-refresh.mjs';
 
 const repo = 'Jamula/Spellbook';
 const head = 'a'.repeat(40);
@@ -339,6 +340,36 @@ test('rejects unfinished attempts and older jobs or uploads carried into failed-
     const messages = [];
     assert.deepEqual(collectCoverage({...mock(overrides), log: message => messages.push(message)}), []);
   }
+});
+
+test('an unfinished same-identity workflow never publishes coverage', () => {
+  const source = mock({runs: [run({status: 'in_progress', conclusion: null})]});
+  const previous = {head: process.env.COVERAGE_HEAD, id: process.env.COVERAGE_RUN_ID, attempt: process.env.COVERAGE_RUN_ATTEMPT};
+  process.env.COVERAGE_HEAD = head;
+  process.env.COVERAGE_RUN_ID = '1';
+  process.env.COVERAGE_RUN_ATTEMPT = '1';
+  try {
+    assert.deepEqual(collectCoverage(source), []);
+  } finally {
+    for (const [key, value] of Object.entries({COVERAGE_HEAD: previous.head, COVERAGE_RUN_ID: previous.id, COVERAGE_RUN_ATTEMPT: previous.attempt})) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+});
+
+test('PR refresh excludes only its own pending main observer and preserves real failures', () => {
+  const own = {id: 3, name: 'refresh-pr', app: {id: 15368}, head_sha: head, status: 'in_progress',
+    details_url: 'https://github.com/Jamula/Spellbook/actions/runs/123/job/3'};
+  const required = {id: 4, name: 'build', app: {id: 15368}, head_sha: head, status: 'completed', conclusion: 'success'};
+  assert.equal(mainHealth(head, 'PENDING', [own, required], '123').rollupState, 'SUCCESS');
+  assert.deepEqual(mainHealth(head, 'PENDING', [own, required], '123').checkRuns.map(item => item.name), ['build']);
+  assert.equal(mainHealth(head, 'PENDING', [own, {...required, conclusion: 'failure'}], '123').rollupState, 'PENDING');
+  assert.equal(mainHealth(head, 'PENDING', [{...own, details_url: 'https://github.com/Jamula/Spellbook/actions/runs/999/job/3'}, required], '123').rollupState, 'PENDING');
+  assert.equal(mainHealth(head, 'FAILURE', [own, required], '123').rollupState, 'FAILURE');
+  const pr = {number: 12, headRefOid: head, isDraft: false, baseRefName: 'main', mergeable: 'MERGEABLE',
+    mergeStateStatus: 'CLEAN', commits: {nodes: [{commit: {oid: head, statusCheckRollup: {state: 'SUCCESS'}}}]},
+    reviews: {nodes: []}, files: {nodes: []}, reviewThreads: {nodes: []}};
+  assert.equal(candidate(pr, [required]).statusCheckRollupState, 'SUCCESS');
 });
 
 test('fails closed when an inventory is truncated', () => {
