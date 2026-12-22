@@ -1334,6 +1334,116 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public async Task ActiveWaiterAcceptsClearedLocalCleanupWithoutSignal()
+    {
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FakeTimeProvider(BaseTime),
+            tokenClient: new OidcTokenClient(
+                new HttpClient(new StubHandler((_, _) =>
+                    Task.FromResult(CreateResponse(HttpStatusCode.OK)))),
+                new FakeTimeProvider(BaseTime)));
+        boundary.CompleteSignIn(
+            AccountIdentity.Create(Issuer, "auth0|alice", "Alice"),
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-1",
+            refreshToken: "refresh-token-1");
+        var gate = GetRefreshGate(boundary);
+        TestChecks.IsTrue(await gate.WaitAsync(TimeSpan.FromSeconds(2)));
+        try
+        {
+            await boundary.SignOutAsync("/settings");
+            var wait = boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2));
+            SetPrivate(boundary, "ownsPendingCleanupRecovery", false);
+            gate.Release();
+            TestChecks.AreEqual(SignOutCleanupResult.Completed, await wait);
+        }
+        finally
+        {
+            if (gate.CurrentCount == 0)
+                gate.Release();
+        }
+    }
+
+    [TestMethod]
+    public async Task ActiveWaiterAcceptsCleanupClearedBeforeOwnershipCheck()
+    {
+        var signal = new ControllableAccountSessionSignal();
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FakeTimeProvider(BaseTime),
+            tokenClient: new OidcTokenClient(
+                new HttpClient(new StubHandler((_, _) =>
+                    Task.FromResult(CreateResponse(HttpStatusCode.OK)))),
+                new FakeTimeProvider(BaseTime)),
+            sessionSignal: signal);
+        boundary.CompleteSignIn(
+            AccountIdentity.Create(Issuer, "auth0|alice", "Alice"),
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-1",
+            refreshToken: "refresh-token-1");
+        var gate = GetRefreshGate(boundary);
+        TestChecks.IsTrue(await gate.WaitAsync(TimeSpan.FromSeconds(2)));
+        try
+        {
+            await boundary.SignOutAsync("/settings");
+            var wait = boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2));
+            signal.PendingCleanup = false;
+            SetPrivate(boundary, "ownsPendingCleanupRecovery", false);
+
+            gate.Release();
+            TestChecks.AreEqual(SignOutCleanupResult.Completed, await wait);
+        }
+        finally
+        {
+            if (gate.CurrentCount == 0)
+                gate.Release();
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ActiveWaiterKeepsIncompleteSignalRecoveryFailClosed(bool signalReadFails)
+    {
+        var signal = new ControllableAccountSessionSignal();
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FakeTimeProvider(BaseTime),
+            tokenClient: new OidcTokenClient(
+                new HttpClient(new StubHandler((_, _) =>
+                    Task.FromResult(CreateResponse(HttpStatusCode.OK)))),
+                new FakeTimeProvider(BaseTime)),
+            sessionSignal: signal);
+        boundary.CompleteSignIn(
+            AccountIdentity.Create(Issuer, "auth0|alice", "Alice"),
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-1",
+            refreshToken: "refresh-token-1");
+        var gate = GetRefreshGate(boundary);
+        TestChecks.IsTrue(await gate.WaitAsync(TimeSpan.FromSeconds(2)));
+        try
+        {
+            await boundary.SignOutAsync("/settings");
+            var wait = boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2));
+            SetPrivate(boundary, "ownsPendingCleanupRecovery", false);
+            signal.FailRecoveryReads = signalReadFails;
+
+            gate.Release();
+            TestChecks.AreEqual(
+                signalReadFails
+                    ? SignOutCleanupResult.Failed
+                    : SignOutCleanupResult.RecoveryRequired,
+                await wait);
+        }
+        finally
+        {
+            if (gate.CurrentCount == 0)
+                gate.Release();
+        }
+    }
+
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public async Task AccountControlsSignOutCoordinatesDelayedRefreshRevocationsWithNavigation(
@@ -3904,6 +4014,15 @@ public sealed class LiveAuthClientTests
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
         Assert.IsNotNull(clear);
         return await (Task<bool>)clear.Invoke(boundary, null)!;
+    }
+
+    private static SemaphoreSlim GetRefreshGate(AccountSessionBoundary boundary)
+    {
+        var field = typeof(AccountSessionBoundary).GetField(
+            "refreshGate",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.IsNotNull(field);
+        return (SemaphoreSlim)field.GetValue(boundary)!;
     }
 
     private static void SetPrivate(AccountSessionBoundary boundary, string fieldName, object value)
