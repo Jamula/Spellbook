@@ -17,7 +17,9 @@ runs its collector tests. The first rollout PR can report unverified coverage
 until this collector is present on `main`. This does not bypass review,
 checks, native queue protections, or a Stage 2 owner gate.
 GitHub retains same-named artifacts across reruns; only an artifact created
-during the latest successful `Test coverage` upload step is eligible. The
+during the latest successful `Test coverage` upload step is eligible. PR-controlled
+Node boundary tests run after that upload and cannot poison its measurement.
+The
 workflow completion must identify the same main-base PR; ambiguous attempt
 timestamps are rejected for that PR only. A PR changing measurement definitions
 or adding build imports is unverified until those definitions are on trusted

@@ -101,7 +101,8 @@ const mock = ({pulls = [pull()], runs = [run()], jobs = [job()], artifacts = [ar
     if (path.endsWith('/artifacts?per_page=100')) return JSON.stringify(listed('artifacts', artifacts));
     if (path.includes('/git/trees/')) {
       const ref = path.split('/git/trees/')[1].split('?')[0];
-      const paths = [...measurementFiles, ...(addedFile && ref !== 'main' ? [addedFile] : [])]
+      const paths = [...measurementFiles, 'scripts/privacy.test.cjs', 'tests/shortlinks.test.mjs',
+        ...(addedFile && ref !== 'main' ? [addedFile] : [])]
         .filter(item => !(item === missingFile && ref !== 'main'));
       return JSON.stringify({truncated: false, tree: paths.map(item => ({
         path: item, type: 'blob', mode: '100644',
@@ -287,6 +288,14 @@ test('requires trusted measurement files and the named job upload provenance', (
     assert.deepEqual(collectCoverage({...mock({addedFile}), log: () => {}}), []);
   }
   assert.deepEqual(collectCoverage({...mock({missingFile: '.github/scripts/CoverageChecker/Program.cs'}), log: () => {}}), []);
+});
+
+test('omitted PR-controlled scripts are not trusted inputs because upload precedes them', () => {
+  for (const changedFile of ['scripts/privacy.test.cjs', 'tests/shortlinks.test.mjs']) {
+    const source = mock({changedFile});
+    assert.equal(collectCoverage(source).length, 1);
+    assert.ok(source.calls.some(([path]) => path.endsWith('/zip')));
+  }
 });
 
 test('surfaces permission failures and ambiguous artifact identity', () => {
