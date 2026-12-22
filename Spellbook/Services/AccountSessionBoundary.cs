@@ -1362,7 +1362,7 @@ public sealed class AccountSessionBoundary
                 cleanupOwned = ownsPendingCleanupRecovery;
             }
             if (!cleanupOwned)
-                return await ClassifyUnownedCleanupAsync();
+                return await ClassifyUnownedCleanupAsync(linkedCancellation.Token);
 
             lock (revocationSync)
             {
@@ -1379,22 +1379,41 @@ public sealed class AccountSessionBoundary
         }
     }
 
-    private async Task<SignOutCleanupResult> ClassifyUnownedCleanupAsync()
+    private async Task<SignOutCleanupResult> ClassifyUnownedCleanupAsync(
+        CancellationToken cancellationToken)
     {
-        if (sessionSignal is null)
-            return SignOutCleanupResult.Completed;
+        if (sessionSignal is not null)
+        {
+            bool pending;
+            try
+            {
+                pending = await sessionSignal.HasPendingSignOutCleanupAsync(cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is JSException or InvalidOperationException)
+            {
+                LastCrossTabSignalError = ex;
+                return SignOutCleanupResult.Failed;
+            }
 
-        try
-        {
-            return await sessionSignal.HasPendingSignOutCleanupAsync()
-                ? SignOutCleanupResult.RecoveryRequired
-                : SignOutCleanupResult.Completed;
+            if (pending)
+                return SignOutCleanupResult.RecoveryRequired;
         }
-        catch (Exception ex) when (ex is JSException or InvalidOperationException)
+
+        lock (revocationSync)
         {
-            LastCrossTabSignalError = ex;
-            return SignOutCleanupResult.Failed;
+            if (ownsPendingCleanupRecovery ||
+                pendingCleanupPersistenceFailed ||
+                HasOutstandingCleanupWorkLocked())
+            {
+                return SignOutCleanupResult.Failed;
+            }
         }
+
+        return SignOutCleanupResult.Completed;
     }
 
     public void RevokeRejectedTokenGrant(
