@@ -7,7 +7,7 @@ on:
   push:
     branches: [main]
   workflow_run:
-    workflows: [Build Spellbook, CodeQL]
+    workflows: [Build Spellbook, CodeQL, SoftwareFactory main policy validation]
     branches: [main]
     types: [completed]
   workflow_dispatch:

@@ -366,6 +366,7 @@ test('PR refresh excludes only its own pending main observer and preserves real 
   assert.equal(mainHealth(head, 'PENDING', [own, required], '123', contexts).rollupState, 'SUCCESS');
   assert.deepEqual(mainHealth(head, 'PENDING', [own, required], '123', contexts).checkRuns.map(item => item.name), ['build']);
   assert.equal(mainHealth(head, 'PENDING', [own, required], '123').rollupState, 'PENDING');
+  assert.equal(mainHealth(head, 'PENDING', [own, required], '123', [contexts[1]]).rollupState, 'PENDING');
   assert.equal(mainHealth(head, 'PENDING', [own, required], '123', [...contexts, {__typename: 'StatusContext', state: 'PENDING'}]).rollupState, 'PENDING');
   assert.equal(mainHealth(head, 'PENDING', [own, {...required, conclusion: 'failure'}], '123').rollupState, 'PENDING');
   assert.equal(mainHealth(head, 'PENDING', [{...own, details_url: 'https://github.com/Jamula/Spellbook/actions/runs/999/job/3'}, required], '123').rollupState, 'PENDING');
@@ -374,6 +375,14 @@ test('PR refresh excludes only its own pending main observer and preserves real 
     mergeStateStatus: 'CLEAN', commits: {nodes: [{commit: {oid: head, statusCheckRollup: {state: 'SUCCESS'}}}]},
     reviews: {nodes: []}, files: {nodes: []}, reviewThreads: {nodes: []}};
   assert.equal(candidate(pr, [required]).statusCheckRollupState, 'SUCCESS');
+  const invalidReview = {databaseId: 1, state: 'APPROVED', author: null};
+  const validReview = {databaseId: 2, state: 'APPROVED', author: {login: 'reviewer', __typename: 'User'}};
+  const reviews = candidate({...pr, reviews: {nodes: [invalidReview, validReview]}}, [required]);
+  assert.equal(reviews.reviewsComplete, false);
+  assert.deepEqual(reviews.reviews.map(item => item.id), [2]);
+  const overflow = candidate(pr, Array.from({length: 301}, () => required));
+  assert.equal(overflow.checkRunsComplete, false);
+  assert.equal(overflow.checkRuns.length, 300);
 });
 
 test('refresh inventories reject truncated check lists and typed GraphQL parameters are preserved', () => {

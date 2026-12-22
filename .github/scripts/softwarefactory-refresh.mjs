@@ -44,7 +44,9 @@ export function mainHealth(head, rollup, items, runId, contexts = null) {
   }
   if (rollup === 'PENDING' && own.length === 1 && own[0].status !== 'completed' &&
       others.every(item => item.status === 'completed' && ['success', 'skipped', 'neutral'].includes(item.conclusion)) &&
-      Array.isArray(contexts) && contexts.length > 0 && contexts.every(context => {
+      Array.isArray(contexts) && contexts.some(context =>
+        context.__typename === 'CheckRun' && context.name === observer && context.detailsUrl === own[0].details_url) &&
+      contexts.every(context => {
         if (context.__typename === 'CheckRun' && context.name === observer && context.detailsUrl === own[0].details_url) return true;
         if (context.__typename === 'CheckRun') return context.status === 'COMPLETED' &&
           ['SUCCESS', 'SKIPPED', 'NEUTRAL'].includes(context.conclusion);
@@ -85,6 +87,8 @@ export function candidate(pr, items) {
   const commit = pr.commits?.nodes?.[0]?.commit;
   const files = pr.files ?? [];
   const complete = Array.isArray(files) && files.length > 0 && files.length <= 500;
+  const reviews = (pr.reviews?.nodes ?? []).filter(item =>
+    typeof item.author?.login === 'string' && item.author.login.length > 0);
   return {
     number: pr.number, headRefOid: pr.headRefOid, isDraft: pr.isDraft, baseRefName: pr.baseRefName,
     headRepositoryId: pr.headRepository?.databaseId ?? null, mergeQueueEntry: pr.mergeQueueEntry ?? null,
@@ -93,13 +97,13 @@ export function candidate(pr, items) {
     files: Array.isArray(files) ? files.slice(0, 500) : [],
     reviewThreadsComplete: !pr.reviewThreads?.pageInfo?.hasNextPage,
     unresolvedThreadCount: pr.reviewThreads?.nodes?.filter(item => !item.isResolved).length ?? 0,
-    reviewsComplete: !pr.reviews?.pageInfo?.hasNextPage,
-    reviews: (pr.reviews?.nodes ?? []).map(item => ({
+    reviewsComplete: !pr.reviews?.pageInfo?.hasNextPage && reviews.length === (pr.reviews?.nodes ?? []).length,
+    reviews: reviews.map(item => ({
       id: item.databaseId, reviewerLogin: item.author?.login, reviewerIsBot: item.author?.__typename !== 'User',
       state: item.state, commitOid: item.commit?.oid ?? null, body: item.body ?? ''
     })),
     statusCheckRollupState: commit?.oid === pr.headRefOid ? commit?.statusCheckRollup?.state ?? null : null,
-    checkRunsComplete: true, checkRuns: items.map(check)
+    checkRunsComplete: items.length <= 300, checkRuns: items.slice(0, 300).map(check)
   };
 }
 

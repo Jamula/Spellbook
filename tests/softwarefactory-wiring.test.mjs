@@ -3377,7 +3377,7 @@ test('automode refreshes main and trusted PR build completion without suppressin
   const automode = read(workflowPaths['reusable-automode-enqueue.yml']);
   assert.match(
     automode,
-    /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL\]\n    branches: \[main\]\n    types: \[completed\]$/m
+    /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL, SoftwareFactory main policy validation\]\n    branches: \[main\]\n    types: \[completed\]$/m
   );
   const trigger = automode.split('  workflow_run:\n')[1].split('  workflow_dispatch:')[0];
   assert.match(trigger, /^    branches: \[main\]$/m);
@@ -3400,7 +3400,7 @@ test('automode refreshes main and trusted PR build completion without suppressin
 
 test('PR refresh is a feature-only observer using the pinned evaluator and own-check filter', () => {
   const automode = read(workflowPaths['reusable-automode-enqueue.yml']);
-  assert.match(automode, /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL\]\n    branches: \[main\]\n    types: \[completed\]$/m);
+  assert.match(automode, /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL, SoftwareFactory main policy validation\]\n    branches: \[main\]\n    types: \[completed\]$/m);
   const refresh = read('.github/workflows/softwarefactory-pr-refresh.yml');
   assert.match(refresh, /^    branches-ignore: \[main\]$/m);
   assert.match(refresh, /'softwarefactory-shadow-main'/m);
