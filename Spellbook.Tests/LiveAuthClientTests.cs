@@ -1585,14 +1585,16 @@ public sealed class LiveAuthClientTests
             gate.Release();
             await readBlocked.Task.WaitAsync(TimeSpan.FromSeconds(2));
             caller.Cancel();
+            var canceled = false;
             try
             {
                 await wait;
-                Assert.Fail("Caller cancellation should propagate.");
             }
             catch (OperationCanceledException)
             {
+                canceled = true;
             }
+            TestChecks.IsTrue(canceled);
         }
         finally
         {
