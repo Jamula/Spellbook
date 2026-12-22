@@ -2904,6 +2904,25 @@ test('consumer workflow gates remain non-weakening', () => {
     'coverage job'
   );
   assert.deepEqual(jobNeeds(coverageJob), [], 'Test coverage must not depend on a skippable job');
+  const coverageSteps = workflowSteps(coverageJob);
+  const uploadIndex = coverageSteps.findIndex(step => step.name === 'Save test and coverage diagnostics');
+  assert.ok(uploadIndex >= 0);
+  for (const step of coverageSteps.filter(item => item.name && /\brun:/.test(item.body) && /^node --test /.test(stepRun(item)))) {
+    assert.ok(coverageSteps.indexOf(step) > uploadIndex, 'PR-controlled Node tests must run after the trusted coverage upload');
+  }
+  const testStep = coverageSteps.find(step => step.name === 'Test with Cobertura coverage');
+  const testEnv = indentedBlock(testStep.body, 'env', stepFieldIndent(testStep));
+  assert.equal(scalarValue(testEnv, 'GITHUB_PATH', stepFieldIndent(testStep) + 2), '/dev/null');
+  assert.equal(scalarValue(testEnv, 'GITHUB_ENV', stepFieldIndent(testStep) + 2), '/dev/null');
+  const shadow = jobs.find(job => job.id === 'shadow-coverage');
+  assert.ok(shadow);
+  assert.deepEqual(jobNeeds(shadow), ['coverage']);
+  assert.match(scalarValue(shadow.body, 'if', 4), /github\.event_name == 'pull_request'/);
+  assert.ok(workflowSteps(shadow).some(step => /\brun:/.test(step.body) && stepRun(step).includes('COVERAGE_HEAD')));
+  const shadowEvaluate = jobs.find(job => job.id === 'shadow-evaluate');
+  assert.ok(shadowEvaluate);
+  assert.deepEqual(jobNeeds(shadowEvaluate), ['shadow-coverage']);
+  assert.equal(jobWithValue(shadowEvaluate, 'coverage_evidence_json'), "${{ needs.shadow-coverage.outputs.evidence || '[]' }}");
   assert.equal(
     protectedScalarValue(coverageJob.body, 'if', 4, 'Test coverage job'),
     "github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'",
@@ -3140,8 +3159,6 @@ test('required policy validation is emitted by automode and gates evaluation', (
   assert.ok(collect, 'Missing exact-head coverage collector');
   const collectCondition = scalarValue(collect.body, 'if', 4);
   assert.ok(collectCondition?.includes("github.event_name != 'merge_group'"));
-  assert.ok(collectCondition?.includes("github.event.workflow_run.event == 'pull_request'"));
-  assert.ok(collectCondition?.includes('github.event.workflow_run.head_repository.full_name == github.repository'));
   const collectSteps = workflowSteps(collect);
   const checkout = collectSteps.find(step => isCheckoutStep(step.body));
   assert.ok(checkout, 'Coverage collector must check out the trusted default branch');
@@ -3167,6 +3184,8 @@ test('required policy validation is emitted by automode and gates evaluation', (
     stepRun(collectStep).includes('evidence=%s\\n'),
     'Coverage collector must publish the serialized evidence output'
   );
+  assert.ok(stepRun(collectStep).includes('::warning::'));
+  assert.ok(stepRun(collectStep).includes("evidence='[]'"));
   const coverageTest = validationSteps.find(step => step.name === 'Test read-only exact-head coverage collection');
   assert.ok(coverageTest, 'The proposed wiring job must test the collector');
   assert.equal(stepRun(coverageTest), 'node --test tests/softwarefactory-coverage.test.mjs');
@@ -3322,23 +3341,12 @@ test('automode refreshes main and trusted PR build completion without suppressin
   const automode = read(workflowPaths['reusable-automode-enqueue.yml']);
   assert.match(
     automode,
-    /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL\]\n    types: \[completed\]$/m
+    /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL\]\n    branches: \[main\]\n    types: \[completed\]$/m
   );
   const trigger = automode.split('  workflow_run:\n')[1].split('  workflow_dispatch:')[0];
-  assert.doesNotMatch(trigger, /^    branches:/m);
+  assert.match(trigger, /^    branches: \[main\]$/m);
   const jobs = workflowJobs(automode);
-  for (const job of jobs.filter(item => item.id !== 'validate-policy')) {
-    const condition = scalarValue(job.body, 'if', 4);
-    assert.ok(condition?.includes("github.event.workflow_run.head_branch == 'main'"));
-    assert.ok(condition?.includes("github.event.workflow_run.name == 'Build Spellbook'"));
-    assert.ok(condition?.includes("github.event.workflow_run.event == 'pull_request'"));
-    assert.ok(condition?.includes("github.event.workflow_run.event == 'dynamic'"));
-    assert.ok(condition?.includes("startsWith(github.event.workflow_run.head_branch, 'refs/pull/')"));
-    assert.ok(condition?.includes("endsWith(github.event.workflow_run.head_branch, '/head')"));
-    assert.ok(condition?.includes("github.event.workflow_run.path == 'dynamic/github-code-scanning/codeql'"));
-    assert.ok(condition?.includes("startsWith(github.event.workflow_run.name, 'PR #')"));
-    assert.ok(condition?.includes('github.event.workflow_run.head_repository.full_name == github.repository'));
-  }
+  assert.equal(scalarValue(jobs.find(job => job.id === 'validate-policy').body, 'if', 4), null);
   const concurrency = automode.match(
     /^concurrency:\n  group: (.+)\n  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group' \}\}$/m
   )?.[1];
@@ -3354,38 +3362,21 @@ test('automode refreshes main and trusted PR build completion without suppressin
   );
 });
 
-test('same-repository PR build and security CodeQL completions are admitted in either order', () => {
+test('PR refresh is attached to Build rather than a default-branch observer', () => {
   const automode = read(workflowPaths['reusable-automode-enqueue.yml']);
-  const jobs = workflowJobs(automode);
-  const admission = job => {
-    const condition = scalarValue(job.body, 'if', 4);
-    const expression = condition.slice(3, -2).replaceAll('needs.validate-policy', "needs['validate-policy']");
-    return new Function('github', 'needs', 'cancelled', 'startsWith', 'endsWith', `return (${expression});`);
-  };
-  const run = (name, event, path, headRepository = 'Jamula/Spellbook', headBranch = 'refs/pull/165/head') => ({
-    event_name: 'workflow_run', repository: 'Jamula/Spellbook',
-    event: {workflow_run: {name, event, path, head_branch: headBranch, head_repository: {full_name: headRepository}}}
-  });
-  const build = run('Build Spellbook', 'pull_request', '.github/workflows/build.yml');
-  const security = run('PR #165', 'dynamic', 'dynamic/github-code-scanning/codeql');
-  const startsWith = (value, prefix) => typeof value === 'string' && value.startsWith(prefix);
-  const endsWith = (value, suffix) => typeof value === 'string' && value.endsWith(suffix);
-  const needs = {'validate-policy': {result: 'success'}};
-  for (const job of jobs.filter(item => ['collect-coverage', 'evaluate'].includes(item.id))) {
-    const evaluate = admission(job);
-    for (const order of [[build, security], [security, build]]) {
-      for (const event of order) assert.equal(evaluate(event, needs, () => false, startsWith, endsWith), true);
-    }
-    for (const event of [
-      run('PR #165', 'dynamic', 'dynamic/github-code-scanning/codeql', 'fork/Spellbook'),
-      run('Build Spellbook', 'pull_request', '.github/workflows/build.yml', 'fork/Spellbook'),
-      run('Code Quality: PR #165', 'dynamic', 'dynamic/github-code-quality/codeql'),
-      run('PR #165', 'dynamic', 'dynamic/github-code-scanning/codeql', 'Jamula/Spellbook', 'refs/pull/165/merge')
-    ]) {
-      assert.equal(evaluate(event, needs, () => false, startsWith, endsWith), false);
-    }
-    assert.equal(evaluate(run('main', 'dynamic', 'dynamic/github-code-scanning/codeql', 'Jamula/Spellbook', 'main'), needs, () => false, startsWith, endsWith), true);
-  }
+  assert.match(automode, /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL\]\n    branches: \[main\]\n    types: \[completed\]$/m);
+  const build = read('.github/workflows/build.yml');
+  const jobs = workflowJobs(build);
+  const shadow = jobs.find(job => job.id === 'shadow-coverage');
+  assert.ok(shadow);
+  assert.deepEqual(jobNeeds(shadow), ['coverage']);
+  const step = workflowSteps(shadow).find(item => item.name === 'Collect exact-head coverage after Build Spellbook');
+  const script = stepRun(step);
+  assert.ok(script.includes('COVERAGE_HEAD'));
+  assert.ok(script.includes('CodeQL'));
+  assert.ok(script.includes('sleep 20'));
+  assert.ok(script.includes('::warning::'));
+  assert.ok(script.includes("evidence='[]'"));
 });
 
 test('Pages deployment requires the verified main-branch bundle', () => {

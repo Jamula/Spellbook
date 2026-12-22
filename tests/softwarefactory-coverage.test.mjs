@@ -78,7 +78,7 @@ const run = (overrides = {}) => ({
 });
 const job = (overrides = {}) => ({
   name: 'Test coverage', head_sha: head, status: 'completed', conclusion: 'success',
-  started_at: started, completed_at: completed, steps: measurementSteps.map(name => ({
+  run_attempt: 1, started_at: started, completed_at: completed, steps: measurementSteps.map(name => ({
     name, status: 'completed', conclusion: 'success',
     ...(name === 'Save test and coverage diagnostics' ? {started_at: '2026-12-21T05:30:49Z', completed_at: created} : {})
   })), ...overrides
@@ -119,18 +119,18 @@ const mock = ({pulls = [pull()], runs = [run()], jobs = [job()], artifacts = [ar
 
 test('collects verified exact-head application counts and only one component', () => {
   const source = mock({runs: [
-    run({id: 3, run_attempt: 2, run_started_at: started}),
-    run({id: 4, run_attempt: 1, run_started_at: '2026-12-21T05:29:25Z'}),
+    run({id: 3, run_attempt: 2, run_started_at: '2026-12-21T05:29:23Z'}),
+    run({id: 4, run_attempt: 1, run_started_at: started}),
     run({id: 5, head_sha: otherHead, run_attempt: 3}),
     run({id: 6, event: 'push', run_attempt: 4})
-  ]});
+  ], jobs: [job({run_attempt: 1})]});
   assert.deepEqual(collectCoverage(source), [{
     prNumber: 12, headSha: head, expectedComponents: ['spellbook'], coverageReports: [{
       component: 'spellbook', head, lines: 98, lineTotal: 100, branches: 91, branchTotal: 100
     }]
   }]);
-  assert.ok(source.calls.some(([path]) => path.includes('/runs/4/jobs')));
-  assert.ok(!source.calls.some(([path]) => path.includes('/runs/3/jobs')));
+  assert.ok(source.calls.some(([path]) => path.includes('/runs/4/attempts/1/jobs')));
+  assert.ok(!source.calls.some(([path]) => path.includes('/runs/3/attempts/2/jobs')));
 });
 
 test('accepts stored and deflated reports and an archive comment', () => {
@@ -318,6 +318,18 @@ test('PR-scoped failures are logged and do not discard other PRs', () => {
   const evidence = collectCoverage({api: source.api, listItems: scoped, log: message => messages.push(message)});
   assert.deepEqual(evidence.map(item => item.prNumber), [13]);
   assert.match(messages[0], /PR #12.*AMBIGUOUS_COVERAGE_RUN_ATTEMPTS/);
+});
+
+test('rejects unfinished attempts and older jobs or uploads carried into failed-only reruns', () => {
+  for (const overrides of [
+    {jobs: [job({run_attempt: 2})]},
+    {jobs: [job({started_at: '2026-12-21T05:29:20Z'})]},
+    {jobs: [job({status: 'in_progress'})]},
+    {artifacts: [artifact({created_at: '2026-12-21T05:29:20Z'})]}
+  ]) {
+    const messages = [];
+    assert.deepEqual(collectCoverage({...mock(overrides), log: message => messages.push(message)}), []);
+  }
 });
 
 test('fails closed when an inventory is truncated', () => {

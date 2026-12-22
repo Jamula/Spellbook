@@ -47,8 +47,10 @@ with `code-quality: write`.
 
 The automode caller also reevaluates read-only shadow receipts after
 `Build Spellbook` and `CodeQL` workflow runs on `main`, and after same-repository
-PR `Build Spellbook` or security CodeQL completions for exact-head coverage
-refresh. All completion observers share the default-ref group; `validate-policy`
+exact-head coverage refresh. PR refresh runs from the Build workflow after the
+coverage job; it waits briefly for CodeQL and never attaches observer checks
+to `main`.
+All completion observers share the default-ref group; `validate-policy`
 remains unconditional so excluded observer events cannot poison main health.
 Its read-only evaluator still
 requires current main health and every configured exact-head gate, so stale or

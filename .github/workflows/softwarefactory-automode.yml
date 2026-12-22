@@ -8,6 +8,7 @@ on:
     branches: [main]
   workflow_run:
     workflows: [Build Spellbook, CodeQL]
+    branches: [main]
     types: [completed]
   workflow_dispatch:
 
@@ -53,7 +54,7 @@ jobs:
         run: node --test tests/softwarefactory-coverage.test.mjs
 
   collect-coverage:
-    if: ${{ github.event_name != 'merge_group' && (github.event_name != 'workflow_run' || github.event.workflow_run.head_branch == 'main' || (github.event.workflow_run.head_repository.full_name == github.repository && ((github.event.workflow_run.name == 'Build Spellbook' && github.event.workflow_run.event == 'pull_request') || (github.event.workflow_run.event == 'dynamic' && startsWith(github.event.workflow_run.head_branch, 'refs/pull/') && endsWith(github.event.workflow_run.head_branch, '/head') && (github.event.workflow_run.path == 'dynamic/github-code-scanning/codeql' || startsWith(github.event.workflow_run.name, 'PR #')))))) }}
+    if: github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -79,15 +80,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if [ -f .github/scripts/softwarefactory-coverage.mjs ]; then
-            evidence=$(node .github/scripts/softwarefactory-coverage.mjs)
+            if evidence=$(node .github/scripts/softwarefactory-coverage.mjs); then
+              :
+            else
+              echo '::warning::Coverage collection failed; shadow evidence remains unverified.' >&2
+              evidence='[]'
+            fi
           else
-            echo 'Trusted default branch does not yet contain the coverage collector; shadow evidence remains unverified.' >&2
+            echo '::warning::Trusted default branch does not yet contain the coverage collector.' >&2
             evidence='[]'
           fi
           printf 'evidence=%s\n' "$evidence" >> "$GITHUB_OUTPUT"
 
   evaluate:
-    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.validate-policy.result == 'success' && (github.event_name != 'workflow_run' || github.event.workflow_run.head_branch == 'main' || (github.event.workflow_run.head_repository.full_name == github.repository && ((github.event.workflow_run.name == 'Build Spellbook' && github.event.workflow_run.event == 'pull_request') || (github.event.workflow_run.event == 'dynamic' && startsWith(github.event.workflow_run.head_branch, 'refs/pull/') && endsWith(github.event.workflow_run.head_branch, '/head') && (github.event.workflow_run.path == 'dynamic/github-code-scanning/codeql' || startsWith(github.event.workflow_run.name, 'PR #')))))) }}
+    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.validate-policy.result == 'success' }}
     needs: [validate-policy, collect-coverage]
     uses: Jamula/SoftwareFactory/.github/workflows/reusable-automode-enqueue.yml@19b0e24f80fc2231bb6ee17b09e268c455a8d41d
     with:

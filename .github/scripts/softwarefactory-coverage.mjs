@@ -312,23 +312,25 @@ const trustedMeasurement = (json, head) => {
     [...baseline].every(([path, sha]) => proposed.get(path) === sha);
 };
 
-const trustedJob = (job, head) => {
+const trustedJob = (job, head, run) => {
   if (job.name !== 'Test coverage' || job.head_sha !== head || job.status !== 'completed' ||
-      job.conclusion !== 'success' || !Array.isArray(job.steps)) return false;
+      job.conclusion !== 'success' || !Array.isArray(job.steps) ||
+      job.run_attempt !== run.run_attempt || instant(job.started_at) < attemptTime(run) ||
+      !Number.isFinite(instant(job.started_at))) return false;
   return measurementSteps.every(name => {
     const steps = job.steps.filter(step => step.name === name);
     return steps.length === 1 && steps[0].status === 'completed' && steps[0].conclusion === 'success';
   });
 };
 
-const artifactMatchesJob = (artifact, job) => {
+const artifactMatchesJob = (artifact, job, run) => {
   if (artifact.name !== artifactName || artifact.expired !== false) return false;
   const step = job.steps.find(item => item.name === uploadStep);
   const created = instant(artifact.created_at);
   const started = instant(step.started_at);
   const completed = instant(step.completed_at);
   if (!Number.isFinite(created) || !Number.isFinite(started) || !Number.isFinite(completed) ||
-      created < started || created > completed) return false;
+      created < started || created > completed || created < attemptTime(run)) return false;
   return true;
 };
 
@@ -349,17 +351,21 @@ export function collectCoverage({api = gh, listItems = (path, key) => list(api, 
         throw new Error('AMBIGUOUS_COVERAGE_RUN_ATTEMPTS');
       }
       const run = runs[0];
-      if (!run || run.status !== 'completed' || run.conclusion !== 'success') continue;
-      const jobs = listItems(`repos/${repository}/actions/runs/${run.id}/jobs?per_page=100`, 'jobs');
+      const currentRun = process.env.COVERAGE_HEAD === head &&
+        String(run?.id) === process.env.COVERAGE_RUN_ID &&
+        String(run?.run_attempt) === process.env.COVERAGE_RUN_ATTEMPT;
+      if (!run || (run.status !== 'completed' || run.conclusion !== 'success') && !currentRun) continue;
+      if (currentRun && run.status === 'completed' && run.conclusion !== 'success') continue;
+      const jobs = listItems(`repos/${repository}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`, 'jobs');
       const coverageJobs = jobs.filter(job => job.name === 'Test coverage');
-      if (coverageJobs.length !== 1 || !trustedJob(coverageJobs[0], head)) continue;
+      if (coverageJobs.length !== 1 || !trustedJob(coverageJobs[0], head, run)) continue;
       const coverageJob = coverageJobs[0];
       if (!trustedMeasurement(json, head)) {
         log(`Coverage measurement differs from trusted main for PR #${pr.number} at ${head}`);
         continue;
       }
       const artifacts = listItems(`repos/${repository}/actions/runs/${run.id}/artifacts?per_page=100`, 'artifacts')
-        .filter(item => artifactMatchesJob(item, coverageJob));
+        .filter(item => artifactMatchesJob(item, coverageJob, run));
       if (artifacts.length !== 1) {
         if (artifacts.length > 1) throw new Error('DUPLICATE_COVERAGE_ARTIFACT');
         log(`Coverage artifact unavailable for PR #${pr.number} at ${head}`);
