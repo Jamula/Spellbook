@@ -5,6 +5,8 @@ import { readFileSync } from 'node:fs';
 import { webkit, devices } from 'playwright';
 import { buildUnplayableHevcMov } from '../helpers/playable-mov.mjs';
 import { createWebKitDiagnostics } from './webkit-diagnostics.mjs';
+// The required WebKit job runs this entry point; also exercise failure diagnostics on green runs.
+import './webkit-diagnostics.test.mjs';
 
 const origin = process.env.SPELLBOOK_TEST_ORIGIN ?? 'http://127.0.0.1:4173';
 const appOrigin = new URL(origin).origin;
