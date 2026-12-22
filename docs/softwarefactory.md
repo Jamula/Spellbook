@@ -7,15 +7,21 @@ shadow mode; it does not enqueue or merge pull requests. The default-branch
 coverage collector reads the exact-head `spellbook-coverage` artifact from a
 successful same-repository `Build Spellbook` pull-request run. It verifies the
 `Test coverage` job's measurement and upload steps, artifact head and upload
-time, and matching trusted default-branch measurement definitions, then passes
-well-formed Cobertura counts to the pinned evaluator as one component
-(`spellbook`). Missing, failed, fork, or stale evidence is not fabricated;
+time, and matching default-branch measurement definitions, then reports
+well-formed Cobertura counts as diagnostics for one component (`spellbook`).
+Missing, failed, fork, or stale evidence is not fabricated;
 malformed reports are omitted with a diagnostic. Leading XML comments are
 scanned without backtracking. The collector is checked out from the trusted
 default branch, not the proposed PR, and has only read permissions. The proposed PR separately
 runs its collector tests. The first rollout PR can report unverified coverage
 until this collector is present on `main`. This does not bypass review,
 checks, native queue protections, or a Stage 2 owner gate.
+These counts are **PR-produced diagnostics only**: the .NET tests execute
+PR-controlled code in a writable checkout, so an independent trusted
+measurement boundary is not established. The callers retain empty eligibility
+evidence rather than presenting these diagnostics as verified coverage.
+The native 97/90 gate remains enforced separately; shadow eligibility stays
+unverified until an independent trusted measurement is available.
 GitHub retains same-named artifacts across reruns; only an artifact created
 during the latest successful `Test coverage` upload step is eligible. PR-controlled
 Node boundary tests run after that upload and cannot poison its measurement.

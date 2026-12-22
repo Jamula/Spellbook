@@ -3183,11 +3183,12 @@ test('required policy validation is emitted by automode and gates evaluation', (
     'Coverage collector must publish the output consumed by evaluate'
   );
   assert.ok(
-    stepRun(collectStep).includes('evidence=%s\\n'),
-    'Coverage collector must publish the serialized evidence output'
+    stepRun(collectStep).includes('evidence=[]'),
+    'Coverage collector must emit empty eligibility evidence'
   );
   assert.ok(stepRun(collectStep).includes('::warning::'));
-  assert.ok(stepRun(collectStep).includes("evidence='[]'"));
+  assert.ok(stepRun(collectStep).includes("evidence=[]"));
+  assert.ok(stepRun(collectStep).includes('PR-produced coverage diagnostics'));
   const coverageTest = validationSteps.find(step => step.name === 'Test read-only exact-head coverage collection');
   assert.ok(coverageTest, 'The proposed wiring job must test the collector');
   assert.equal(stepRun(coverageTest), 'node --test tests/softwarefactory-coverage.test.mjs');

@@ -91,7 +91,12 @@ export async function refresh({factoryDir = process.env.FACTORY_DIR, triggerHead
   const mainChecks = getChecks(main.target.oid);
   const pulls = api('pulls?state=open&base=main&per_page=100');
   const candidates = pulls.filter(pr => pr.head?.sha === triggerHead && pr.head?.repo?.full_name === repo);
-  const evidence = coverage();
+  try {
+    const diagnostics = coverage();
+    if (diagnostics.length) console.error(`PR-produced coverage diagnostics (not trusted for eligibility): ${JSON.stringify(diagnostics)}`);
+  } catch (error) {
+    console.error(`Coverage diagnostics unavailable: ${error.message}`);
+  }
   const input = {
     policy, policyOptions: {expectedRepositoryId: 1448979947},
     mainHealth: mainHealth(main.target.oid, main.target.statusCheckRollup?.state ?? null, mainChecks, runId),
@@ -99,7 +104,7 @@ export async function refresh({factoryDir = process.env.FACTORY_DIR, triggerHead
       const details = query(prQuery, {number: pr.number}).pullRequest;
       return candidate(details, getChecks(details.headRefOid));
     }),
-    coverageByPr: evidence.filter(item => candidates.some(pr => pr.number === item.prNumber && pr.head.sha === item.headSha))
+    coverageByPr: []
   };
   const verdict = evaluateShadowPullRequestsForPolicy(input);
   console.log(JSON.stringify(verdict));

@@ -79,18 +79,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          printf 'evidence=[]\n' >> "$GITHUB_OUTPUT"
           if [ -f .github/scripts/softwarefactory-coverage.mjs ]; then
-            if evidence=$(node .github/scripts/softwarefactory-coverage.mjs); then
-              :
+            if diagnostics=$(node .github/scripts/softwarefactory-coverage.mjs); then
+              printf 'PR-produced coverage diagnostics (not trusted for eligibility): %s\n' "$diagnostics"
             else
               echo '::warning::Coverage collection failed; shadow evidence remains unverified.' >&2
-              evidence='[]'
             fi
           else
             echo '::warning::Trusted default branch does not yet contain the coverage collector.' >&2
-            evidence='[]'
           fi
-          printf 'evidence=%s\n' "$evidence" >> "$GITHUB_OUTPUT"
 
   evaluate:
     if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.validate-policy.result == 'success' }}
