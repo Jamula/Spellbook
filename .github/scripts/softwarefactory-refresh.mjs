@@ -149,13 +149,13 @@ export async function refresh({factoryDir = process.env.FACTORY_DIR, triggerHead
     const current = query(mainQuery, {}).defaultBranchRef;
     if (current?.name !== 'main' || typeof current.target?.oid !== 'string') throw new Error('INVALID_REFRESH_DEFAULT_BRANCH');
     if (current.target.oid !== main.target.oid) throw new Error('STALE_REFRESH_MAIN');
+    return current.target;
   };
   if (String(killSwitch).toLowerCase() === 'true' || policy.mode === 'disabled' || policy.killSwitch || !callerEnabled) {
     stableMain();
     return emit({valid: true, shadow: true, readOnly: true, liveMutation: false, status: 'DISABLED_BY_POLICY',
       active: false, shadowEligibleCount: 0, enqueue: [], updateBranch: [], decisions: []}, policy, main.target.oid, [], receiptDir);
   }
-  const mainChecks = getChecks(main.target.oid);
   const pulls = api('pulls?state=open&base=main&per_page=100');
   if (!Array.isArray(pulls)) throw new Error('INVALID_REFRESH_PULLS');
   if (pulls.length >= 100) throw new Error('INCOMPLETE_REFRESH_PULLS');
@@ -169,8 +169,6 @@ export async function refresh({factoryDir = process.env.FACTORY_DIR, triggerHead
   }
   const input = {
     policy, policyOptions: {expectedRepositoryId: 1448979947},
-    mainHealth: mainHealth(main.target.oid, main.target.statusCheckRollup?.state ?? null, mainChecks, runId,
-      main.target.statusCheckRollup?.contexts?.pageInfo?.hasNextPage ? null : main.target.statusCheckRollup?.contexts?.nodes),
     pullRequests: candidates.map(pr => {
       const details = query(prQuery, {number: pr.number}).pullRequest;
       try {
@@ -192,7 +190,9 @@ export async function refresh({factoryDir = process.env.FACTORY_DIR, triggerHead
     }).filter(Boolean),
     coverageByPr: []
   };
-  stableMain();
+  const currentMain = stableMain();
+  input.mainHealth = mainHealth(currentMain.oid, currentMain.statusCheckRollup?.state ?? null, getChecks(currentMain.oid), runId,
+    currentMain.statusCheckRollup?.contexts?.pageInfo?.hasNextPage ? null : currentMain.statusCheckRollup?.contexts?.nodes);
   const verdict = evaluateShadowPullRequestsForPolicy(input);
   return emit(verdict, policy, main.target.oid, input.pullRequests.map(pr => ({number: pr.number, headSha: pr.headRefOid})), receiptDir);
 }

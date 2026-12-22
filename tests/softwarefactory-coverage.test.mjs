@@ -414,34 +414,46 @@ const policy = {repository: repo, repositoryId: 1448979947, defaultBranch: 'main
 const main = {defaultBranchRef: {name: 'main', target: {oid: head, statusCheckRollup: {state: 'SUCCESS'}}}};
 const encoded = value => ({content: Buffer.from(value).toString('base64')});
 const refreshFixture = ({stop = false, caller = true, parserValid = true, coverageFails = false, changePin = false,
-  callerText = null, headChange = false, filesError = null, mainChange = false} = {}) => {
+  callerText = null, headChange = false, filesError = null, mainChange = false, mainSnapshots = null,
+  mainCheckSnapshots = null, prHead = head} = {}) => {
   const calls = [];
   const policyText = JSON.stringify({...policy, ...(stop ? {killSwitch: true} : {})});
   const api = path => {
     calls.push(path);
     if (path.includes('softwarefactory-policy')) return encoded(policyText);
     if (path.includes('softwarefactory-automode')) return encoded(callerText ?? `enabled: ${caller}`);
-    if (path.includes('pulls?')) return [pull(), pull({number: 13})];
-    if (/pulls\/\d+$/.test(path)) return {head: {sha: headChange ? otherHead : head}};
+    if (path.includes('pulls?')) return [12, 13].map(number => pull({number, head: {sha: prHead, repo: {full_name: repo}}}));
+    if (/pulls\/\d+$/.test(path)) return {head: {sha: headChange ? otherHead : prHead}};
     throw new Error(`unexpected ${path}`);
   };
   const options = {factoryDir: 'fixture', verifyPin: () => changePin ? 'b'.repeat(40) : pin,
     loadFactory: async () => ({
       parseRepositoryGatePolicyJson: () => ({valid: parserValid, reason: 'INVALID_POLICY', policy: {repository: repo, baseBranch: 'main'}}),
       evaluateShadowPullRequestsForPolicy: input => {
+        calls.push('evaluate');
         calls.push(input);
-        return {valid: true, status: 'SHADOW_EVALUATED', active: true, decisions: input.pullRequests.map(pr => ({number: pr.number, headSha: pr.headRefOid}))};
+        return {valid: true, status: 'SHADOW_EVALUATED', active: true,
+          mainHealthy: input.mainHealth.rollupState === 'SUCCESS',
+          decisions: input.pullRequests.map(pr => ({number: pr.number, headSha: pr.headRefOid}))};
       }
     }),
-    api, query: (query, vars) => query.includes('defaultBranchRef')
-      ? (mainChange && calls.filter(item => item === 'main-query').length > 0
-        ? {defaultBranchRef: {name: 'main', target: {oid: otherHead, statusCheckRollup: {state: 'SUCCESS'}}}}
-        : (calls.push('main-query'), main))
-      : {pullRequest: {
-      number: vars.number, headRefOid: head, isDraft: false, baseRefName: 'main', mergeable: 'MERGEABLE',
-      mergeStateStatus: 'CLEAN', commits: {nodes: []}, reviews: {nodes: []}, reviewThreads: {nodes: []}
-    }},
-    getChecks: () => [], getFiles: () => {
+    api, query: (query, vars) => {
+      if (query.includes('defaultBranchRef')) {
+        const index = calls.filter(item => item === 'main-query').length;
+        calls.push('main-query');
+        if (mainChange && index > 0) return {defaultBranchRef: {name: 'main', target: {oid: otherHead, statusCheckRollup: {state: 'SUCCESS'}}}};
+        return mainSnapshots?.[index] ?? main;
+      }
+      return {pullRequest: {
+        number: vars.number, headRefOid: prHead, isDraft: false, baseRefName: 'main', mergeable: 'MERGEABLE',
+        mergeStateStatus: 'CLEAN', commits: {nodes: []}, reviews: {nodes: []}, reviewThreads: {nodes: []}
+      }};
+    },
+    getChecks: sha => {
+      const index = calls.filter(item => item === 'main-query').length - 1;
+      calls.push(`checks:${sha}`);
+      return sha === head && mainCheckSnapshots ? mainCheckSnapshots[index] ?? [] : [];
+    }, getFiles: () => {
       if (filesError) throw new Error(filesError);
       return ['Spellbook/Services/DeckStore.cs'];
     },
@@ -458,6 +470,48 @@ test('observer reconciles every same-repository PR and preserves receipt identit
   assert.equal(verdict.policyCommitSha, head);
   assert.deepEqual(verdict.evaluatedHeads, [{number: 12, headSha: head}, {number: 13, headSha: head}]);
   assert.equal(verdict.decisions.length, 2);
+});
+
+test('refresh evaluates final same-SHA main health after a required check rerun fails', async () => {
+  const required = {id: 4, name: 'build', app: {id: 15368}, head_sha: head, status: 'completed', conclusion: 'success'};
+  const own = {id: 3, name: 'refresh-pr', app: {id: 15368}, head_sha: head, status: 'in_progress',
+    details_url: 'https://github.com/Jamula/Spellbook/actions/runs/123/job/3'};
+  const snapshot = (state, nodes) => ({defaultBranchRef: {name: 'main', target: {oid: head,
+    statusCheckRollup: {state, contexts: {pageInfo: {hasNextPage: false}, nodes}}}}});
+  const context = (name, status, conclusion) => ({__typename: 'CheckRun', name, status, conclusion});
+  const initial = snapshot('SUCCESS', [context('build', 'COMPLETED', 'SUCCESS')]);
+  const latest = snapshot('FAILURE', [context('build', 'COMPLETED', 'FAILURE')]);
+  const {options, calls} = refreshFixture({prHead: otherHead, mainSnapshots: [initial, latest],
+    mainCheckSnapshots: [[required], [own, {...required, conclusion: 'failure'}]]});
+  options.runId = '123';
+  const verdict = await refresh(options);
+  assert.equal(verdict.mainHealthy, false);
+  assert.equal(verdict.policyCommitSha, head);
+  const input = calls.find(item => typeof item === 'object');
+  assert.deepEqual(input.mainHealth, {headOid: head, rollupState: 'FAILURE', checksComplete: true,
+    checkRuns: [{name: 'build', status: 'completed', conclusion: 'failure', appId: 15368, headSha: head}]});
+  assert.equal(calls.filter(item => item === `checks:${head}`).length, 1);
+  assert.ok(calls.indexOf(`checks:${head}`) > calls.lastIndexOf('main-query'));
+  assert.ok(calls.indexOf('evaluate') > calls.indexOf(`checks:${head}`));
+});
+
+test('refresh uses final same-SHA rollup contexts for own-observer exclusion', async () => {
+  const own = {id: 3, name: 'refresh-pr', app: {id: 15368}, head_sha: head, status: 'in_progress',
+    details_url: 'https://github.com/Jamula/Spellbook/actions/runs/123/job/3'};
+  const required = {id: 4, name: 'build', app: {id: 15368}, head_sha: head, status: 'completed', conclusion: 'success'};
+  const context = {__typename: 'CheckRun', name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS'};
+  const snapshot = (state, nodes) => ({defaultBranchRef: {name: 'main', target: {oid: head,
+    statusCheckRollup: {state, contexts: {pageInfo: {hasNextPage: false}, nodes}}}}});
+  const ownContext = {__typename: 'CheckRun', name: 'refresh-pr', detailsUrl: own.details_url};
+  const {options, calls} = refreshFixture({prHead: otherHead,
+    mainSnapshots: [snapshot('PENDING', [context, {...ownContext, detailsUrl: 'other'}]), snapshot('PENDING', [context, ownContext])],
+    mainCheckSnapshots: [[required], [own, required]]});
+  options.runId = '123';
+  const verdict = await refresh(options);
+  assert.equal(verdict.mainHealthy, true);
+  const input = calls.find(item => typeof item === 'object');
+  assert.equal(input.mainHealth.rollupState, 'SUCCESS');
+  assert.deepEqual(input.mainHealth.checkRuns.map(item => item.name), ['build']);
 });
 
 test('observer validates stops before collecting and rejects invalid policy or pin', async () => {

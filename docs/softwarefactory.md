@@ -64,6 +64,9 @@ exact-head coverage refresh. PR refresh uses a dedicated feature completion
 observer for successful Build and CodeQL runs, including reruns. It calls the
 pinned evaluator and ignores only its own pending main observer when all other
 main checks succeeded; it never ignores required checks or candidate failures.
+Immediately before evaluation it refreshes main's rollup and check inventory,
+so a rerun that changes health without a new main commit is reflected in the
+receipt.
 Main and feature completion observers share the default-ref group; each
 observer ignores only its own pending check, while all other main checks must
 succeed. A separate main-push workflow emits `validate-policy` independently,
