@@ -38,6 +38,11 @@ jobs:
         run: dotnet build Spellbook/Spellbook.csproj --configuration Release --no-restore --warnaserror
       - name: Publish static site
         run: dotnet publish Spellbook/Spellbook.csproj --configuration Release --no-build --no-restore --output publish
+      - name: Verify local Aspire observability
+        run: |
+          dotnet restore Spellbook.AppHost/Spellbook.AppHost.csproj --locked-mode
+          dotnet build Spellbook.AppHost/Spellbook.AppHost.csproj --configuration Release --no-restore
+          node --test tests/devhost.test.mjs
       - name: Check deployable site and Pages Functions exist
         run: |
           test -s publish/wwwroot/index.html
