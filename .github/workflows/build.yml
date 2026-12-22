@@ -264,6 +264,11 @@ jobs:
           cache-dependency-path: |
             Spellbook/packages.lock.json
             Spellbook.Tests/packages.lock.json
+      - name: Install trusted .NET SDK when it differs from the proposed SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: trusted/global.json
+          cache: false
       - name: Restore tests and application
         run: dotnet restore Spellbook.Tests/Spellbook.Tests.csproj --locked-mode
       - name: Test with Cobertura coverage

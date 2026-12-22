@@ -2940,6 +2940,14 @@ test('consumer workflow gates remain non-weakening', () => {
   assert.equal(scalarValue(trustedWith, 'ref', stepFieldIndent(trusted) + 2), '${{ github.event.repository.default_branch }}');
   assert.equal(scalarValue(trustedWith, 'path', stepFieldIndent(trusted) + 2), 'trusted');
   assert.ok(coverageSteps.indexOf(trusted) < coverageSteps.indexOf(testStep));
+  const trustedSdk = coverageSteps.find(step => step.name === 'Install trusted .NET SDK when it differs from the proposed SDK');
+  assert.ok(trustedSdk);
+  const sdkWith = indentedBlock(trustedSdk.body, 'with', stepFieldIndent(trustedSdk));
+  assert.equal(scalarValue(sdkWith, 'global-json-file', stepFieldIndent(trustedSdk) + 2), 'trusted/global.json');
+  assert.equal(scalarValue(sdkWith, 'cache', stepFieldIndent(trustedSdk) + 2), 'false');
+  const trustedBoundary = coverageSteps.find(step => step.name === 'Verify coverage gate boundary cases');
+  assert.ok(coverageSteps.indexOf(trusted) < coverageSteps.indexOf(trustedSdk));
+  assert.ok(coverageSteps.indexOf(trustedSdk) < coverageSteps.indexOf(trustedBoundary));
   assert.ok(!jobs.some(job => job.id === 'shadow-evaluate'));
   assert.equal(
     protectedScalarValue(coverageJob.body, 'if', 4, 'Test coverage job'),
