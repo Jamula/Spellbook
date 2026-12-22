@@ -1362,9 +1362,7 @@ public sealed class AccountSessionBoundary
                 cleanupOwned = ownsPendingCleanupRecovery;
             }
             if (!cleanupOwned)
-                return hasPersistedRecovery
-                    ? SignOutCleanupResult.RecoveryRequired
-                    : SignOutCleanupResult.Completed;
+                return await ClassifyUnownedCleanupAsync();
 
             lock (revocationSync)
             {
@@ -1378,6 +1376,24 @@ public sealed class AccountSessionBoundary
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             return SignOutCleanupResult.TimedOut;
+        }
+    }
+
+    private async Task<SignOutCleanupResult> ClassifyUnownedCleanupAsync()
+    {
+        if (sessionSignal is null)
+            return SignOutCleanupResult.Completed;
+
+        try
+        {
+            return await sessionSignal.HasPendingSignOutCleanupAsync()
+                ? SignOutCleanupResult.RecoveryRequired
+                : SignOutCleanupResult.Completed;
+        }
+        catch (Exception ex) when (ex is JSException or InvalidOperationException)
+        {
+            LastCrossTabSignalError = ex;
+            return SignOutCleanupResult.Failed;
         }
     }
 
@@ -1692,8 +1708,14 @@ public sealed class AccountSessionBoundary
         long expectedGeneration;
         lock (revocationSync)
         {
+            // A concurrent completion callback may already have cleared recovery.
+            // That is success, not a revocation failure, when no work remains.
             if (!ownsPendingCleanupRecovery)
-                return false;
+            {
+                return !inheritedPendingCleanupRecovery &&
+                    !pendingCleanupPersistenceFailed &&
+                    !HasOutstandingCleanupWorkLocked();
+            }
             if (inheritedPendingCleanupRecovery)
                 return false;
             expectedGeneration = cleanupRecoveryGeneration;
