@@ -1444,6 +1444,166 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    [DataRow("outstanding")]
+    [DataRow("owned")]
+    [DataRow("persistence")]
+    public async Task ActiveWaiterDoesNotCompleteWhenCleanupAppearsDuringSignalRead(string appeared)
+    {
+        var clock = new FakeTimeProvider(BaseTime);
+        var releaseRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var readBlocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingCleanupReadBlocked = readBlocked,
+            ReleaseBlockedPendingCleanupRead = releaseRead.Task
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            clock,
+            tokenClient: new OidcTokenClient(
+                new HttpClient(new StubHandler((_, _) =>
+                    Task.FromResult(CreateResponse(HttpStatusCode.OK)))),
+                clock),
+            sessionSignal: signal);
+        boundary.CompleteSignIn(
+            AccountIdentity.Create(Issuer, "auth0|alice", "Alice"),
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-1",
+            refreshToken: "refresh-token-1");
+        var gate = GetRefreshGate(boundary);
+        TestChecks.IsTrue(await gate.WaitAsync(TimeSpan.FromSeconds(2)));
+        try
+        {
+            await boundary.SignOutAsync("/settings");
+            var wait = boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2));
+            signal.BlockNextPendingCleanupRead = true;
+            SetPrivate(boundary, "ownsPendingCleanupRecovery", false);
+            signal.PendingCleanup = false;
+            gate.Release();
+            await readBlocked.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            switch (appeared)
+            {
+                case "owned":
+                    SetPrivate(boundary, "ownsPendingCleanupRecovery", true);
+                    break;
+                case "persistence":
+                    SetPrivate(boundary, "pendingCleanupPersistenceFailed", true);
+                    break;
+                default:
+                    SetPrivate(boundary, "pendingPrivateCleanup", true);
+                    break;
+            }
+
+            releaseRead.TrySetResult();
+            TestChecks.AreEqual(SignOutCleanupResult.Failed, await wait);
+        }
+        finally
+        {
+            releaseRead.TrySetResult();
+            if (gate.CurrentCount == 0)
+                gate.Release();
+        }
+    }
+
+    [TestMethod]
+    public async Task ActiveWaiterTimesOutWhenSignalReadExceedsCleanupBound()
+    {
+        var clock = new FakeTimeProvider(BaseTime);
+        var readBlocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingCleanupReadBlocked = readBlocked,
+            ReleaseBlockedPendingCleanupRead = new TaskCompletionSource().Task
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            clock,
+            tokenClient: new OidcTokenClient(
+                new HttpClient(new StubHandler((_, _) =>
+                    Task.FromResult(CreateResponse(HttpStatusCode.OK)))),
+                clock),
+            sessionSignal: signal);
+        boundary.CompleteSignIn(
+            AccountIdentity.Create(Issuer, "auth0|alice", "Alice"),
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-1",
+            refreshToken: "refresh-token-1");
+        var gate = GetRefreshGate(boundary);
+        TestChecks.IsTrue(await gate.WaitAsync(TimeSpan.FromSeconds(2)));
+        try
+        {
+            await boundary.SignOutAsync("/settings");
+            var wait = boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2));
+            signal.BlockNextPendingCleanupRead = true;
+            SetPrivate(boundary, "ownsPendingCleanupRecovery", false);
+            signal.PendingCleanup = false;
+            gate.Release();
+            await readBlocked.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            clock.Advance(TimeSpan.FromSeconds(2));
+            TestChecks.AreEqual(SignOutCleanupResult.TimedOut, await wait);
+        }
+        finally
+        {
+            if (gate.CurrentCount == 0)
+                gate.Release();
+        }
+    }
+
+    [TestMethod]
+    public async Task ActiveWaiterPropagatesCallerCancellationDuringSignalRead()
+    {
+        var clock = new FakeTimeProvider(BaseTime);
+        var readBlocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var signal = new ControllableAccountSessionSignal
+        {
+            PendingCleanupReadBlocked = readBlocked,
+            ReleaseBlockedPendingCleanupRead = new TaskCompletionSource().Task
+        };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            clock,
+            tokenClient: new OidcTokenClient(
+                new HttpClient(new StubHandler((_, _) =>
+                    Task.FromResult(CreateResponse(HttpStatusCode.OK)))),
+                clock),
+            sessionSignal: signal);
+        boundary.CompleteSignIn(
+            AccountIdentity.Create(Issuer, "auth0|alice", "Alice"),
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-1",
+            refreshToken: "refresh-token-1");
+        var gate = GetRefreshGate(boundary);
+        TestChecks.IsTrue(await gate.WaitAsync(TimeSpan.FromSeconds(2)));
+        using var caller = new CancellationTokenSource();
+        try
+        {
+            await boundary.SignOutAsync("/settings");
+            var wait = boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2), caller.Token);
+            signal.BlockNextPendingCleanupRead = true;
+            SetPrivate(boundary, "ownsPendingCleanupRecovery", false);
+            signal.PendingCleanup = false;
+            gate.Release();
+            await readBlocked.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            caller.Cancel();
+            var canceled = false;
+            try
+            {
+                await wait;
+            }
+            catch (OperationCanceledException)
+            {
+                canceled = true;
+            }
+            TestChecks.IsTrue(canceled);
+        }
+        finally
+        {
+            if (gate.CurrentCount == 0)
+                gate.Release();
+        }
+    }
+
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public async Task AccountControlsSignOutCoordinatesDelayedRefreshRevocationsWithNavigation(
@@ -4159,6 +4319,9 @@ public sealed class LiveAuthClientTests
         public bool ThrowMarkPendingCleanup { get; set; }
         public TaskCompletionSource? ClearPendingCleanupStarted { get; set; }
         public TaskCompletionSource? ReleaseClearPendingCleanup { get; set; }
+        public bool BlockNextPendingCleanupRead { get; set; }
+        public TaskCompletionSource? PendingCleanupReadBlocked { get; set; }
+        public Task? ReleaseBlockedPendingCleanupRead { get; set; }
         public bool PendingProviderLogoutIntent { get; set; }
         public bool? PendingProviderLogoutAfterClaim { get; set; }
         public int? PendingProviderLogoutDisappearOnRead { get; set; }
@@ -4279,12 +4442,20 @@ public sealed class LiveAuthClientTests
             return ValueTask.FromResult(true);
         }
 
-        public ValueTask<bool> HasPendingSignOutCleanupAsync(
+        public async ValueTask<bool> HasPendingSignOutCleanupAsync(
             CancellationToken cancellationToken = default)
         {
             if (FailRecoveryReads)
                 throw new Microsoft.JSInterop.JSException("sessionStorage denied");
-            return ValueTask.FromResult(PendingCleanup);
+            if (BlockNextPendingCleanupRead &&
+                ReleaseBlockedPendingCleanupRead is { } release)
+            {
+                BlockNextPendingCleanupRead = false;
+                PendingCleanupReadBlocked?.TrySetResult();
+                await release.WaitAsync(cancellationToken);
+            }
+
+            return PendingCleanup;
         }
 
         public async ValueTask<bool> ClearPendingSignOutCleanupAsync(
