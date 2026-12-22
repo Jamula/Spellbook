@@ -27,6 +27,41 @@ dotnet publish Spellbook/Spellbook.csproj -c Release -o publish
 
 The deployable static site is `publish/wwwroot`. Cloudflare Pages builds can run in CI where .NET 10 is installed, or you can upload the published directory as an artifact.
 
+### Optional local Aspire dashboard
+
+For local development only, publish the static app and start the Aspire AppHost:
+
+```bash
+dotnet publish Spellbook/Spellbook.csproj -c Release -o publish
+dotnet run --project Spellbook.AppHost/Spellbook.AppHost.csproj
+```
+
+The .NET 10 SDK and the Aspire CLI are required; the SDK can acquire the pinned
+CLI when needed. Aspire may prompt to trust a local development certificate.
+Open the dashboard login URL printed by the AppHost, then open the `spellbook`
+resource endpoint. Republish after changing the app. The local host serves the
+published static site but does **not** implement Cloudflare Pages Functions;
+account, feedback, and other API-dependent features require their normal backend.
+It is not a production deployment configuration.
+
+The local host sends an OpenTelemetry count and a generic span for each static
+request to the local Aspire dashboard. It does not instrument the WebAssembly
+client or collect request paths, query strings, deck data, identities, or media.
+The host rejects non-loopback OTLP endpoints; ordinary app runs and production
+do not use this host or export this telemetry. Keep dashboard access private.
+The dashboard and orchestration run locally without a paid service.
+
+To check the local host's serving, telemetry and endpoint restrictions:
+
+```bash
+dotnet build Spellbook.AppHost/Spellbook.AppHost.csproj -c Release
+node --test tests/devhost.test.mjs
+```
+
+The CI iPhone WebKit smoke job uses Playwright against the published app.
+Seeded browser-test limitations are tracked in [#152](https://github.com/Jamula/Spellbook/issues/152);
+physical iPhone Safari acceptance remains separate.
+
 ## Tests and code coverage
 
 Run the component workflow, persistence, import validation, export, and card-count tests with:
