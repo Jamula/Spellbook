@@ -395,20 +395,34 @@ test('renamed files retain protected paths and incomplete inventories fail close
     ['docs/new.md', '.github/workflows/build.yml']);
   assert.throws(() => changedFiles(12, () => [{filename: null}]), /INVALID_REFRESH_FILES/);
   assert.equal(candidate({number: 12, files: []}, []).changedFilesComplete, false);
+  assert.equal(candidate({number: 12, files: Array.from({length: 502}, (_, i) => `f${i}`)}, []).files.length, 500);
+  assert.equal(candidate({number: 12, files: Array.from({length: 502}, (_, i) => `f${i}`)}, []).changedFilesComplete, false);
+  for (const count of [499, 500, 501]) {
+    const items = Array.from({length: count}, (_, i) => ({filename: `f${i}`}));
+    const api = path => {
+      const page = Number(path.match(/[?&]page=(\d+)/)[1]);
+      assert.ok(path.includes('per_page=100'));
+      return items.slice((page - 1) * 100, page * 100);
+    };
+    if (count === 501) assert.throws(() => changedFiles(12, api), /INCOMPLETE_REFRESH_FILES/);
+    else assert.equal(changedFiles(12, api).length, count);
+  }
 });
 
 const pin = '19b0e24f80fc2231bb6ee17b09e268c455a8d41d';
 const policy = {repository: repo, repositoryId: 1448979947, defaultBranch: 'main', mode: 'shadow', killSwitch: false, requireFormalApproval: true};
 const main = {defaultBranchRef: {name: 'main', target: {oid: head, statusCheckRollup: {state: 'SUCCESS'}}}};
 const encoded = value => ({content: Buffer.from(value).toString('base64')});
-const refreshFixture = ({stop = false, caller = true, parserValid = true, coverageFails = false, changePin = false} = {}) => {
+const refreshFixture = ({stop = false, caller = true, parserValid = true, coverageFails = false, changePin = false,
+  callerText = null, headChange = false, filesError = null} = {}) => {
   const calls = [];
   const policyText = JSON.stringify({...policy, ...(stop ? {killSwitch: true} : {})});
   const api = path => {
     calls.push(path);
     if (path.includes('softwarefactory-policy')) return encoded(policyText);
-    if (path.includes('softwarefactory-automode')) return encoded(`enabled: ${caller}`);
+    if (path.includes('softwarefactory-automode')) return encoded(callerText ?? `enabled: ${caller}`);
     if (path.includes('pulls?')) return [pull(), pull({number: 13})];
+    if (/pulls\/\d+$/.test(path)) return {head: {sha: headChange ? otherHead : head}};
     throw new Error(`unexpected ${path}`);
   };
   const options = {factoryDir: 'fixture', verifyPin: () => changePin ? 'b'.repeat(40) : pin,
@@ -423,7 +437,10 @@ const refreshFixture = ({stop = false, caller = true, parserValid = true, covera
       number: vars.number, headRefOid: head, isDraft: false, baseRefName: 'main', mergeable: 'MERGEABLE',
       mergeStateStatus: 'CLEAN', commits: {nodes: []}, reviews: {nodes: []}, reviewThreads: {nodes: []}
     }},
-    getChecks: () => [], getFiles: () => ['Spellbook/Services/DeckStore.cs'],
+    getChecks: () => [], getFiles: () => {
+      if (filesError) throw new Error(filesError);
+      return ['Spellbook/Services/DeckStore.cs'];
+    },
     coverage: () => { if (coverageFails) throw new Error('coverage unavailable'); return []; },
     receiptDir: null, killSwitch: false, triggerHead: 'not-the-second-pr'
   };
@@ -450,6 +467,9 @@ test('observer validates stops before collecting and rejects invalid policy or p
   }
   await assert.rejects(refresh(refreshFixture({parserValid: false}).options), /INVALID_REFRESH_POLICY/);
   await assert.rejects(refresh(refreshFixture({changePin: true}).options), /INVALID_FACTORY_PIN/);
+  assert.equal((await refresh(refreshFixture({caller: false, callerText: 'enabled: false # emergency stop'}).options)).status, 'DISABLED_BY_POLICY');
+  assert.equal((await refresh(refreshFixture({headChange: true}).options)).evaluatedHeads.length, 0);
+  assert.equal((await refresh(refreshFixture({filesError: 'INCOMPLETE_REFRESH_FILES'}).options)).evaluatedHeads.length, 0);
 });
 
 test('fails closed when an inventory is truncated', () => {

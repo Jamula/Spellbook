@@ -38,6 +38,10 @@ export function mainHealth(head, rollup, items, runId, contexts = null) {
   const own = items.filter(item => item.name === observer && item.app?.id === 15368 &&
     item.details_url === `https://github.com/${repo}/actions/runs/${runId}/job/${item.id}`);
   const others = items.filter(item => !own.includes(item));
+  const observerChecks = items.filter(item => item.name === observer && item.app?.id === 15368);
+  if (observerChecks.length > 0 && own.length === 0) {
+    return {headOid: head, rollupState: rollup, checksComplete: true, checkRuns: others.map(check)};
+  }
   if (rollup === 'PENDING' && own.length === 1 && own[0].status !== 'completed' &&
       others.every(item => item.status === 'completed' && ['success', 'skipped', 'neutral'].includes(item.conclusion)) &&
       Array.isArray(contexts) && contexts.length > 0 && contexts.every(context => {
@@ -80,12 +84,13 @@ export function refreshAdmission(event) {
 export function candidate(pr, items) {
   const commit = pr.commits?.nodes?.[0]?.commit;
   const files = pr.files ?? [];
+  const complete = Array.isArray(files) && files.length > 0 && files.length <= 500;
   return {
     number: pr.number, headRefOid: pr.headRefOid, isDraft: pr.isDraft, baseRefName: pr.baseRefName,
     headRepositoryId: pr.headRepository?.databaseId ?? null, mergeQueueEntry: pr.mergeQueueEntry ?? null,
     mergeable: pr.mergeable, mergeStateStatus: pr.mergeStateStatus, authorLogin: pr.author?.login ?? 'unknown',
-    authorIsBot: pr.author?.__typename !== 'User', changedFilesComplete: Array.isArray(files) && files.length > 0 && files.length <= 500,
-    files: Array.isArray(files) ? files : [],
+    authorIsBot: pr.author?.__typename !== 'User', changedFilesComplete: complete,
+    files: Array.isArray(files) ? files.slice(0, 500) : [],
     reviewThreadsComplete: !pr.reviewThreads?.pageInfo?.hasNextPage,
     unresolvedThreadCount: pr.reviewThreads?.nodes?.filter(item => !item.isResolved).length ?? 0,
     reviewsComplete: !pr.reviews?.pageInfo?.hasNextPage,
@@ -111,11 +116,11 @@ export function changedFiles(number, api = rest) {
         files.add(item.previous_filename);
       }
     }
-    if (items.length < 100) return [...files];
-    if (page === 5) {
-      const overflow = api(`pulls/${number}/files?per_page=1&page=6`);
+    if (page === 5 && items.length === 100) {
+      const overflow = api(`pulls/${number}/files?per_page=100&page=6`);
       if (!Array.isArray(overflow) || overflow.length > 0) throw new Error('INCOMPLETE_REFRESH_FILES');
     }
+    if (items.length < 100) return [...files];
   }
   return [...files];
 }
@@ -138,8 +143,8 @@ export async function refresh({factoryDir = process.env.FACTORY_DIR, triggerHead
   if (!validated.valid || validated.policy.repository !== repo || validated.policy.baseBranch !== main.name) throw new Error(`INVALID_REFRESH_POLICY:${validated.reason}`);
   const caller = api(`contents/.github/workflows/softwarefactory-automode.yml?ref=${main.target.oid}`);
   const callerText = Buffer.from(caller.content, 'base64').toString('utf8');
-  const callerEnabled = /^\s*enabled:\s*true\s*$/m.test(callerText);
-  if (!/^\s*enabled:\s*(?:true|false)\s*$/m.test(callerText)) throw new Error('INVALID_REFRESH_CALLER');
+  const callerEnabled = /^\s*enabled:\s*true\s*(?:#.*)?$/m.test(callerText);
+  if (!/^\s*enabled:\s*(?:true|false)\s*(?:#.*)?$/m.test(callerText)) throw new Error('INVALID_REFRESH_CALLER');
   if (String(killSwitch).toLowerCase() === 'true' || policy.mode === 'disabled' || policy.killSwitch || !callerEnabled) {
     return emit({valid: true, shadow: true, readOnly: true, liveMutation: false, status: 'DISABLED_BY_POLICY',
       active: false, shadowEligibleCount: 0, enqueue: [], updateBranch: [], decisions: []}, policy, main.target.oid, [], receiptDir);
@@ -162,8 +167,23 @@ export async function refresh({factoryDir = process.env.FACTORY_DIR, triggerHead
       main.target.statusCheckRollup?.contexts?.pageInfo?.hasNextPage ? null : main.target.statusCheckRollup?.contexts?.nodes),
     pullRequests: candidates.map(pr => {
       const details = query(prQuery, {number: pr.number}).pullRequest;
-      return candidate({...details, files: getFiles(pr.number)}, getChecks(details.headRefOid));
-    }),
+      try {
+        const files = getFiles(pr.number);
+        const checks = getChecks(details.headRefOid);
+        const latest = api(`pulls/${pr.number}`);
+        if (latest.head?.sha !== details.headRefOid) {
+          console.error(`PR #${pr.number} changed head during refresh; omitting stale snapshot.`);
+          return null;
+        }
+        return candidate({...details, files}, checks);
+      } catch (error) {
+        if (error.message === 'INCOMPLETE_REFRESH_FILES' || error.message === 'INVALID_REFRESH_FILES') {
+          console.error(`PR #${pr.number} file inventory unavailable: ${error.message}`);
+          return null;
+        }
+        throw error;
+      }
+    }).filter(Boolean),
     coverageByPr: []
   };
   const verdict = evaluateShadowPullRequestsForPolicy(input);

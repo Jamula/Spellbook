@@ -2934,8 +2934,17 @@ test('consumer workflow gates remain non-weakening', () => {
   const proposedBoundary = coverageSteps.find(step => step.name === 'Verify proposed coverage gate boundary cases');
   assert.ok(proposedBoundary);
   assert.ok(coverageSteps.indexOf(proposedBoundary) > uploadIndex);
+  const proposedTools = coverageSteps.find(step => step.name === 'Verify proposed tools against real test and coverage outputs');
+  assert.ok(proposedTools);
+  assert.ok(coverageSteps.indexOf(proposedTools) > uploadIndex);
+  assert.ok(stepRun(proposedTools).includes('python3 .github/scripts/check-test-results.py coverage/tests.trx'));
+  assert.ok(stepRun(proposedTools).includes('dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj'));
   const trusted = coverageSteps.find(step => step.name === 'Check out trusted coverage tooling separately');
   assert.ok(trusted);
+  const reserved = coverageSteps.find(step => step.name === 'Reject reserved trusted checkout path in proposed tree');
+  assert.ok(reserved);
+  assert.ok(coverageSteps.indexOf(reserved) < coverageSteps.indexOf(trusted));
+  assert.ok(stepRun(reserved).includes('[ -e trusted ]'));
   const trustedWith = indentedBlock(trusted.body, 'with', stepFieldIndent(trusted));
   assert.equal(scalarValue(trustedWith, 'ref', stepFieldIndent(trusted) + 2), '${{ github.event.repository.default_branch }}');
   assert.equal(scalarValue(trustedWith, 'path', stepFieldIndent(trusted) + 2), 'trusted');
@@ -3394,7 +3403,11 @@ test('PR refresh is a feature-only observer using the pinned evaluator and own-c
   assert.match(automode, /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL\]\n    branches: \[main\]\n    types: \[completed\]$/m);
   const refresh = read('.github/workflows/softwarefactory-pr-refresh.yml');
   assert.match(refresh, /^    branches-ignore: \[main\]$/m);
-  assert.match(refresh, /'softwarefactory-pr-refresh'/m);
+  assert.match(refresh, /'softwarefactory-shadow-main'/m);
+  const mainValidation = read('.github/workflows/softwarefactory-main-validation.yml');
+  assert.match(mainValidation, /group: softwarefactory-main-policy-/m);
+  assert.match(mainValidation, /branches: \[main\]/m);
+  assert.match(mainValidation, /validate-policy:/m);
   assert.match(refresh, /softwarefactory-shadow-excluded/m);
   assert.match(refresh, /FACTORY_KILL_SWITCH/m);
   assert.match(refresh, /OBSERVER_JOB: refresh-pr/m);
@@ -3856,6 +3869,7 @@ test('documented file-based stops pass the full wiring suite', {
     '.github/softwarefactory-policy.json',
     '.github/workflows/build.yml',
     '.github/workflows/softwarefactory-pr-refresh.yml',
+    '.github/workflows/softwarefactory-main-validation.yml',
     shadowReplayPath,
     ...Object.values(workflowPaths)
   ];

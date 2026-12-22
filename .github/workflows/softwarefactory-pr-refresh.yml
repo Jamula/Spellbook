@@ -19,7 +19,7 @@ concurrency:
     (github.event.workflow_run.event == 'dynamic' && startsWith(github.event.workflow_run.head_branch, 'refs/pull/') &&
     endsWith(github.event.workflow_run.head_branch, '/head') &&
     (github.event.workflow_run.path == 'dynamic/github-code-scanning/codeql' || startsWith(github.event.workflow_run.name, 'PR #'))))) &&
-    'softwarefactory-pr-refresh' || format('softwarefactory-shadow-excluded-{0}', github.run_id) }}
+    'softwarefactory-shadow-main' || format('softwarefactory-shadow-excluded-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:

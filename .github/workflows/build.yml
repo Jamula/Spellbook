@@ -245,6 +245,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Reject reserved trusted checkout path in proposed tree
+        run: |
+          if [ -e trusted ] || [ -L trusted ]; then
+            echo '::error::trusted is reserved for the default-branch verifier checkout' >&2
+            exit 1
+          fi
       - name: Check out trusted coverage tooling separately
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -335,6 +341,12 @@ jobs:
       - name: Verify proposed coverage gate boundary cases
         if: ${{ !cancelled() }}
         run: bash .github/scripts/test-coverage-checker.sh
+      - name: Verify proposed tools against real test and coverage outputs
+        if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
+        run: |
+          python3 .github/scripts/check-test-results.py coverage/tests.trx
+          cp coverage.cobertura.xml coverage/proposed.cobertura.xml
+          dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj --configuration Release -- coverage/proposed.cobertura.xml --require-branch
       - name: Upload coverage to GitHub
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/upload-code-coverage@2b21a77928be8d5168c2b9581a67f2adbebacc52 # v1
