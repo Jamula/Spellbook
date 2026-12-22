@@ -2939,6 +2939,7 @@ test('consumer workflow gates remain non-weakening', () => {
   assert.ok(coverageSteps.indexOf(proposedTools) > uploadIndex);
   assert.ok(stepRun(proposedTools).includes('python3 .github/scripts/check-test-results.py coverage/tests.trx'));
   assert.ok(stepRun(proposedTools).includes('dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj'));
+  assert.ok(stepRun(proposedTools).includes('cp coverage/coverage.cobertura.xml coverage/proposed.cobertura.xml'));
   const trusted = coverageSteps.find(step => step.name === 'Check out trusted coverage tooling separately');
   assert.ok(trusted);
   const reserved = coverageSteps.find(step => step.name === 'Reject reserved trusted checkout path in proposed tree');
@@ -3408,6 +3409,8 @@ test('PR refresh is a feature-only observer using the pinned evaluator and own-c
   assert.match(mainValidation, /group: softwarefactory-main-policy-/m);
   assert.match(mainValidation, /branches: \[main\]/m);
   assert.match(mainValidation, /validate-policy:/m);
+  assert.match(mainValidation, /node --test tests\/softwarefactory-wiring\.test\.mjs/m);
+  assert.match(mainValidation, /node --test tests\/softwarefactory-coverage\.test\.mjs/m);
   assert.match(refresh, /softwarefactory-shadow-excluded/m);
   assert.match(refresh, /FACTORY_KILL_SWITCH/m);
   assert.match(refresh, /OBSERVER_JOB: refresh-pr/m);

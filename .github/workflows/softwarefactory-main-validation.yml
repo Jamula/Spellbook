@@ -40,3 +40,6 @@ jobs:
         env:
           SOFTWAREFACTORY_DIR: ${{ github.workspace }}/softwarefactory
         run: node --test tests/softwarefactory-wiring.test.mjs
+      - name: Test read-only exact-head coverage collection
+        working-directory: consumer
+        run: node --test tests/softwarefactory-coverage.test.mjs

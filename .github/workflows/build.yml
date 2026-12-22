@@ -345,7 +345,7 @@ jobs:
         if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
         run: |
           python3 .github/scripts/check-test-results.py coverage/tests.trx
-          cp coverage.cobertura.xml coverage/proposed.cobertura.xml
+          cp coverage/coverage.cobertura.xml coverage/proposed.cobertura.xml
           dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj --configuration Release -- coverage/proposed.cobertura.xml --require-branch
       - name: Upload coverage to GitHub
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
