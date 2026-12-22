@@ -1270,6 +1270,70 @@ public sealed class LiveAuthClientTests
     }
 
     [TestMethod]
+    public async Task AlreadyClearedSignOutCleanupIsNotReportedAsRevocationFailure()
+    {
+        var clock = new FakeTimeProvider(BaseTime);
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            clock,
+            tokenClient: new OidcTokenClient(
+                new HttpClient(new StubHandler((_, _) =>
+                    Task.FromResult(CreateResponse(HttpStatusCode.OK)))),
+                clock));
+        boundary.CompleteSignIn(
+            AccountIdentity.Create(Issuer, "auth0|alice", "Alice"),
+            BaseTime.AddMinutes(10),
+            accessToken: "access-token-1",
+            refreshToken: "refresh-token-1");
+        await boundary.SignOutAsync("/settings");
+        TestChecks.AreEqual(
+            SignOutCleanupResult.Completed,
+            await boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2)));
+
+        var cleared = await InvokeClearPendingSignOutCleanupAsync(boundary);
+
+        TestChecks.IsTrue(cleared);
+        TestChecks.AreEqual(
+            SignOutCleanupResult.Completed,
+            await boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2)));
+    }
+
+    [TestMethod]
+    public async Task InheritedSignOutCleanupClearDoesNotClaimLocalRevocationSuccess()
+    {
+        var signal = new ControllableAccountSessionSignal { PendingCleanup = true };
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FakeTimeProvider(BaseTime),
+            sessionSignal: signal);
+        TestChecks.IsTrue(await boundary.RestorePendingProviderLogoutAsync());
+
+        var cleared = await InvokeClearPendingSignOutCleanupAsync(boundary);
+
+        TestChecks.IsFalse(cleared);
+        TestChecks.AreEqual(
+            SignOutCleanupResult.RecoveryRequired,
+            await boundary.WaitForSignOutRevocationAsync(TimeSpan.FromSeconds(2)));
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task UnownedSignOutCleanupClearFailsWhenRecoveryIsIncomplete(bool persistenceFailed)
+    {
+        var boundary = new AccountSessionBoundary(
+            CreateRefreshConfig(),
+            new FakeTimeProvider(BaseTime));
+        SetPrivate(boundary, "ownsPendingCleanupRecovery", false);
+        SetPrivate(boundary, "pendingCleanupPersistenceFailed", persistenceFailed);
+        SetPrivate(boundary, "pendingPrivateCleanup", !persistenceFailed);
+
+        var cleared = await InvokeClearPendingSignOutCleanupAsync(boundary);
+
+        TestChecks.IsFalse(cleared);
+    }
+
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public async Task AccountControlsSignOutCoordinatesDelayedRefreshRevocationsWithNavigation(
@@ -3830,6 +3894,25 @@ public sealed class LiveAuthClientTests
         public ValueTask RevokeAsync(
             CancellationToken cancellationToken = default) =>
             ValueTask.CompletedTask;
+    }
+
+    private static async Task<bool> InvokeClearPendingSignOutCleanupAsync(
+        AccountSessionBoundary boundary)
+    {
+        var clear = typeof(AccountSessionBoundary).GetMethod(
+            "ClearPendingSignOutCleanupAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.IsNotNull(clear);
+        return await (Task<bool>)clear.Invoke(boundary, null)!;
+    }
+
+    private static void SetPrivate(AccountSessionBoundary boundary, string fieldName, object value)
+    {
+        var field = typeof(AccountSessionBoundary).GetField(
+            fieldName,
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.IsNotNull(field);
+        field.SetValue(boundary, value);
     }
 
     private sealed class StubHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)

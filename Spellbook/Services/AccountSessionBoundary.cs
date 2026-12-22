@@ -1692,8 +1692,14 @@ public sealed class AccountSessionBoundary
         long expectedGeneration;
         lock (revocationSync)
         {
+            // A concurrent completion callback may already have cleared recovery.
+            // That is success, not a revocation failure, when no work remains.
             if (!ownsPendingCleanupRecovery)
-                return false;
+            {
+                return !inheritedPendingCleanupRecovery &&
+                    !pendingCleanupPersistenceFailed &&
+                    !HasOutstandingCleanupWorkLocked();
+            }
             if (inheritedPendingCleanupRecovery)
                 return false;
             expectedGeneration = cleanupRecoveryGeneration;
