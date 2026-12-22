@@ -19,8 +19,9 @@ checks, native queue protections, or a Stage 2 owner gate.
 GitHub retains same-named artifacts across reruns; only an artifact created
 during the latest successful `Test coverage` upload step is eligible. The
 workflow completion must identify the same main-base PR; ambiguous attempt
-timestamps are rejected. A PR changing measurement definitions is unverified
-until those definitions are on trusted `main`.
+timestamps are rejected for that PR only. A PR changing measurement definitions
+or adding build imports is unverified until those definitions are on trusted
+`main`. PR-local evidence failures are logged without discarding peer evidence.
 
 The organization [profile](https://github.com/Jamula/.github/blob/main/profile/README.md)
 puts people in control of agent actions, makes decisions traceable through
@@ -46,7 +47,10 @@ with `code-quality: write`.
 
 The automode caller also reevaluates read-only shadow receipts after
 `Build Spellbook` and `CodeQL` workflow runs on `main`, and after same-repository
-PR `Build Spellbook` completions for exact-head coverage refresh. Its read-only evaluator still
+PR `Build Spellbook` or security CodeQL completions for exact-head coverage
+refresh. All completion observers share the default-ref group; `validate-policy`
+remains unconditional so excluded observer events cannot poison main health.
+Its read-only evaluator still
 requires current main health and every configured exact-head gate, so stale or
 failed upstream completions cannot bypass validation.
 All completion events for the same main ref share one concurrency group, so

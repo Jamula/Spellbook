@@ -3053,8 +3053,8 @@ test('required policy validation is emitted by automode and gates evaluation', (
   );
   assert.equal(
     protectedScalarValue(validatePolicy.body, 'if', 4, 'validate-policy job'),
-    "${{ github.event_name != 'workflow_run' || github.event.workflow_run.head_branch == 'main' || (github.event.workflow_run.name == 'Build Spellbook' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository) }}",
-    'validate-policy cannot be skipped for PRs or merge groups; only unrelated feature completions are excluded'
+    null,
+    'validate-policy cannot be conditionally skipped, including default-branch observer runs'
   );
   assert.equal(
     protectedScalarValue(
@@ -3327,11 +3327,17 @@ test('automode refreshes main and trusted PR build completion without suppressin
   const trigger = automode.split('  workflow_run:\n')[1].split('  workflow_dispatch:')[0];
   assert.doesNotMatch(trigger, /^    branches:/m);
   const jobs = workflowJobs(automode);
-  for (const job of jobs.filter(item => item.id !== 'collect-coverage')) {
+  for (const job of jobs.filter(item => item.id !== 'validate-policy')) {
     const condition = scalarValue(job.body, 'if', 4);
     assert.ok(condition?.includes("github.event.workflow_run.head_branch == 'main'"));
     assert.ok(condition?.includes("github.event.workflow_run.name == 'Build Spellbook'"));
     assert.ok(condition?.includes("github.event.workflow_run.event == 'pull_request'"));
+    assert.ok(condition?.includes("github.event.workflow_run.event == 'dynamic'"));
+    assert.ok(condition?.includes("startsWith(github.event.workflow_run.head_branch, 'refs/pull/')"));
+    assert.ok(condition?.includes("endsWith(github.event.workflow_run.head_branch, '/head')"));
+    assert.ok(condition?.includes("github.event.workflow_run.path == 'dynamic/github-code-scanning/codeql'"));
+    assert.ok(condition?.includes("startsWith(github.event.workflow_run.name, 'PR #')"));
+    assert.ok(condition?.includes('github.event.workflow_run.head_repository.full_name == github.repository'));
   }
   const concurrency = automode.match(
     /^concurrency:\n  group: (.+)\n  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group' \}\}$/m
@@ -3339,13 +3345,47 @@ test('automode refreshes main and trusted PR build completion without suppressin
   assert.ok(concurrency, 'Missing automode concurrency group');
   assert.equal(
     concurrency,
-    "${{ github.workflow }}-${{ (github.event_name == 'workflow_run' && (github.event.workflow_run.pull_requests[0].number || (github.event.workflow_run.head_branch != 'main' && github.event.workflow_run.head_branch))) || github.event.pull_request.number || github.ref }}",
-    'Main completions queue together and feature completions retain PR-specific grouping'
+    "${{ github.workflow }}-${{ (github.event_name == 'workflow_run' && github.ref) || github.event.pull_request.number || github.ref }}",
+    'All workflow_run completions share the default-ref group and cannot overlap'
   );
   assert.ok(
     automode.includes("cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}"),
     'Only replaceable proposal and merge-group validations may cancel in progress'
   );
+});
+
+test('same-repository PR build and security CodeQL completions are admitted in either order', () => {
+  const automode = read(workflowPaths['reusable-automode-enqueue.yml']);
+  const jobs = workflowJobs(automode);
+  const admission = job => {
+    const condition = scalarValue(job.body, 'if', 4);
+    const expression = condition.slice(3, -2).replaceAll('needs.validate-policy', "needs['validate-policy']");
+    return new Function('github', 'needs', 'cancelled', 'startsWith', 'endsWith', `return (${expression});`);
+  };
+  const run = (name, event, path, headRepository = 'Jamula/Spellbook', headBranch = 'refs/pull/165/head') => ({
+    event_name: 'workflow_run', repository: 'Jamula/Spellbook',
+    event: {workflow_run: {name, event, path, head_branch: headBranch, head_repository: {full_name: headRepository}}}
+  });
+  const build = run('Build Spellbook', 'pull_request', '.github/workflows/build.yml');
+  const security = run('PR #165', 'dynamic', 'dynamic/github-code-scanning/codeql');
+  const startsWith = (value, prefix) => typeof value === 'string' && value.startsWith(prefix);
+  const endsWith = (value, suffix) => typeof value === 'string' && value.endsWith(suffix);
+  const needs = {'validate-policy': {result: 'success'}};
+  for (const job of jobs.filter(item => ['collect-coverage', 'evaluate'].includes(item.id))) {
+    const evaluate = admission(job);
+    for (const order of [[build, security], [security, build]]) {
+      for (const event of order) assert.equal(evaluate(event, needs, () => false, startsWith, endsWith), true);
+    }
+    for (const event of [
+      run('PR #165', 'dynamic', 'dynamic/github-code-scanning/codeql', 'fork/Spellbook'),
+      run('Build Spellbook', 'pull_request', '.github/workflows/build.yml', 'fork/Spellbook'),
+      run('Code Quality: PR #165', 'dynamic', 'dynamic/github-code-quality/codeql'),
+      run('PR #165', 'dynamic', 'dynamic/github-code-scanning/codeql', 'Jamula/Spellbook', 'refs/pull/165/merge')
+    ]) {
+      assert.equal(evaluate(event, needs, () => false, startsWith, endsWith), false);
+    }
+    assert.equal(evaluate(run('main', 'dynamic', 'dynamic/github-code-scanning/codeql', 'Jamula/Spellbook', 'main'), needs, () => false, startsWith, endsWith), true);
+  }
 });
 
 test('Pages deployment requires the verified main-branch bundle', () => {

@@ -11,11 +11,12 @@ const maxReport = 8 * 1024 * 1024;
 const shaPattern = /^[0-9a-f]{40}$/;
 const measurementFiles = [
   '.github/workflows/build.yml',
-  '.github/scripts/CoverageChecker/Program.cs',
-  '.github/scripts/CoverageChecker/CoverageChecker.csproj',
   'coverage.runsettings',
+  'global.json',
   'Spellbook.Tests/Spellbook.Tests.csproj',
-  'Spellbook/Spellbook.csproj'
+  'Spellbook/Spellbook.csproj',
+  'Spellbook.Tests/packages.lock.json',
+  'Spellbook/packages.lock.json'
 ];
 const uploadStep = 'Save test and coverage diagnostics';
 const measurementSteps = [
@@ -117,7 +118,37 @@ function coverageRoot(xml) {
     position = end + 3;
     skipWhitespace();
   }
-  return xml.slice(position).match(/^<coverage\b([^>]*)>/)?.[1];
+  const end = tagEnd(xml, position);
+  if (end < 0) return null;
+  return xml.slice(position, end).match(/^<coverage\b([\s\S]*)$/)?.[1];
+}
+
+function tagEnd(xml, position) {
+  let quote = null;
+  for (let index = position; index < xml.length; index++) {
+    const char = xml[index];
+    if (quote) {
+      if (char === quote) quote = null;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (char === '>') {
+      return index;
+    }
+  }
+  return -1;
+}
+
+const namePattern = '[A-Za-z_][A-Za-z0-9_.:-]*';
+function xmlAttributes(raw) {
+  const values = new Map();
+  let remaining = raw;
+  while (remaining.trim()) {
+    const attr = remaining.match(new RegExp(`^\\s+(${namePattern})\\s*=\\s*(?:"([^"]*)"|'([^']*)')`));
+    if (!attr || values.has(attr[1])) return null;
+    values.set(attr[1], attr[2] ?? attr[3]);
+    remaining = remaining.slice(attr[0].length);
+  }
+  return values;
 }
 
 export function coverageReport(xml, head) {
@@ -125,14 +156,15 @@ export function coverageReport(xml, head) {
     throw new Error('INVALID_COVERAGE_REPORT');
   }
   const root = coverageRoot(xml);
+  const attrs = root === undefined || root === null ? null : xmlAttributes(root);
   const count = name => {
-    const values = [...(root ?? '').matchAll(new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'g'))];
-    if (values.length !== 1) throw new Error(`INVALID_COVERAGE_${name}`);
-    const text = values[0][1] ?? values[0][2];
+    const text = attrs?.get(name);
+    if (text === undefined) throw new Error(`INVALID_COVERAGE_${name}`);
     if (!/^\d{1,9}$/.test(text)) throw new Error(`INVALID_COVERAGE_${name}`);
     return Number(text);
   };
-  if (!root) throw new Error('INVALID_COVERAGE_ROOT');
+  if (root === null || root === undefined) throw new Error('INVALID_COVERAGE_ROOT');
+  if (attrs === null) throw new Error('INVALID_COVERAGE_XML');
   if (/<!DOCTYPE\b|<!ENTITY\b/i.test(xml)) throw new Error('INVALID_COVERAGE_XML');
   if (!wellFormed(xml)) throw new Error('INVALID_COVERAGE_XML');
   const lineTotal = count('lines-valid');
@@ -155,7 +187,6 @@ function wellFormed(xml) {
   let position = 0;
   let root = false;
   let closed = false;
-  const namePattern = '[A-Za-z_][A-Za-z0-9_.:-]*';
   while (position < xml.length) {
     if (xml[position] !== '<') {
       const next = xml.indexOf('<', position);
@@ -186,7 +217,7 @@ function wellFormed(xml) {
       continue;
     }
     if (xml.startsWith('</', position)) {
-      const end = xml.indexOf('>', position);
+      const end = tagEnd(xml, position);
       const name = xml.slice(position + 2, end);
       if (end < 0 || !new RegExp(`^${namePattern}$`).test(name) || stack.pop() !== name) return false;
       if (stack.length === 0) closed = true;
@@ -194,7 +225,7 @@ function wellFormed(xml) {
       continue;
     }
     if (xml.startsWith('<!', position) || xml.startsWith('<?', position)) return false;
-    const end = xml.indexOf('>', position);
+    const end = tagEnd(xml, position);
     if (end < 0 || (root && stack.length === 0)) return false;
     const raw = xml.slice(position + 1, end);
     const match = raw.match(new RegExp(`^(${namePattern})(?=[\\s/]|$)`));
@@ -204,8 +235,8 @@ function wellFormed(xml) {
     root = true;
     const parent = stack.at(-1);
     if (name === 'class' && parent === 'classes') {
-      const attr = raw.match(/(?:^|\s)filename\s*=\s*(?:"([^"]*)"|'([^']*)')/);
-      if (attr && /^Spellbook\/.+/.test(attr[1] ?? attr[2])) filename.add(name);
+      const attr = xmlAttributes(raw.slice(match[0].length).replace(/\/$/, ''))?.get('filename');
+      if (attr && /^Spellbook\/.+/.test(attr)) filename.add(name);
     }
     if (name === 'packages' && parent === 'coverage') names.add(name);
     if (name === 'classes' && parent === 'package') names.add(name);
@@ -260,13 +291,26 @@ const attemptTime = run => {
   return time;
 };
 
-const trustedMeasurement = (json, head) => measurementFiles.every(path => {
-  const query = `repos/${repository}/contents/${path}?ref=`;
-  const baseline = json(`${query}main`);
-  const proposed = json(`${query}${head}`);
-  return typeof baseline?.sha === 'string' && /^[0-9a-f]{40}$/.test(baseline.sha) &&
-    baseline.sha === proposed?.sha;
-});
+const measurementInput = path => measurementFiles.includes(path) || path.startsWith('.github/scripts/') ||
+  /(?:^|\/)[^/]+\.(?:props|targets|csproj|sln|slnx)$/i.test(path) ||
+  /(?:^|\/)(?:nuget\.config|packages\.config)$/i.test(path);
+
+const measurementTree = (json, ref) => {
+  const result = json(`repos/${repository}/git/trees/${ref}?recursive=1`);
+  if (result?.truncated !== false || !Array.isArray(result.tree)) {
+    throw new Error('INCOMPLETE_GITHUB_INVENTORY:measurement-tree');
+  }
+  return new Map(result.tree.filter(item => typeof item.path === 'string' && measurementInput(item.path))
+    .map(item => [item.path, `${item.type}:${item.mode}:${item.sha}`]));
+};
+
+const trustedMeasurement = (json, head) => {
+  const baseline = measurementTree(json, 'main');
+  const proposed = measurementTree(json, head);
+  return measurementFiles.every(path => baseline.has(path)) &&
+    baseline.size === proposed.size &&
+    [...baseline].every(([path, sha]) => proposed.get(path) === sha);
+};
 
 const trustedJob = (job, head) => {
   if (job.name !== 'Test coverage' || job.head_sha !== head || job.status !== 'completed' ||
@@ -295,42 +339,51 @@ export function collectCoverage({api = gh, listItems = (path, key) => list(api, 
   for (const pr of pulls) {
     if (!Number.isSafeInteger(pr.number) || pr.number <= 0 || !shaPattern.test(pr.head?.sha) ||
         pr.base?.ref !== 'main' || pr.head?.repo?.full_name !== repository) continue;
-    const head = pr.head.sha;
-    const runs = listItems(`repos/${repository}/actions/workflows/build.yml/runs?head_sha=${head}&event=pull_request&per_page=100`, 'workflow_runs')
-      .filter(item => isTrustedRun(item, head, pr));
-    if (runs.length > 0) attemptTime(runs[0]);
-    runs.sort((a, b) => attemptTime(b) - attemptTime(a));
-    if (runs.length > 1 && attemptTime(runs[0]) === attemptTime(runs[1])) {
-      throw new Error('AMBIGUOUS_COVERAGE_RUN_ATTEMPTS');
-    }
-    const run = runs[0];
-    if (!run || run.status !== 'completed' || run.conclusion !== 'success') continue;
-    const jobs = listItems(`repos/${repository}/actions/runs/${run.id}/jobs?per_page=100`, 'jobs');
-    const coverageJobs = jobs.filter(job => job.name === 'Test coverage');
-    if (coverageJobs.length !== 1 || !trustedJob(coverageJobs[0], head)) continue;
-    const coverageJob = coverageJobs[0];
-    if (!trustedMeasurement(json, head)) {
-      log(`Coverage measurement differs from trusted main for PR #${pr.number} at ${head}`);
-      continue;
-    }
-    const artifacts = listItems(`repos/${repository}/actions/runs/${run.id}/artifacts?per_page=100`, 'artifacts')
-      .filter(item => artifactMatchesJob(item, coverageJob));
-    if (artifacts.length !== 1) {
-      if (artifacts.length > 1) throw new Error('DUPLICATE_COVERAGE_ARTIFACT');
-      log(`Coverage artifact unavailable for PR #${pr.number} at ${head}`);
-      continue;
-    }
-    const artifact = artifacts[0];
-    if (!Number.isSafeInteger(artifact.id) || artifact.id <= 0) throw new Error('INVALID_COVERAGE_ARTIFACT');
-    if (artifact.workflow_run?.head_sha !== head) {
-      throw new Error('COVERAGE_ARTIFACT_HEAD_MISMATCH');
-    }
     try {
-      const report = coverageReport(zipEntry(api(`repos/${repository}/actions/artifacts/${artifact.id}/zip`, true), reportName), head);
-      results.push({prNumber: pr.number, headSha: head, expectedComponents: [component], coverageReports: [report]});
+      const head = pr.head.sha;
+      const runs = listItems(`repos/${repository}/actions/workflows/build.yml/runs?head_sha=${head}&event=pull_request&per_page=100`, 'workflow_runs')
+        .filter(item => isTrustedRun(item, head, pr));
+      if (runs.length > 0) attemptTime(runs[0]);
+      runs.sort((a, b) => attemptTime(b) - attemptTime(a));
+      if (runs.length > 1 && attemptTime(runs[0]) === attemptTime(runs[1])) {
+        throw new Error('AMBIGUOUS_COVERAGE_RUN_ATTEMPTS');
+      }
+      const run = runs[0];
+      if (!run || run.status !== 'completed' || run.conclusion !== 'success') continue;
+      const jobs = listItems(`repos/${repository}/actions/runs/${run.id}/jobs?per_page=100`, 'jobs');
+      const coverageJobs = jobs.filter(job => job.name === 'Test coverage');
+      if (coverageJobs.length !== 1 || !trustedJob(coverageJobs[0], head)) continue;
+      const coverageJob = coverageJobs[0];
+      if (!trustedMeasurement(json, head)) {
+        log(`Coverage measurement differs from trusted main for PR #${pr.number} at ${head}`);
+        continue;
+      }
+      const artifacts = listItems(`repos/${repository}/actions/runs/${run.id}/artifacts?per_page=100`, 'artifacts')
+        .filter(item => artifactMatchesJob(item, coverageJob));
+      if (artifacts.length !== 1) {
+        if (artifacts.length > 1) throw new Error('DUPLICATE_COVERAGE_ARTIFACT');
+        log(`Coverage artifact unavailable for PR #${pr.number} at ${head}`);
+        continue;
+      }
+      const artifact = artifacts[0];
+      if (!Number.isSafeInteger(artifact.id) || artifact.id <= 0) throw new Error('INVALID_COVERAGE_ARTIFACT');
+      if (artifact.workflow_run?.head_sha !== head) {
+        throw new Error('COVERAGE_ARTIFACT_HEAD_MISMATCH');
+      }
+      try {
+        const report = coverageReport(zipEntry(api(`repos/${repository}/actions/artifacts/${artifact.id}/zip`, true), reportName), head);
+        results.push({prNumber: pr.number, headSha: head, expectedComponents: [component], coverageReports: [report]});
+      } catch (error) {
+        if (error.message === 'COVERAGE_REPORT_NOT_FOUND' || error.message.startsWith('INVALID_COVERAGE_')) {
+          log(`Coverage report invalid for PR #${pr.number} at ${head}: ${error.message}`);
+          continue;
+        }
+        throw error;
+      }
     } catch (error) {
-      if (error.message === 'COVERAGE_REPORT_NOT_FOUND' || error.message.startsWith('INVALID_COVERAGE_')) {
-        log(`Coverage report invalid for PR #${pr.number} at ${head}: ${error.message}`);
+      if (/^(?:AMBIGUOUS_COVERAGE_|DUPLICATE_COVERAGE_|INVALID_COVERAGE_|COVERAGE_)/.test(error.message) ||
+          /\b(?:HTTP 404|Not Found)\b/i.test(error.message)) {
+        log(`Coverage evidence unavailable for PR #${pr.number} at ${pr.head.sha}: ${error.message}`);
         continue;
       }
       throw error;

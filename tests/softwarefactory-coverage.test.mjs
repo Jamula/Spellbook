@@ -13,8 +13,10 @@ const completed = '2026-12-21T05:31:00Z';
 const created = '2026-12-21T05:30:50Z';
 const measurementFiles = [
   '.github/workflows/build.yml', '.github/scripts/CoverageChecker/Program.cs',
-  '.github/scripts/CoverageChecker/CoverageChecker.csproj', 'coverage.runsettings',
-  'Spellbook.Tests/Spellbook.Tests.csproj', 'Spellbook/Spellbook.csproj'
+  '.github/scripts/CoverageChecker/CoverageChecker.csproj', 'coverage.runsettings', 'global.json',
+  'Spellbook.Tests/Spellbook.Tests.csproj', 'Spellbook/Spellbook.csproj',
+  'Spellbook.Tests/packages.lock.json', 'Spellbook/packages.lock.json',
+  '.github/scripts/test-coverage-checker.sh', '.github/scripts/check-test-results.py', 'Directory.Build.props'
 ];
 const measurementSteps = [
   'Test with Cobertura coverage', 'Summarize test results and verify tests executed',
@@ -87,7 +89,8 @@ const artifact = (overrides = {}) => ({
 });
 const listed = (key, items, total = items.length) => ({[key]: items, total_count: total});
 const mock = ({pulls = [pull()], runs = [run()], jobs = [job()], artifacts = [artifact()],
-  archive = zip([{name: reportName, value: report()}]), failure = null, changedFile = null} = {}) => {
+  archive = zip([{name: reportName, value: report()}]), failure = null, changedFile = null,
+  addedFile = null, missingFile = null} = {}) => {
   const calls = [];
   const api = (path, binary = false) => {
     calls.push([path, binary]);
@@ -96,10 +99,14 @@ const mock = ({pulls = [pull()], runs = [run()], jobs = [job()], artifacts = [ar
     if (path.includes('/actions/workflows/')) return JSON.stringify(listed('workflow_runs', runs));
     if (path.endsWith('/jobs?per_page=100')) return JSON.stringify(listed('jobs', jobs));
     if (path.endsWith('/artifacts?per_page=100')) return JSON.stringify(listed('artifacts', artifacts));
-    if (path.includes('/contents/')) {
-      const match = path.match(/contents\/(.+)\?ref=(.+)$/);
-      assert.ok(measurementFiles.includes(match[1]));
-      return JSON.stringify({sha: match[1] === changedFile && match[2] !== 'main' ? 'b'.repeat(40) : 'a'.repeat(40)});
+    if (path.includes('/git/trees/')) {
+      const ref = path.split('/git/trees/')[1].split('?')[0];
+      const paths = [...measurementFiles, ...(addedFile && ref !== 'main' ? [addedFile] : [])]
+        .filter(item => !(item === missingFile && ref !== 'main'));
+      return JSON.stringify({truncated: false, tree: paths.map(item => ({
+        path: item, type: 'blob', mode: '100644',
+        sha: item === changedFile && ref !== 'main' ? 'b'.repeat(40) : 'a'.repeat(40)
+      }))});
     }
     if (path.endsWith('/zip')) {
       assert.equal(binary, true);
@@ -157,10 +164,13 @@ test('Cobertura parsing rejects incomplete and unsafe measurements', () => {
     report().replace('</packages>', ''),
     report().replace('<packages>', '<!--<packages>').replace('</packages>', '</packages>-->'),
     report().replace('<class ', '<!--<class ').replace('/>', '/>-->'),
-    report().replace('</coverage>', '<broken></coverage>')
+    report().replace('</coverage>', '<broken></coverage>'),
+    report().replace('lines-valid="100" lines-covered="98" branches-valid="100" branches-covered="91"',
+      `note=' lines-valid="100" lines-covered="98" branches-valid="100" branches-covered="91"'`)
   ]) {
     assert.throws(() => coverageReport(invalid, head), /INVALID_COVERAGE/);
   }
+  assert.equal(coverageReport(report().replace('lines-valid="100"', `lines-valid="100" note=' lines-valid="50"'`), head).lineTotal, 100);
   assert.throws(() => coverageReport(report(), 'wrong'), /INVALID_COVERAGE/);
 });
 
@@ -253,25 +263,61 @@ test('a later failed or in-progress same-head run cannot reuse older successful 
     run({id: 2, run_attempt: 1, run_started_at: started})
   ]});
   assert.deepEqual(collectCoverage(rerun), []);
-  assert.throws(() => collectCoverage(mock({runs: [run(), run({id: 2})]})), /AMBIGUOUS_COVERAGE_RUN_ATTEMPTS/);
-  assert.throws(() => collectCoverage(mock({runs: [run({run_started_at: null})]})), /INVALID_COVERAGE_RUN_ATTEMPT_TIME/);
+  for (const [runs, reason] of [
+    [[run(), run({id: 2})], /AMBIGUOUS_COVERAGE_RUN_ATTEMPTS/],
+    [[run({run_started_at: null})], /INVALID_COVERAGE_RUN_ATTEMPT_TIME/]
+  ]) {
+    const messages = [];
+    assert.deepEqual(collectCoverage({...mock({runs}), log: message => messages.push(message)}), []);
+    assert.match(messages[0], reason);
+  }
 });
 
 test('requires trusted measurement files and the named job upload provenance', () => {
   const source = mock({changedFile: '.github/workflows/build.yml'});
   assert.deepEqual(collectCoverage({...source, log: () => {}}), []);
-  assert.equal(source.calls.some(([path]) => path.includes('/contents/')), true);
+  assert.equal(source.calls.some(([path]) => path.includes('/git/trees/')), true);
   assert.equal(source.calls.some(([path]) => path.endsWith('/zip')), false);
   assert.deepEqual(collectCoverage({...mock({jobs: [job({steps: job().steps.filter(step => step.name !== 'Test with Cobertura coverage')})]}), log: () => {}}), []);
   assert.deepEqual(collectCoverage({...mock({artifacts: [artifact({created_at: '2026-12-21T05:30:48Z'})]}), log: () => {}}), []);
+  for (const changedFile of ['.github/scripts/test-coverage-checker.sh', '.github/scripts/check-test-results.py', 'Directory.Build.props']) {
+    assert.deepEqual(collectCoverage({...mock({changedFile}), log: () => {}}), []);
+  }
+  for (const addedFile of ['Directory.Build.targets', 'Spellbook/Imported.props', 'Spellbook/Directory.Build.props', 'NuGet.Config']) {
+    assert.deepEqual(collectCoverage({...mock({addedFile}), log: () => {}}), []);
+  }
+  assert.deepEqual(collectCoverage({...mock({missingFile: '.github/scripts/CoverageChecker/Program.cs'}), log: () => {}}), []);
 });
 
 test('surfaces permission failures and ambiguous artifact identity', () => {
   const source = mock({failure: {path: `repos/${repo}/actions/artifacts/2/zip`, error: new Error('HTTP 403')}});
   assert.throws(() => collectCoverage(source), /HTTP 403/);
-  assert.throws(() => collectCoverage(mock({artifacts: [artifact(), artifact()]})), /DUPLICATE_COVERAGE_ARTIFACT/);
-  assert.throws(() => collectCoverage(mock({artifacts: [artifact({workflow_run: {head_sha: otherHead}})]})), /HEAD_MISMATCH/);
-  assert.throws(() => collectCoverage(mock({artifacts: [artifact({id: 0})]})), /INVALID_COVERAGE_ARTIFACT/);
+  for (const override of [
+    {artifacts: [artifact(), artifact()]},
+    {artifacts: [artifact({workflow_run: {head_sha: otherHead}})]},
+    {artifacts: [artifact({id: 0})]}
+  ]) {
+    const messages = [];
+    assert.deepEqual(collectCoverage({...mock(override), log: message => messages.push(message)}), []);
+    assert.match(messages[0], /PR #12/);
+  }
+});
+
+test('PR-scoped failures are logged and do not discard other PRs', () => {
+  const messages = [];
+  const source = mock();
+  let first = true;
+  const scoped = (path, key) => {
+    if (key === 'pulls') return [pull(), pull({number: 13})];
+    if (key === 'workflow_runs') {
+      if (first) { first = false; return [run({id: 1}), run({id: 2})]; }
+      return [run({id: 3, pull_requests: [{number: 13, base: {ref: 'main'}, head: {sha: head}}]})];
+    }
+    return JSON.parse(source.api(path))[key];
+  };
+  const evidence = collectCoverage({api: source.api, listItems: scoped, log: message => messages.push(message)});
+  assert.deepEqual(evidence.map(item => item.prNumber), [13]);
+  assert.match(messages[0], /PR #12.*AMBIGUOUS_COVERAGE_RUN_ATTEMPTS/);
 });
 
 test('fails closed when an inventory is truncated', () => {
