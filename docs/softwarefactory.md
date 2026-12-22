@@ -2,8 +2,10 @@
 
 Spellbook's [#103](https://github.com/Jamula/Spellbook/issues/103) wiring uses
 `mode: "shadow"` and `killSwitch: false`, with all three reusable-workflow
-callers enabled. The pinned automode workflow only evaluates in read-only
-shadow mode; it does not enqueue or merge pull requests. The default-branch
+callers enabled. The issue-intake caller is installed separately and stays
+disabled at rest; this change does not set `FACTORY_ISSUE_INTAKE_ENABLED`.
+The pinned automode workflow only evaluates in read-only shadow mode; it does
+not enqueue or merge pull requests. The default-branch
 coverage collector reads the exact-head `spellbook-coverage` artifact from a
 successful same-repository `Build Spellbook` pull-request run. It verifies the
 `Test coverage` job's measurement and upload steps, artifact head and upload
@@ -95,10 +97,18 @@ consumer policy, and does not observe the automode/telemetry stop inputs or
 `FACTORY_KILL_SWITCH`. It runs the pinned factory's synthetic tests with
 read-only contents access; stopping it requires disabling the replay workflow.
 
-The callers and their `factory_ref` inputs must use the same reviewed 40-hex
-SoftwareFactory commit. Dependabot checks GitHub Actions weekly; review and
-update all matching pins together. On pull requests the local wiring test
-validates the proposed merge tree's policy using that pinned factory validator.
+The automode, Live Board, and telemetry callers and their `factory_ref` inputs
+must use the same reviewed 40-hex SoftwareFactory commit. Dependabot checks
+GitHub Actions weekly; review and update all matching pins together. The
+issue-intake caller is pinned separately to
+`e8f4f8199344403b22ccec22cb370251a2225f20`, the reviewed commit that contains
+`reusable-issue-intake.yml`. That workflow is absent from the shared caller pin
+`19b0e24f80fc2231bb6ee17b09e268c455a8d41d`, so this install does not upgrade the
+other pins. Its job runs only when `vars.FACTORY_ISSUE_INTAKE_ENABLED` is
+`true` and `vars.FACTORY_KILL_SWITCH` is not `true`. It copies no evaluator and
+does not dispatch, merge, or record a Stage 2 go. On pull requests the local
+wiring test validates the proposed merge tree's policy using that pinned factory
+validator.
 The reusable workflows themselves read the policy from the default branch, so
 their green PR runs do not prove that the proposed policy has been loaded by
 those workflows.

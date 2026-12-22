@@ -2673,6 +2673,28 @@ test('all factory callers use one immutable matching pin and valid independent e
   assert.match(read(workflowPaths['reusable-kpi-telemetry.yml']), /^\s*share_with_software_factory: true$/m);
 });
 
+test('issue intake caller is installed, separately pinned, and disabled at rest', () => {
+  const path = '.github/workflows/softwarefactory-issue-intake.yml';
+  const text = read(path);
+  const pin = 'e8f4f8199344403b22ccec22cb370251a2225f20';
+  const job = reusableCallerJob(text, 'reusable-issue-intake.yml');
+  assert.equal(job.id, 'intake');
+  assert.equal(
+    usesReference(job.body, 4),
+    `Jamula/SoftwareFactory/.github/workflows/reusable-issue-intake.yml@${pin}`
+  );
+  assert.equal(jobWithValue(job, 'factory_ref'), pin);
+  assert.equal(
+    inlineMappingScalar(job.body, 'if', 4, 'issue intake'),
+    "(github.event_name != 'workflow_dispatch' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && vars.FACTORY_ISSUE_INTAKE_ENABLED == 'true' && vars.FACTORY_KILL_SWITCH != 'true'"
+  );
+  assert.equal(workflowPaths['reusable-issue-intake.yml'], undefined);
+  assert.doesNotMatch(text, /actions\/checkout|\.mjs|\.cs\b|pull_request_target|secrets:/);
+  assert.doesNotMatch(text, /FACTORY_ISSUE_INTAKE_ENABLED:\s*'?true'?/);
+  assert.match(text, /^  queue: max$/m);
+  assert.match(text, /^permissions:\n  contents: read$/m);
+});
+
 test('file configuration preserves a strict active state and explicit stops', () => {
   const hasCallerStop = Object.values(configuration.callers).includes(false);
   assert.equal(
@@ -3870,6 +3892,7 @@ test('documented file-based stops pass the full wiring suite', {
   const fixturePaths = [
     '.github/softwarefactory-policy.json',
     '.github/workflows/build.yml',
+    '.github/workflows/softwarefactory-issue-intake.yml',
     '.github/workflows/softwarefactory-pr-refresh.yml',
     '.github/workflows/softwarefactory-main-validation.yml',
     shadowReplayPath,
