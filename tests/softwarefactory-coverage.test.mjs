@@ -414,7 +414,7 @@ const policy = {repository: repo, repositoryId: 1448979947, defaultBranch: 'main
 const main = {defaultBranchRef: {name: 'main', target: {oid: head, statusCheckRollup: {state: 'SUCCESS'}}}};
 const encoded = value => ({content: Buffer.from(value).toString('base64')});
 const refreshFixture = ({stop = false, caller = true, parserValid = true, coverageFails = false, changePin = false,
-  callerText = null, headChange = false, filesError = null} = {}) => {
+  callerText = null, headChange = false, filesError = null, mainChange = false} = {}) => {
   const calls = [];
   const policyText = JSON.stringify({...policy, ...(stop ? {killSwitch: true} : {})});
   const api = path => {
@@ -433,7 +433,11 @@ const refreshFixture = ({stop = false, caller = true, parserValid = true, covera
         return {valid: true, status: 'SHADOW_EVALUATED', active: true, decisions: input.pullRequests.map(pr => ({number: pr.number, headSha: pr.headRefOid}))};
       }
     }),
-    api, query: (query, vars) => query.includes('defaultBranchRef') ? main : {pullRequest: {
+    api, query: (query, vars) => query.includes('defaultBranchRef')
+      ? (mainChange && calls.filter(item => item === 'main-query').length > 0
+        ? {defaultBranchRef: {name: 'main', target: {oid: otherHead, statusCheckRollup: {state: 'SUCCESS'}}}}
+        : (calls.push('main-query'), main))
+      : {pullRequest: {
       number: vars.number, headRefOid: head, isDraft: false, baseRefName: 'main', mergeable: 'MERGEABLE',
       mergeStateStatus: 'CLEAN', commits: {nodes: []}, reviews: {nodes: []}, reviewThreads: {nodes: []}
     }},
@@ -470,6 +474,8 @@ test('observer validates stops before collecting and rejects invalid policy or p
   assert.equal((await refresh(refreshFixture({caller: false, callerText: 'enabled: false # emergency stop'}).options)).status, 'DISABLED_BY_POLICY');
   assert.equal((await refresh(refreshFixture({headChange: true}).options)).evaluatedHeads.length, 0);
   assert.equal((await refresh(refreshFixture({filesError: 'INCOMPLETE_REFRESH_FILES'}).options)).evaluatedHeads.length, 0);
+  await assert.rejects(refresh(refreshFixture({mainChange: true}).options), /STALE_REFRESH_MAIN/);
+  await assert.rejects(refresh(refreshFixture({mainChange: true, stop: true}).options), /STALE_REFRESH_MAIN/);
 });
 
 test('fails closed when an inventory is truncated', () => {

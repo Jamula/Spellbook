@@ -2928,9 +2928,8 @@ test('consumer workflow gates remain non-weakening', () => {
     assert.ok(coverageSteps.indexOf(step) > uploadIndex, 'PR-controlled Node tests must run after the trusted coverage upload');
   }
   const testStep = coverageSteps.find(step => step.name === 'Test with Cobertura coverage');
-  const testEnv = indentedBlock(testStep.body, 'env', stepFieldIndent(testStep));
-  assert.equal(scalarValue(testEnv, 'GITHUB_PATH', stepFieldIndent(testStep) + 2), '/dev/null');
-  assert.equal(scalarValue(testEnv, 'GITHUB_ENV', stepFieldIndent(testStep) + 2), '/dev/null');
+  assert.ok(testStep);
+  assert.doesNotMatch(testStep.body, /GITHUB_(?:PATH|ENV):/);
   const proposedBoundary = coverageSteps.find(step => step.name === 'Verify proposed coverage gate boundary cases');
   assert.ok(proposedBoundary);
   assert.ok(coverageSteps.indexOf(proposedBoundary) > uploadIndex);

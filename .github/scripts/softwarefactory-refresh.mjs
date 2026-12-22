@@ -145,7 +145,13 @@ export async function refresh({factoryDir = process.env.FACTORY_DIR, triggerHead
   const callerText = Buffer.from(caller.content, 'base64').toString('utf8');
   const callerEnabled = /^\s*enabled:\s*true\s*(?:#.*)?$/m.test(callerText);
   if (!/^\s*enabled:\s*(?:true|false)\s*(?:#.*)?$/m.test(callerText)) throw new Error('INVALID_REFRESH_CALLER');
+  const stableMain = () => {
+    const current = query(mainQuery, {}).defaultBranchRef;
+    if (current?.name !== 'main' || typeof current.target?.oid !== 'string') throw new Error('INVALID_REFRESH_DEFAULT_BRANCH');
+    if (current.target.oid !== main.target.oid) throw new Error('STALE_REFRESH_MAIN');
+  };
   if (String(killSwitch).toLowerCase() === 'true' || policy.mode === 'disabled' || policy.killSwitch || !callerEnabled) {
+    stableMain();
     return emit({valid: true, shadow: true, readOnly: true, liveMutation: false, status: 'DISABLED_BY_POLICY',
       active: false, shadowEligibleCount: 0, enqueue: [], updateBranch: [], decisions: []}, policy, main.target.oid, [], receiptDir);
   }
@@ -186,6 +192,7 @@ export async function refresh({factoryDir = process.env.FACTORY_DIR, triggerHead
     }).filter(Boolean),
     coverageByPr: []
   };
+  stableMain();
   const verdict = evaluateShadowPullRequestsForPolicy(input);
   return emit(verdict, policy, main.target.oid, input.pullRequests.map(pr => ({number: pr.number, headSha: pr.headRefOid})), receiptDir);
 }

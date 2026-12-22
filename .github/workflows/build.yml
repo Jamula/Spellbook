@@ -279,9 +279,6 @@ jobs:
         run: dotnet restore Spellbook.Tests/Spellbook.Tests.csproj --locked-mode
       - name: Test with Cobertura coverage
         id: tests
-        env:
-          GITHUB_PATH: /dev/null
-          GITHUB_ENV: /dev/null
         run: >-
           dotnet test --project Spellbook.Tests/Spellbook.Tests.csproj --configuration Release --no-restore
           --results-directory coverage --coverage --coverage-output-format cobertura
