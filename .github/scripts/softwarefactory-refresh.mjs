@@ -79,12 +79,13 @@ export function refreshAdmission(event) {
 
 export function candidate(pr, items) {
   const commit = pr.commits?.nodes?.[0]?.commit;
+  const files = pr.files ?? [];
   return {
     number: pr.number, headRefOid: pr.headRefOid, isDraft: pr.isDraft, baseRefName: pr.baseRefName,
     headRepositoryId: pr.headRepository?.databaseId ?? null, mergeQueueEntry: pr.mergeQueueEntry ?? null,
     mergeable: pr.mergeable, mergeStateStatus: pr.mergeStateStatus, authorLogin: pr.author?.login ?? 'unknown',
-    authorIsBot: pr.author?.__typename !== 'User', changedFilesComplete: !pr.files?.pageInfo?.hasNextPage,
-    files: pr.files?.nodes?.map(item => item.path) ?? [],
+    authorIsBot: pr.author?.__typename !== 'User', changedFilesComplete: Array.isArray(files) && files.length > 0 && files.length <= 500,
+    files: Array.isArray(files) ? files : [],
     reviewThreadsComplete: !pr.reviewThreads?.pageInfo?.hasNextPage,
     unresolvedThreadCount: pr.reviewThreads?.nodes?.filter(item => !item.isResolved).length ?? 0,
     reviewsComplete: !pr.reviews?.pageInfo?.hasNextPage,
@@ -92,24 +93,56 @@ export function candidate(pr, items) {
       id: item.databaseId, reviewerLogin: item.author?.login, reviewerIsBot: item.author?.__typename !== 'User',
       state: item.state, commitOid: item.commit?.oid ?? null, body: item.body ?? ''
     })),
-    statusCheckRollupState: commit?.oid === pr.headRefOid ? commit.statusCheckRollup?.state ?? null : null,
+    statusCheckRollupState: commit?.oid === pr.headRefOid ? commit?.statusCheckRollup?.state ?? null : null,
     checkRunsComplete: true, checkRuns: items.map(check)
   };
 }
 
+export function changedFiles(number, api = rest) {
+  const files = new Set();
+  for (let page = 1; page <= 5; page++) {
+    const items = api(`pulls/${number}/files?per_page=100&page=${page}`);
+    if (!Array.isArray(items)) throw new Error('INVALID_REFRESH_FILES');
+    for (const item of items) {
+      if (typeof item.filename !== 'string' || item.filename.length === 0) throw new Error('INVALID_REFRESH_FILES');
+      files.add(item.filename);
+      if (item.previous_filename !== undefined && item.previous_filename !== null) {
+        if (typeof item.previous_filename !== 'string' || item.previous_filename.length === 0) throw new Error('INVALID_REFRESH_FILES');
+        files.add(item.previous_filename);
+      }
+    }
+    if (items.length < 100) return [...files];
+    if (page === 5) {
+      const overflow = api(`pulls/${number}/files?per_page=1&page=6`);
+      if (!Array.isArray(overflow) || overflow.length > 0) throw new Error('INCOMPLETE_REFRESH_FILES');
+    }
+  }
+  return [...files];
+}
+
 export async function refresh({factoryDir = process.env.FACTORY_DIR, triggerHead = process.env.TRIGGER_HEAD,
   runId = process.env.OBSERVER_RUN_ID, api = rest, query = graphql, coverage = collectCoverage,
-  getChecks = checks, killSwitch = process.env.FACTORY_KILL_SWITCH} = {}) {
-  const pin = execFileSync('git', ['-C', factoryDir, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim();
+  getChecks = checks, getFiles = changedFiles, killSwitch = process.env.FACTORY_KILL_SWITCH,
+  verifyPin = dir => execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim(),
+  loadFactory = dir => import(pathToFileURL(join(dir, 'tools/engineering-factory/anti-rogue-audit.mjs')).href),
+  receiptDir = process.env.RECEIPT_DIR} = {}) {
+  const pin = verifyPin(factoryDir);
   if (pin !== '19b0e24f80fc2231bb6ee17b09e268c455a8d41d') throw new Error('INVALID_FACTORY_PIN');
-  const {evaluateShadowPullRequestsForPolicy} = await import(pathToFileURL(join(factoryDir, 'tools/engineering-factory/anti-rogue-audit.mjs')).href);
+  const {evaluateShadowPullRequestsForPolicy, parseRepositoryGatePolicyJson} = await loadFactory(factoryDir);
   const repository = query(mainQuery, {});
   const main = repository.defaultBranchRef;
+  if (main?.name !== 'main' || typeof main.target?.oid !== 'string') throw new Error('INVALID_REFRESH_DEFAULT_BRANCH');
   const raw = api(`contents/.github/softwarefactory-policy.json?ref=${main.target.oid}`);
   const policy = JSON.parse(Buffer.from(raw.content, 'base64').toString('utf8'));
-  if (String(killSwitch).toLowerCase() === 'true' || policy.mode === 'disabled' || policy.killSwitch) {
+  const validated = parseRepositoryGatePolicyJson(JSON.stringify(policy), {expectedRepositoryId: 1448979947});
+  if (!validated.valid || validated.policy.repository !== repo || validated.policy.baseBranch !== main.name) throw new Error(`INVALID_REFRESH_POLICY:${validated.reason}`);
+  const caller = api(`contents/.github/workflows/softwarefactory-automode.yml?ref=${main.target.oid}`);
+  const callerText = Buffer.from(caller.content, 'base64').toString('utf8');
+  const callerEnabled = /^\s*enabled:\s*true\s*$/m.test(callerText);
+  if (!/^\s*enabled:\s*(?:true|false)\s*$/m.test(callerText)) throw new Error('INVALID_REFRESH_CALLER');
+  if (String(killSwitch).toLowerCase() === 'true' || policy.mode === 'disabled' || policy.killSwitch || !callerEnabled) {
     return emit({valid: true, shadow: true, readOnly: true, liveMutation: false, status: 'DISABLED_BY_POLICY',
-      active: false, shadowEligibleCount: 0, enqueue: [], updateBranch: [], decisions: []});
+      active: false, shadowEligibleCount: 0, enqueue: [], updateBranch: [], decisions: []}, policy, main.target.oid, [], receiptDir);
   }
   const mainChecks = getChecks(main.target.oid);
   const pulls = api('pulls?state=open&base=main&per_page=100');
@@ -129,22 +162,26 @@ export async function refresh({factoryDir = process.env.FACTORY_DIR, triggerHead
       main.target.statusCheckRollup?.contexts?.pageInfo?.hasNextPage ? null : main.target.statusCheckRollup?.contexts?.nodes),
     pullRequests: candidates.map(pr => {
       const details = query(prQuery, {number: pr.number}).pullRequest;
-      return candidate(details, getChecks(details.headRefOid));
+      return candidate({...details, files: getFiles(pr.number)}, getChecks(details.headRefOid));
     }),
     coverageByPr: []
   };
   const verdict = evaluateShadowPullRequestsForPolicy(input);
-  return emit(verdict);
+  return emit(verdict, policy, main.target.oid, input.pullRequests.map(pr => ({number: pr.number, headSha: pr.headRefOid})), receiptDir);
 }
 
-function emit(verdict) {
-  console.log(JSON.stringify(verdict));
+function emit(verdict, policy, head, evaluatedHeads, receiptDir) {
   if (!verdict.valid) throw new Error(`SHADOW_EVALUATION_INVALID:${verdict.reason}`);
-  if (process.env.RECEIPT_DIR) {
-    mkdirSync(process.env.RECEIPT_DIR, {recursive: true});
-    writeFileSync(join(process.env.RECEIPT_DIR, 'automode-shadow-receipt.json'), `${JSON.stringify(verdict)}\n`);
+  const receipt = {schemaVersion: '1.0.0', shadow: true, readOnly: true, liveMutation: false,
+    repository: repo, repositoryId: 1448979947, baseBranch: policy.defaultBranch ?? 'main', policyCommitSha: head,
+    requireFormalApproval: policy.requireFormalApproval, requireExactHeadReview: true, evaluatedHeads,
+    ...verdict};
+  console.log(JSON.stringify(receipt));
+  if (receiptDir) {
+    mkdirSync(receiptDir, {recursive: true});
+    writeFileSync(join(receiptDir, 'automode-shadow-receipt.json'), `${JSON.stringify(receipt)}\n`);
   }
-  return verdict;
+  return receipt;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

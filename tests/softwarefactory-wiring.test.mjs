@@ -620,7 +620,7 @@ const assertConsumerCheckoutTargetsProposal = (job, label, expectedRef = propose
   });
   const consumerCheckouts = checkouts.filter(({repository, parts, inputs, step}) =>
     isConsumerCheckoutRepository(repository) && !(
-      parts.length === 1 && parts[0] === 'trusted' &&
+      job.id === 'coverage' && parts.length === 1 && parts[0] === 'trusted' &&
       protectedScalarValue(inputs, 'ref', stepFieldIndent(step) + 2, `${label} checkout`) === '${{ github.event.repository.default_branch }}'
     ));
   assert.equal(
@@ -631,7 +631,10 @@ const assertConsumerCheckoutTargetsProposal = (job, label, expectedRef = propose
   const {step, inputs, parts} = consumerCheckouts[0];
   for (const checkout of checkouts.filter(candidate => candidate !== consumerCheckouts[0])) {
     const shared = Math.min(parts.length, checkout.parts.length);
-    if (shared > 0 || checkout.parts.length === 0) assert.ok(
+    const trusted = job.id === 'coverage' && checkout.parts.length === 1 && checkout.parts[0] === 'trusted' &&
+      isConsumerCheckoutRepository(checkout.repository) &&
+      protectedScalarValue(checkout.inputs, 'ref', stepFieldIndent(checkout.step) + 2, `${label} checkout`) === '${{ github.event.repository.default_branch }}';
+    if (!trusted && (parts.length === 0 || shared > 0 || checkout.parts.length === 0)) assert.ok(
       !parts.slice(0, shared).every((part, index) => part === checkout.parts[index]),
       `${label} checkout destinations must not overlap the consumer tree`
     );
@@ -1400,6 +1403,16 @@ ${repositories.map((repository, index) => `      - name: Checkout ${index}
 `;
   const job = extra => ({id: 'build', body: `    steps:\n${consumer}${extra}`});
   assert.doesNotThrow(() => assertConsumerCheckoutTargetsProposal(job(external('other/repo', 'factory')), 'fixture'));
+  for (const path of ['Spellbook', 'Spellbook.Tests']) {
+    const root = `      - uses: actions/checkout@0123456789abcdef
+        with:
+          path: .
+          ref: ${proposedTreeRef}
+`;
+    assert.throws(() => assertConsumerCheckoutTargetsProposal(
+      {id: 'build', body: `    steps:\n${root}${external('other/repo', path)}`}, 'fixture'
+    ), /must not overlap/);
+  }
   for (const path of ['.', 'consumer', 'consumer/nested']) {
     assert.throws(
       () => assertConsumerCheckoutTargetsProposal(job(external('other/repo', path)), 'fixture'),
@@ -3021,7 +3034,7 @@ test('consumer workflow gates remain non-weakening', () => {
       expectedStep.command,
       `${expectedStep.name} must execute its intended command`
     );
-    if (expectedStep.name !== 'Verify coverage gate boundary cases') assertBlockingShellBehavior(
+    assertBlockingShellBehavior(
       stepCommand,
       expectedStep.name,
       effectiveStepShell(build, coverageJob, step)
@@ -3373,7 +3386,7 @@ test('PR refresh is a feature-only observer using the pinned evaluator and own-c
   assert.match(automode, /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL\]\n    branches: \[main\]\n    types: \[completed\]$/m);
   const refresh = read('.github/workflows/softwarefactory-pr-refresh.yml');
   assert.match(refresh, /^    branches-ignore: \[main\]$/m);
-  assert.match(refresh, /'softwarefactory-shadow-main'/m);
+  assert.match(refresh, /'softwarefactory-pr-refresh'/m);
   assert.match(refresh, /softwarefactory-shadow-excluded/m);
   assert.match(refresh, /FACTORY_KILL_SWITCH/m);
   assert.match(refresh, /OBSERVER_JOB: refresh-pr/m);

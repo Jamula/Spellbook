@@ -3,7 +3,7 @@ import {spawnSync} from 'node:child_process';
 import {crc32, deflateRawSync} from 'node:zlib';
 import {test} from 'node:test';
 import {collectCoverage, coverageReport, zipEntry} from '../.github/scripts/softwarefactory-coverage.mjs';
-import {candidate, checks, mainHealth, refreshAdmission} from '../.github/scripts/softwarefactory-refresh.mjs';
+import {candidate, changedFiles, checks, mainHealth, refresh, refreshAdmission} from '../.github/scripts/softwarefactory-refresh.mjs';
 
 const repo = 'Jamula/Spellbook';
 const head = 'a'.repeat(40);
@@ -388,6 +388,68 @@ test('completion admission excludes forks and merge events and reconciles peer P
   assert.equal(refreshAdmission({name: 'PR #12', event: 'dynamic', head_branch: 'refs/pull/12/head', head_repository: {full_name: repo}}), true);
   assert.equal(refreshAdmission({name: 'Build Spellbook', event: 'pull_request', head_repository: {full_name: 'fork/Spellbook'}}), false);
   assert.equal(refreshAdmission({name: 'Build Spellbook', event: 'merge_group', head_repository: {full_name: repo}}), false);
+});
+
+test('renamed files retain protected paths and incomplete inventories fail closed', () => {
+  assert.deepEqual(changedFiles(12, () => [{filename: 'docs/new.md', previous_filename: '.github/workflows/build.yml'}]),
+    ['docs/new.md', '.github/workflows/build.yml']);
+  assert.throws(() => changedFiles(12, () => [{filename: null}]), /INVALID_REFRESH_FILES/);
+  assert.equal(candidate({number: 12, files: []}, []).changedFilesComplete, false);
+});
+
+const pin = '19b0e24f80fc2231bb6ee17b09e268c455a8d41d';
+const policy = {repository: repo, repositoryId: 1448979947, defaultBranch: 'main', mode: 'shadow', killSwitch: false, requireFormalApproval: true};
+const main = {defaultBranchRef: {name: 'main', target: {oid: head, statusCheckRollup: {state: 'SUCCESS'}}}};
+const encoded = value => ({content: Buffer.from(value).toString('base64')});
+const refreshFixture = ({stop = false, caller = true, parserValid = true, coverageFails = false, changePin = false} = {}) => {
+  const calls = [];
+  const policyText = JSON.stringify({...policy, ...(stop ? {killSwitch: true} : {})});
+  const api = path => {
+    calls.push(path);
+    if (path.includes('softwarefactory-policy')) return encoded(policyText);
+    if (path.includes('softwarefactory-automode')) return encoded(`enabled: ${caller}`);
+    if (path.includes('pulls?')) return [pull(), pull({number: 13})];
+    throw new Error(`unexpected ${path}`);
+  };
+  const options = {factoryDir: 'fixture', verifyPin: () => changePin ? 'b'.repeat(40) : pin,
+    loadFactory: async () => ({
+      parseRepositoryGatePolicyJson: () => ({valid: parserValid, reason: 'INVALID_POLICY', policy: {repository: repo, baseBranch: 'main'}}),
+      evaluateShadowPullRequestsForPolicy: input => {
+        calls.push(input);
+        return {valid: true, status: 'SHADOW_EVALUATED', active: true, decisions: input.pullRequests.map(pr => ({number: pr.number, headSha: pr.headRefOid}))};
+      }
+    }),
+    api, query: (query, vars) => query.includes('defaultBranchRef') ? main : {pullRequest: {
+      number: vars.number, headRefOid: head, isDraft: false, baseRefName: 'main', mergeable: 'MERGEABLE',
+      mergeStateStatus: 'CLEAN', commits: {nodes: []}, reviews: {nodes: []}, reviewThreads: {nodes: []}
+    }},
+    getChecks: () => [], getFiles: () => ['Spellbook/Services/DeckStore.cs'],
+    coverage: () => { if (coverageFails) throw new Error('coverage unavailable'); return []; },
+    receiptDir: null, killSwitch: false, triggerHead: 'not-the-second-pr'
+  };
+  return {options, calls};
+};
+
+test('observer reconciles every same-repository PR and preserves receipt identity', async () => {
+  const {options} = refreshFixture({coverageFails: true});
+  const verdict = await refresh(options);
+  assert.equal(verdict.repository, repo);
+  assert.equal(verdict.policyCommitSha, head);
+  assert.deepEqual(verdict.evaluatedHeads, [{number: 12, headSha: head}, {number: 13, headSha: head}]);
+  assert.equal(verdict.decisions.length, 2);
+});
+
+test('observer validates stops before collecting and rejects invalid policy or pin', async () => {
+  for (const fixture of [{stop: true}, {caller: false}, {}]) {
+    const {options, calls} = refreshFixture(fixture);
+    if (Object.keys(fixture).length === 0) options.killSwitch = true;
+    const verdict = await refresh(options);
+    assert.equal(verdict.status, 'DISABLED_BY_POLICY');
+    assert.equal(verdict.policyCommitSha, head);
+    assert.ok(calls.every(path => typeof path === 'string'));
+  }
+  await assert.rejects(refresh(refreshFixture({parserValid: false}).options), /INVALID_REFRESH_POLICY/);
+  await assert.rejects(refresh(refreshFixture({changePin: true}).options), /INVALID_FACTORY_PIN/);
 });
 
 test('fails closed when an inventory is truncated', () => {
