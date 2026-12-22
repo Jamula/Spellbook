@@ -13,7 +13,13 @@ permissions:
   checks: read
 
 concurrency:
-  group: softwarefactory-shadow-main
+  group: >-
+    ${{ (github.event.workflow_run.head_repository.full_name == github.repository &&
+    ((github.event.workflow_run.name == 'Build Spellbook' && github.event.workflow_run.event == 'pull_request') ||
+    (github.event.workflow_run.event == 'dynamic' && startsWith(github.event.workflow_run.head_branch, 'refs/pull/') &&
+    endsWith(github.event.workflow_run.head_branch, '/head') &&
+    (github.event.workflow_run.path == 'dynamic/github-code-scanning/codeql' || startsWith(github.event.workflow_run.name, 'PR #'))))) &&
+    'softwarefactory-shadow-main' || format('softwarefactory-shadow-excluded-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
@@ -53,10 +59,15 @@ jobs:
           OBSERVER_RUN_ID: ${{ github.run_id }}
           OBSERVER_JOB: refresh-pr
           TRIGGER_HEAD: ${{ github.event.workflow_run.head_sha }}
+          FACTORY_KILL_SWITCH: ${{ vars.FACTORY_KILL_SWITCH }}
           RECEIPT_DIR: ${{ runner.temp }}/shadow-refresh
         run: |
           if [ -f .github/scripts/softwarefactory-refresh.mjs ]; then
-            node .github/scripts/softwarefactory-refresh.mjs
+            if node .github/scripts/softwarefactory-refresh.mjs; then
+              :
+            else
+              echo '::warning::Shadow refresh failed; this observer does not poison main health.' >&2
+            fi
           else
             echo '::warning::Trusted default branch does not yet contain the PR refresh adapter.' >&2
           fi

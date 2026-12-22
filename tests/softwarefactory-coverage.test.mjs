@@ -3,7 +3,7 @@ import {spawnSync} from 'node:child_process';
 import {crc32, deflateRawSync} from 'node:zlib';
 import {test} from 'node:test';
 import {collectCoverage, coverageReport, zipEntry} from '../.github/scripts/softwarefactory-coverage.mjs';
-import {candidate, mainHealth} from '../.github/scripts/softwarefactory-refresh.mjs';
+import {candidate, checks, mainHealth, refresh, refreshAdmission} from '../.github/scripts/softwarefactory-refresh.mjs';
 
 const repo = 'Jamula/Spellbook';
 const head = 'a'.repeat(40);
@@ -361,8 +361,12 @@ test('PR refresh excludes only its own pending main observer and preserves real 
   const own = {id: 3, name: 'refresh-pr', app: {id: 15368}, head_sha: head, status: 'in_progress',
     details_url: 'https://github.com/Jamula/Spellbook/actions/runs/123/job/3'};
   const required = {id: 4, name: 'build', app: {id: 15368}, head_sha: head, status: 'completed', conclusion: 'success'};
-  assert.equal(mainHealth(head, 'PENDING', [own, required], '123').rollupState, 'SUCCESS');
-  assert.deepEqual(mainHealth(head, 'PENDING', [own, required], '123').checkRuns.map(item => item.name), ['build']);
+  const contexts = [{__typename: 'CheckRun', name: 'refresh-pr', detailsUrl: own.details_url},
+    {__typename: 'CheckRun', name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS'}];
+  assert.equal(mainHealth(head, 'PENDING', [own, required], '123', contexts).rollupState, 'SUCCESS');
+  assert.deepEqual(mainHealth(head, 'PENDING', [own, required], '123', contexts).checkRuns.map(item => item.name), ['build']);
+  assert.equal(mainHealth(head, 'PENDING', [own, required], '123').rollupState, 'PENDING');
+  assert.equal(mainHealth(head, 'PENDING', [own, required], '123', [...contexts, {__typename: 'StatusContext', state: 'PENDING'}]).rollupState, 'PENDING');
   assert.equal(mainHealth(head, 'PENDING', [own, {...required, conclusion: 'failure'}], '123').rollupState, 'PENDING');
   assert.equal(mainHealth(head, 'PENDING', [{...own, details_url: 'https://github.com/Jamula/Spellbook/actions/runs/999/job/3'}, required], '123').rollupState, 'PENDING');
   assert.equal(mainHealth(head, 'FAILURE', [own, required], '123').rollupState, 'FAILURE');
@@ -370,6 +374,20 @@ test('PR refresh excludes only its own pending main observer and preserves real 
     mergeStateStatus: 'CLEAN', commits: {nodes: [{commit: {oid: head, statusCheckRollup: {state: 'SUCCESS'}}}]},
     reviews: {nodes: []}, files: {nodes: []}, reviewThreads: {nodes: []}};
   assert.equal(candidate(pr, [required]).statusCheckRollupState, 'SUCCESS');
+});
+
+test('refresh inventories reject truncated check lists and typed GraphQL parameters are preserved', () => {
+  assert.throws(() => checks(head, () => ({check_runs: [], total_count: 501})), /INCOMPLETE_REFRESH_CHECKS/);
+  assert.throws(() => checks(head, () => ({check_runs: [], total_count: 1})), /INCOMPLETE_REFRESH_CHECKS/);
+  assert.throws(() => checks(head, () => ({check_runs: [{id: 1}], total_count: 0})), /INCOMPLETE_REFRESH_CHECKS/);
+  assert.deepEqual(checks(head, () => ({check_runs: [{id: 1}], total_count: 1})), [{id: 1}]);
+});
+
+test('completion admission excludes forks and merge events and reconciles peer PRs', () => {
+  assert.equal(refreshAdmission({name: 'Build Spellbook', event: 'pull_request', head_repository: {full_name: repo}}), true);
+  assert.equal(refreshAdmission({name: 'PR #12', event: 'dynamic', head_branch: 'refs/pull/12/head', head_repository: {full_name: repo}}), true);
+  assert.equal(refreshAdmission({name: 'Build Spellbook', event: 'pull_request', head_repository: {full_name: 'fork/Spellbook'}}), false);
+  assert.equal(refreshAdmission({name: 'Build Spellbook', event: 'merge_group', head_repository: {full_name: repo}}), false);
 });
 
 test('fails closed when an inventory is truncated', () => {

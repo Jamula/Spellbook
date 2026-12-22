@@ -25,8 +25,9 @@ unverified until an independent trusted measurement is available.
 GitHub retains same-named artifacts across reruns; only an artifact created
 during the latest successful `Test coverage` upload step is eligible. PR-controlled
 Node boundary tests run after that upload and cannot poison its measurement.
-The .NET tests use a separate trusted checkout for their subsequent verifier
-and gate, so runtime edits to the proposed checkout cannot change them.
+The .NET tests use a separate checkout for their subsequent verifier and
+gate; it is still writable by the same runner user and is not an independent
+security boundary. These counts are diagnostic-only.
 The workflow completion must identify the same main-base PR; ambiguous attempt
 timestamps are rejected for that PR only. A PR changing measurement definitions
 or adding build imports is unverified until those definitions are on trusted

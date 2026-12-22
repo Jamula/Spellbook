@@ -2918,6 +2918,9 @@ test('consumer workflow gates remain non-weakening', () => {
   const testEnv = indentedBlock(testStep.body, 'env', stepFieldIndent(testStep));
   assert.equal(scalarValue(testEnv, 'GITHUB_PATH', stepFieldIndent(testStep) + 2), '/dev/null');
   assert.equal(scalarValue(testEnv, 'GITHUB_ENV', stepFieldIndent(testStep) + 2), '/dev/null');
+  const proposedBoundary = coverageSteps.find(step => step.name === 'Verify proposed coverage gate boundary cases');
+  assert.ok(proposedBoundary);
+  assert.ok(coverageSteps.indexOf(proposedBoundary) > uploadIndex);
   const trusted = coverageSteps.find(step => step.name === 'Check out trusted coverage tooling separately');
   assert.ok(trusted);
   const trustedWith = indentedBlock(trusted.body, 'with', stepFieldIndent(trusted));
@@ -3370,7 +3373,9 @@ test('PR refresh is a feature-only observer using the pinned evaluator and own-c
   assert.match(automode, /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL\]\n    branches: \[main\]\n    types: \[completed\]$/m);
   const refresh = read('.github/workflows/softwarefactory-pr-refresh.yml');
   assert.match(refresh, /^    branches-ignore: \[main\]$/m);
-  assert.match(refresh, /group: softwarefactory-shadow-main/m);
+  assert.match(refresh, /'softwarefactory-shadow-main'/m);
+  assert.match(refresh, /softwarefactory-shadow-excluded/m);
+  assert.match(refresh, /FACTORY_KILL_SWITCH/m);
   assert.match(refresh, /OBSERVER_JOB: refresh-pr/m);
   assert.match(refresh, /node \.github\/scripts\/softwarefactory-refresh\.mjs/m);
   assert.match(refresh, /ref: 19b0e24f80fc2231bb6ee17b09e268c455a8d41d/m);
