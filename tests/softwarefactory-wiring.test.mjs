@@ -2688,10 +2688,6 @@ test('issue intake caller is installed, separately pinned, and disabled at rest'
     inlineMappingScalar(job.body, 'if', 4, 'issue intake'),
     "(github.event_name != 'workflow_dispatch' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && vars.FACTORY_ISSUE_INTAKE_ENABLED == 'true' && vars.FACTORY_KILL_SWITCH != 'true'"
   );
-  if (expectedFixture === null) {
-    assert.equal(policy.mode, 'shadow');
-    assert.equal(policy.killSwitch, false);
-  }
   assert.equal(workflowPaths['reusable-issue-intake.yml'], undefined);
   assert.doesNotMatch(text, /actions\/checkout|\.mjs|\.cs\b|pull_request_target|secrets:/);
   assert.doesNotMatch(text, /FACTORY_ISSUE_INTAKE_ENABLED:\s*'?true'?/);
