@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using Microsoft.AspNetCore.StaticFiles;
 using Microsoft.Extensions.FileProviders;
 using OpenTelemetry.Exporter;
 using OpenTelemetry.Metrics;
@@ -44,12 +45,26 @@ var requests = meter.CreateCounter<long>("spellbook.devhost.requests");
 var app = builder.Build();
 app.Use(async (context, next) =>
 {
-    using var activity = activitySource.StartActivity("static request", ActivityKind.Internal);
-    requests.Add(1);
-    await next(context);
+    // Do not propagate client-provided trace identifiers, state, or baggage.
+    var requestActivity = Activity.Current;
+    Activity.Current = null;
+    try
+    {
+        using var activity = activitySource.StartActivity("static request", ActivityKind.Internal);
+        requests.Add(1);
+        await next(context);
+    }
+    finally
+    {
+        Activity.Current = requestActivity;
+    }
 });
-var files = new PhysicalFileProvider(Path.GetFullPath(root));
+using var files = new PhysicalFileProvider(Path.GetFullPath(root));
+var contentTypes = new FileExtensionContentTypeProvider();
+contentTypes.Mappings[".dat"] = "application/octet-stream";
+contentTypes.Mappings[".blat"] = "application/octet-stream";
+var staticFiles = new StaticFileOptions { FileProvider = files, ContentTypeProvider = contentTypes };
 app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = files });
-app.UseStaticFiles(new StaticFileOptions { FileProvider = files });
-app.MapFallbackToFile("index.html", new StaticFileOptions { FileProvider = files });
+app.UseStaticFiles(staticFiles);
+app.MapFallbackToFile("index.html", staticFiles);
 app.Run();

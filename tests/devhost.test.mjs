@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -37,13 +37,18 @@ test('local host serves the SPA and exports only content-free telemetry to loopb
     const chunks = [];
     request.on('data', chunk => chunks.push(chunk));
     request.on('end', () => {
-      received.push({ path: request.url, body: Buffer.concat(chunks).toString('utf8') });
+      received.push({ path: request.url, body: Buffer.concat(chunks) });
       response.writeHead(200, { 'content-type': 'application/x-protobuf' }).end();
     });
   });
   let child;
   try {
     await writeFile(join(root, 'index.html'), '<h1>Local Spellbook</h1>');
+    await mkdir(join(root, '_framework'));
+    const runtimeAssets = ['icudt_EFIGS.synthetic.dat', 'timezone.synthetic.blat'];
+    for (const asset of runtimeAssets) {
+      await writeFile(join(root, '_framework', asset), asset);
+    }
     const collectorPort = await listen(collector);
     const reservation = createServer();
     const appPort = await listen(reservation);
@@ -62,11 +67,25 @@ test('local host serves the SPA and exports only content-free telemetry to loopb
       },
       stdio: 'ignore'
     });
+    const clientTraceId = '0123456789abcdef0123456789abcdef';
+    let response;
+    // The first HTTP request is also the privacy case, so the first exported span
+    // cannot come from a clean readiness probe.
     await waitFor(async () => {
       if (child.exitCode !== null) throw new Error(`Dev host exited: ${child.exitCode}`);
-      try { return (await fetch(origin)).ok; } catch { return false; }
+      try {
+        response = await fetch(`${origin}/deck/private-deck-sentinel?card=private-card-sentinel`, {
+          headers: {
+            traceparent: `00-${clientTraceId}-0123456789abcdef-01`,
+            tracestate: 'customer=private-trace-sentinel',
+            baggage: 'customer=private-baggage-sentinel'
+          }
+        });
+        return true;
+      } catch {
+        return false;
+      }
     }, 'Dev host did not start');
-    const response = await fetch(`${origin}/deck/private-deck-sentinel?card=private-card-sentinel`);
     assert.equal(response.status, 200);
     assert.match(await response.text(), /Local Spellbook/);
     try {
@@ -79,7 +98,14 @@ test('local host serves the SPA and exports only content-free telemetry to loopb
       throw new Error(`${error.message}; received: ${received.map(item => item.path).join(', ') || 'none'}`);
     }
     for (const item of received) {
-      assert.doesNotMatch(item.body, /private-deck-sentinel|private-card-sentinel/);
+      assert.doesNotMatch(item.body.toString('utf8'), /private-(deck|card|trace|baggage)-sentinel/);
+      assert.ok(!item.body.includes(Buffer.from(clientTraceId, 'hex')), 'Client trace ID was exported');
+    }
+    for (const asset of runtimeAssets) {
+      const runtimeResponse = await fetch(`${origin}/_framework/${asset}`);
+      assert.equal(runtimeResponse.status, 200);
+      assert.equal(runtimeResponse.headers.get('content-type'), 'application/octet-stream');
+      assert.equal(await runtimeResponse.text(), asset);
     }
   } finally {
     if (child) await stop(child);
