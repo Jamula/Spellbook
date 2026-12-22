@@ -618,7 +618,11 @@ const assertConsumerCheckoutTargetsProposal = (job, label, expectedRef = propose
     assert.ok(parts.every(part => part !== '.' && part !== '..'), `${label} checkout path must not traverse`);
     return {step, inputs, repository, parts};
   });
-  const consumerCheckouts = checkouts.filter(({repository}) => isConsumerCheckoutRepository(repository));
+  const consumerCheckouts = checkouts.filter(({repository, parts, inputs, step}) =>
+    isConsumerCheckoutRepository(repository) && !(
+      job.id === 'coverage' && parts.length === 1 && parts[0] === 'trusted' &&
+      protectedScalarValue(inputs, 'ref', stepFieldIndent(step) + 2, `${label} checkout`) === '${{ github.event.repository.default_branch }}'
+    ));
   assert.equal(
     consumerCheckouts.length,
     1,
@@ -627,7 +631,10 @@ const assertConsumerCheckoutTargetsProposal = (job, label, expectedRef = propose
   const {step, inputs, parts} = consumerCheckouts[0];
   for (const checkout of checkouts.filter(candidate => candidate !== consumerCheckouts[0])) {
     const shared = Math.min(parts.length, checkout.parts.length);
-    assert.ok(
+    const trusted = job.id === 'coverage' && checkout.parts.length === 1 && checkout.parts[0] === 'trusted' &&
+      isConsumerCheckoutRepository(checkout.repository) &&
+      protectedScalarValue(checkout.inputs, 'ref', stepFieldIndent(checkout.step) + 2, `${label} checkout`) === '${{ github.event.repository.default_branch }}';
+    if (!trusted && (parts.length === 0 || shared > 0 || checkout.parts.length === 0)) assert.ok(
       !parts.slice(0, shared).every((part, index) => part === checkout.parts[index]),
       `${label} checkout destinations must not overlap the consumer tree`
     );
@@ -814,7 +821,7 @@ test -s "$tmp_dir/_routes.json"
 cat "$tmp_dir/_routes.json"
 jq -e '.version == 1 and (.include | type == "array" and length > 0)' "$tmp_dir/_routes.json" >/dev/null`,
   coverageGate: `cp coverage/coverage.cobertura.xml coverage.cobertura.xml
-dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj --configuration Release -- coverage.cobertura.xml --require-branch`
+dotnet run --project trusted/.github/scripts/CoverageChecker/CoverageChecker.csproj --configuration Release -- coverage.cobertura.xml --require-branch`
 };
 
 const assertCompleteScript = (run, expected, label) => {
@@ -1396,6 +1403,16 @@ ${repositories.map((repository, index) => `      - name: Checkout ${index}
 `;
   const job = extra => ({id: 'build', body: `    steps:\n${consumer}${extra}`});
   assert.doesNotThrow(() => assertConsumerCheckoutTargetsProposal(job(external('other/repo', 'factory')), 'fixture'));
+  for (const path of ['Spellbook', 'Spellbook.Tests']) {
+    const root = `      - uses: actions/checkout@0123456789abcdef
+        with:
+          path: .
+          ref: ${proposedTreeRef}
+`;
+    assert.throws(() => assertConsumerCheckoutTargetsProposal(
+      {id: 'build', body: `    steps:\n${root}${external('other/repo', path)}`}, 'fixture'
+    ), /must not overlap/);
+  }
   for (const path of ['.', 'consumer', 'consumer/nested']) {
     assert.throws(
       () => assertConsumerCheckoutTargetsProposal(job(external('other/repo', path)), 'fixture'),
@@ -2904,6 +2921,43 @@ test('consumer workflow gates remain non-weakening', () => {
     'coverage job'
   );
   assert.deepEqual(jobNeeds(coverageJob), [], 'Test coverage must not depend on a skippable job');
+  const coverageSteps = workflowSteps(coverageJob);
+  const uploadIndex = coverageSteps.findIndex(step => step.name === 'Save test and coverage diagnostics');
+  assert.ok(uploadIndex >= 0);
+  for (const step of coverageSteps.filter(item => item.name && /\brun:/.test(item.body) && /^node --test /.test(stepRun(item)))) {
+    assert.ok(coverageSteps.indexOf(step) > uploadIndex, 'PR-controlled Node tests must run after the trusted coverage upload');
+  }
+  const testStep = coverageSteps.find(step => step.name === 'Test with Cobertura coverage');
+  assert.ok(testStep);
+  assert.doesNotMatch(testStep.body, /GITHUB_(?:PATH|ENV):/);
+  const proposedBoundary = coverageSteps.find(step => step.name === 'Verify proposed coverage gate boundary cases');
+  assert.ok(proposedBoundary);
+  assert.ok(coverageSteps.indexOf(proposedBoundary) > uploadIndex);
+  const proposedTools = coverageSteps.find(step => step.name === 'Verify proposed tools against real test and coverage outputs');
+  assert.ok(proposedTools);
+  assert.ok(coverageSteps.indexOf(proposedTools) > uploadIndex);
+  assert.ok(stepRun(proposedTools).includes('python3 .github/scripts/check-test-results.py coverage/tests.trx'));
+  assert.ok(stepRun(proposedTools).includes('dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj'));
+  assert.ok(stepRun(proposedTools).includes('cp coverage/coverage.cobertura.xml coverage/proposed.cobertura.xml'));
+  const trusted = coverageSteps.find(step => step.name === 'Check out trusted coverage tooling separately');
+  assert.ok(trusted);
+  const reserved = coverageSteps.find(step => step.name === 'Reject reserved trusted checkout path in proposed tree');
+  assert.ok(reserved);
+  assert.ok(coverageSteps.indexOf(reserved) < coverageSteps.indexOf(trusted));
+  assert.ok(stepRun(reserved).includes('[ -e trusted ]'));
+  const trustedWith = indentedBlock(trusted.body, 'with', stepFieldIndent(trusted));
+  assert.equal(scalarValue(trustedWith, 'ref', stepFieldIndent(trusted) + 2), '${{ github.event.repository.default_branch }}');
+  assert.equal(scalarValue(trustedWith, 'path', stepFieldIndent(trusted) + 2), 'trusted');
+  assert.ok(coverageSteps.indexOf(trusted) < coverageSteps.indexOf(testStep));
+  const trustedSdk = coverageSteps.find(step => step.name === 'Install trusted .NET SDK when it differs from the proposed SDK');
+  assert.ok(trustedSdk);
+  const sdkWith = indentedBlock(trustedSdk.body, 'with', stepFieldIndent(trustedSdk));
+  assert.equal(scalarValue(sdkWith, 'global-json-file', stepFieldIndent(trustedSdk) + 2), 'trusted/global.json');
+  assert.equal(scalarValue(sdkWith, 'cache', stepFieldIndent(trustedSdk) + 2), 'false');
+  const trustedBoundary = coverageSteps.find(step => step.name === 'Verify coverage gate boundary cases');
+  assert.ok(coverageSteps.indexOf(trusted) < coverageSteps.indexOf(trustedSdk));
+  assert.ok(coverageSteps.indexOf(trustedSdk) < coverageSteps.indexOf(trustedBoundary));
+  assert.ok(!jobs.some(job => job.id === 'shadow-evaluate'));
   assert.equal(
     protectedScalarValue(coverageJob.body, 'if', 4, 'Test coverage job'),
     "github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'",
@@ -2958,12 +3012,12 @@ test('consumer workflow gates remain non-weakening', () => {
     },
     {
       name: 'Summarize test results and verify tests executed',
-      command: /^python3 \.github\/scripts\/check-test-results\.py coverage\/tests\.trx$/,
+      command: /^python3 trusted\/\.github\/scripts\/check-test-results\.py coverage\/tests\.trx$/,
       condition: "${{ !cancelled() && steps.tests.outcome != 'skipped' }}"
     },
     {
       name: 'Verify coverage gate boundary cases',
-      command: /^bash \.github\/scripts\/test-coverage-checker\.sh$/,
+      command: /^cd trusted && bash \.github\/scripts\/test-coverage-checker\.sh$/,
       condition: null
     }
   ];
@@ -3054,7 +3108,7 @@ test('required policy validation is emitted by automode and gates evaluation', (
   assert.equal(
     protectedScalarValue(validatePolicy.body, 'if', 4, 'validate-policy job'),
     null,
-    'validate-policy cannot be conditionally skipped'
+    'validate-policy cannot be conditionally skipped, including default-branch observer runs'
   );
   assert.equal(
     protectedScalarValue(
@@ -3125,9 +3179,52 @@ test('required policy validation is emitted by automode and gates evaluation', (
   assert.ok(evaluate, `${automodePath} is missing the evaluate job`);
   assert.deepEqual(
     jobNeeds(evaluate),
-    ['validate-policy'],
-    'evaluate must depend on the required policy validation'
+    ['validate-policy', 'collect-coverage'],
+    'evaluate must depend on policy validation and trusted coverage collection'
   );
+  assert.equal(
+    jobWithValue(evaluate, 'coverage_evidence_json'),
+    "${{ needs.collect-coverage.outputs.evidence || '[]' }}",
+    'evaluate must consume only the trusted exact-head coverage output'
+  );
+  const evaluateCondition = scalarValue(evaluate.body, 'if', 4);
+  assert.ok(evaluateCondition?.includes("needs.validate-policy.result == 'success'"));
+  assert.ok(evaluateCondition?.includes('!cancelled()'));
+  const collect = jobs.find(job => job.id === 'collect-coverage');
+  assert.ok(collect, 'Missing exact-head coverage collector');
+  const collectCondition = scalarValue(collect.body, 'if', 4);
+  assert.ok(collectCondition?.includes("github.event_name != 'merge_group'"));
+  const collectSteps = workflowSteps(collect);
+  const checkout = collectSteps.find(step => isCheckoutStep(step.body));
+  assert.ok(checkout, 'Coverage collector must check out the trusted default branch');
+  assert.equal(
+    scalarValue(indentedBlock(checkout.body, 'with', stepFieldIndent(checkout)), 'ref', stepFieldIndent(checkout) + 2),
+    '${{ github.event.repository.default_branch }}',
+    'The coverage collector must not execute proposed PR code'
+  );
+  assertCheckoutCredentialsDisabled(checkout, automodePath);
+  const collectStep = collectSteps.find(step =>
+    step.name === 'Collect exact-head application coverage from successful same-repository PR runs'
+  );
+  assert.ok(
+    collectStep && stepRun(collectStep).includes('node .github/scripts/softwarefactory-coverage.mjs'),
+    'Coverage collector must execute the trusted collection script'
+  );
+  assert.equal(
+    protectedScalarValue(collectStep.body, 'id', stepFieldIndent(collectStep), 'coverage collector'),
+    'coverage',
+    'Coverage collector must publish the output consumed by evaluate'
+  );
+  assert.ok(
+    stepRun(collectStep).includes('evidence=[]'),
+    'Coverage collector must emit empty eligibility evidence'
+  );
+  assert.ok(stepRun(collectStep).includes('::warning::'));
+  assert.ok(stepRun(collectStep).includes("evidence=[]"));
+  assert.ok(stepRun(collectStep).includes('PR-produced coverage diagnostics'));
+  const coverageTest = validationSteps.find(step => step.name === 'Test read-only exact-head coverage collection');
+  assert.ok(coverageTest, 'The proposed wiring job must test the collector');
+  assert.equal(stepRun(coverageTest), 'node --test tests/softwarefactory-coverage.test.mjs');
 
   const factoryPin = jobWithValue(evaluate, 'factory_ref');
   assert.ok(factoryPin, 'evaluate must define its pinned factory_ref');
@@ -3271,32 +3368,58 @@ test('policy validation runs for merge queue candidates without shadow evaluatio
   assert.match(automode, /^  merge_group:$/m);
   const evaluate = automode.split('\n  evaluate:\n')[1];
   assert.ok(evaluate, 'Missing evaluate job');
-  assert.equal(
-    scalarValue(evaluate, 'if', 4),
-    "github.event_name != 'merge_group'",
-    'The final queued workflow_run must still evaluate current main health'
-  );
+  const condition = scalarValue(evaluate, 'if', 4);
+  assert.ok(condition?.includes("github.event_name != 'merge_group'"));
+  assert.ok(condition?.includes("needs.validate-policy.result == 'success'"));
 });
 
-test('automode refreshes exact main shadow evidence only after successful required workflows', () => {
+test('automode refreshes main and trusted PR build completion without suppressing rollback', () => {
   const automode = read(workflowPaths['reusable-automode-enqueue.yml']);
   assert.match(
     automode,
-    /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL\]\n    branches: \[main\]\n    types: \[completed\]$/m
+    /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL, SoftwareFactory main policy validation\]\n    branches: \[main\]\n    types: \[completed\]$/m
   );
+  const trigger = automode.split('  workflow_run:\n')[1].split('  workflow_dispatch:')[0];
+  assert.match(trigger, /^    branches: \[main\]$/m);
+  const jobs = workflowJobs(automode);
+  assert.equal(scalarValue(jobs.find(job => job.id === 'validate-policy').body, 'if', 4), null);
   const concurrency = automode.match(
     /^concurrency:\n  group: (.+)\n  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group' \}\}$/m
   )?.[1];
   assert.ok(concurrency, 'Missing automode concurrency group');
   assert.equal(
     concurrency,
-    "${{ github.workflow }}-${{ (github.event_name == 'workflow_run' && github.ref) || github.event.pull_request.number || github.ref }}",
-    'Every workflow_run completion for the same main ref must queue together'
+    "softwarefactory-shadow-${{ (github.event_name == 'workflow_run' && 'main') || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number)) || (github.ref == 'refs/heads/main' && 'main') || github.ref }}",
+    'All workflow_run completions share the default-ref group and cannot overlap'
   );
   assert.ok(
     automode.includes("cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}"),
     'Only replaceable proposal and merge-group validations may cancel in progress'
   );
+});
+
+test('PR refresh is a feature-only observer using the pinned evaluator and own-check filter', () => {
+  const automode = read(workflowPaths['reusable-automode-enqueue.yml']);
+  assert.match(automode, /^  workflow_run:\n    workflows: \[Build Spellbook, CodeQL, SoftwareFactory main policy validation\]\n    branches: \[main\]\n    types: \[completed\]$/m);
+  const refresh = read('.github/workflows/softwarefactory-pr-refresh.yml');
+  assert.match(refresh, /^    branches-ignore: \[main\]$/m);
+  assert.match(refresh, /'softwarefactory-shadow-main'/m);
+  const mainValidation = read('.github/workflows/softwarefactory-main-validation.yml');
+  assert.match(mainValidation, /group: softwarefactory-main-policy-/m);
+  assert.match(mainValidation, /branches: \[main\]/m);
+  assert.match(mainValidation, /validate-policy:/m);
+  assert.match(mainValidation, /node --test tests\/softwarefactory-wiring\.test\.mjs/m);
+  assert.match(mainValidation, /node --test tests\/softwarefactory-coverage\.test\.mjs/m);
+  assert.match(refresh, /softwarefactory-shadow-excluded/m);
+  assert.match(refresh, /FACTORY_KILL_SWITCH/m);
+  assert.match(refresh, /OBSERVER_JOB: refresh-pr/m);
+  assert.match(refresh, /node \.github\/scripts\/softwarefactory-refresh\.mjs/m);
+  assert.match(refresh, /ref: 19b0e24f80fc2231bb6ee17b09e268c455a8d41d/m);
+  assert.match(refresh, /checks: read/m);
+  assert.match(refresh, /pull-requests: read/m);
+  const job = workflowJobs(refresh).find(item => item.id === 'refresh-pr');
+  const condition = indentedBlock(job.body, 'if', 4, true);
+  assert.ok(condition.includes("startsWith(github.event.workflow_run.name, 'PR #')"));
 });
 
 test('Pages deployment requires the verified main-branch bundle', () => {
@@ -3747,6 +3870,8 @@ test('documented file-based stops pass the full wiring suite', {
   const fixturePaths = [
     '.github/softwarefactory-policy.json',
     '.github/workflows/build.yml',
+    '.github/workflows/softwarefactory-pr-refresh.yml',
+    '.github/workflows/softwarefactory-main-validation.yml',
     shadowReplayPath,
     ...Object.values(workflowPaths)
   ];

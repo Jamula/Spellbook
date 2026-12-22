@@ -3,9 +3,47 @@
 Spellbook's [#103](https://github.com/Jamula/Spellbook/issues/103) wiring uses
 `mode: "shadow"` and `killSwitch: false`, with all three reusable-workflow
 callers enabled. The pinned automode workflow only evaluates in read-only
-shadow mode; it does not enqueue or merge pull requests. The caller does not
-yet supply the exact-head coverage evidence needed for eligible shadow
-decisions.
+shadow mode; it does not enqueue or merge pull requests. The default-branch
+coverage collector reads the exact-head `spellbook-coverage` artifact from a
+successful same-repository `Build Spellbook` pull-request run. It verifies the
+`Test coverage` job's measurement and upload steps, artifact head and upload
+time, and matching default-branch measurement definitions, then reports
+well-formed Cobertura counts as diagnostics for one component (`spellbook`).
+Missing, failed, fork, or stale evidence is not fabricated;
+malformed reports are omitted with a diagnostic. Leading XML comments are
+scanned without backtracking. The collector is checked out from the trusted
+default branch, not the proposed PR, and has only read permissions. The proposed PR separately
+runs its collector tests. The first rollout PR can report unverified coverage
+until this collector is present on `main`. This does not bypass review,
+checks, native queue protections, or a Stage 2 owner gate.
+These counts are **PR-produced diagnostics only**: the .NET tests execute
+PR-controlled code in a writable checkout, so an independent trusted
+measurement boundary is not established. The callers retain empty eligibility
+evidence rather than presenting these diagnostics as verified coverage.
+The native 97/90 gate remains enforced separately; shadow eligibility stays
+unverified until an independent trusted measurement is available.
+GitHub retains same-named artifacts across reruns; only an artifact created
+during the latest successful `Test coverage` upload step is eligible. PR-controlled
+Node boundary tests run after that upload and cannot poison its measurement.
+The .NET tests use a separate checkout for their subsequent verifier and
+gate; it is still writable by the same runner user and is not an independent
+security boundary. These counts are diagnostic-only.
+GitHub runner-managed `GITHUB_PATH` and `GITHUB_ENV` cannot be redirected
+through step-level environment entries; PR-controlled tests may affect later
+steps in the same job. No environment-isolation guarantee is claimed.
+The workflow completion must identify the same main-base PR; ambiguous attempt
+timestamps are rejected for that PR only. A PR changing measurement definitions
+or adding build imports is unverified until those definitions are on trusted
+`main`. PR-local evidence failures are logged without discarding peer evidence.
+
+The organization [profile](https://github.com/Jamula/.github/blob/main/profile/README.md)
+puts people in control of agent actions, makes decisions traceable through
+issues/PRs/tests, favors provider choice and low cost, and excludes personal
+information and credentials from public reports. The [open organization
+guidelines](https://github.com/Jamula/.github/pull/2) are documentation, not
+proof of live organization settings; repository-specific protections below
+remain authoritative. No live organization Copilot instruction setting is
+inferred from either source.
 
 The reusable automode and telemetry workflows consume default-branch policy and
 repository metadata under read-only `GITHUB_TOKEN` permissions. A policy at
@@ -21,7 +59,20 @@ outside this guarantee: for example, `build.yml` executes pull-request tests
 with `code-quality: write`.
 
 The automode caller also reevaluates read-only shadow receipts after
-`Build Spellbook` and `CodeQL` workflow runs. Its read-only evaluator still
+`Build Spellbook` and `CodeQL` workflow runs on `main`, and after same-repository
+exact-head coverage refresh. PR refresh uses a dedicated feature completion
+observer for successful Build and CodeQL runs, including reruns. It calls the
+pinned evaluator and ignores only its own pending main observer when all other
+main checks succeeded; it never ignores required checks or candidate failures.
+Immediately before evaluation it refreshes main's rollup and check inventory,
+so a rerun that changes health without a new main commit is reflected in the
+receipt.
+Main and feature completion observers share the default-ref group; each
+observer ignores only its own pending check, while all other main checks must
+succeed. A separate main-push workflow emits `validate-policy` independently,
+so a displaced pending observer cannot suppress that required check. `validate-policy`
+remains unconditional so excluded observer events cannot poison main health.
+Its read-only evaluator still
 requires current main health and every configured exact-head gate, so stale or
 failed upstream completions cannot bypass validation.
 All completion events for the same main ref share one concurrency group, so
@@ -35,6 +86,9 @@ Because GitHub retains only one pending run per concurrency group, the final
 queued completion always evaluates current main instead of losing the only
 refresh behind a later stale event. It does not enable live dispatch or merge
 behavior.
+If coverage collection fails after successful policy validation, evaluation
+still runs with empty coverage evidence so a disabled policy can emit its
+rollback receipt. The collection failure remains visible.
 
 The synthetic shadow replay is pinned separately, does not consume the
 consumer policy, and does not observe the automode/telemetry stop inputs or
@@ -96,14 +150,33 @@ Do not treat the organization hard stops as authorization to activate the
 factory. Verify payer scope, remaining included capacity, applicable metered
 SKUs, and repository attribution before claiming zero incremental spend.
 
-Do not merge the activation change until GitHub Pages and the active ruleset
-are verified, including all six application/security checks plus
-`validate-policy`, independent approval with stale-review dismissal, and
-resolved threads. Verify native squash Merge Queue support and its required
-checks before enabling it. An owner "go" and separate learning consent were
-given for this activation; they are not evidence of working protections or
-billing controls. Recheck production deployment safety and select a bounded,
-non-overlapping pilot before any merge.
+## Current governance evidence
+
+The current `Default-Branch-Ruleset` (`26750893`) was read on 2026-12-21. It
+is active and now contains a native squash Merge Queue (`ALLGREEN`, 60-minute
+check timeout). It requires strict up-to-date status checks for `build`,
+`Test coverage`, `webkit-smoke`, `ios-safari-compat`, `release-readiness`,
+`validate-policy`, and `CodeQL`; it also requires resolved review threads and
+stale-review dismissal. Its live `required_approving_review_count` is **0**,
+and `require_last_push_approval` is **false**; the Spellbook policy still
+requires formal independent exact-head approval. The ruleset therefore does
+not prove a native formal independent-review gate. Older issue comments
+reporting no Merge Queue or one approval are stale; no setting was changed by
+this readiness work. Verify the current rules before relying on them, and do
+not bypass missing independent approval or current checks.
+
+Spellbook [#103](https://github.com/Jamula/Spellbook/issues/103) is closed.
+[PR #159](https://github.com/Jamula/Spellbook/pull/159) is merged (merge commit
+`d7d9145590adaae51d48e4528b6a15a56ad1ef66`); do not recreate it. The shadow
+refresh merged there does not itself establish Stage 2 authorization.
+[Jamula/SoftwareFactory#11](https://github.com/Jamula/SoftwareFactory/issues/11)
+remains the external acceptance issue; no live dispatch, deployment, approval,
+ruleset, credential, billing, or Merge Queue mutation is authorized here.
+Verify separate Spellbook-scoped owner approval, attributable $0/included
+capacity, independent exact-head approval, and a bounded non-overlapping pilot
+before any activation. An owner "go" and separate learning consent were
+recorded for earlier onboarding; they are not evidence of current protections
+or billing controls.
 
 To run the wiring checks locally, point `SOFTWAREFACTORY_DIR` at a checkout of
 the pinned factory revision and run
@@ -121,3 +194,5 @@ configuration, and each reusable caller's `enabled` input disabled
 independently, then runs the full wiring suite against each variant. Every run
 selects its configuration from those files, so the same checks validate
 production and stop paths without a scenario-only override.
+Run `node --test tests/softwarefactory-coverage.test.mjs` for mocked exact-head
+artifact selection, ZIP integrity, and Cobertura parsing without GitHub access.

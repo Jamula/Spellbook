@@ -7,7 +7,7 @@ on:
   push:
     branches: [main]
   workflow_run:
-    workflows: [Build Spellbook, CodeQL]
+    workflows: [Build Spellbook, CodeQL, SoftwareFactory main policy validation]
     branches: [main]
     types: [completed]
   workflow_dispatch:
@@ -18,7 +18,7 @@ permissions:
   checks: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.event_name == 'workflow_run' && github.ref) || github.event.pull_request.number || github.ref }}
+  group: softwarefactory-shadow-${{ (github.event_name == 'workflow_run' && 'main') || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number)) || (github.ref == 'refs/heads/main' && 'main') || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 jobs:
@@ -49,11 +49,52 @@ jobs:
         env:
           SOFTWAREFACTORY_DIR: ${{ github.workspace }}/softwarefactory
         run: node --test tests/softwarefactory-wiring.test.mjs
+      - name: Test read-only exact-head coverage collection
+        working-directory: consumer
+        run: node --test tests/softwarefactory-coverage.test.mjs
+
+  collect-coverage:
+    if: github.event_name != 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      evidence: ${{ steps.coverage.outputs.evidence }}
+    steps:
+      - name: Check out trusted default-branch coverage collector
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.13.1'
+          package-manager-cache: false
+      - name: Collect exact-head application coverage from successful same-repository PR runs
+        id: coverage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf 'evidence=[]\n' >> "$GITHUB_OUTPUT"
+          if [ -f .github/scripts/softwarefactory-coverage.mjs ]; then
+            if diagnostics=$(node .github/scripts/softwarefactory-coverage.mjs); then
+              printf 'PR-produced coverage diagnostics (not trusted for eligibility): %s\n' "$diagnostics"
+            else
+              echo '::warning::Coverage collection failed; shadow evidence remains unverified.' >&2
+            fi
+          else
+            echo '::warning::Trusted default branch does not yet contain the coverage collector.' >&2
+          fi
 
   evaluate:
-    if: github.event_name != 'merge_group'
-    needs: validate-policy
+    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.validate-policy.result == 'success' }}
+    needs: [validate-policy, collect-coverage]
     uses: Jamula/SoftwareFactory/.github/workflows/reusable-automode-enqueue.yml@19b0e24f80fc2231bb6ee17b09e268c455a8d41d
     with:
       factory_ref: 19b0e24f80fc2231bb6ee17b09e268c455a8d41d
       enabled: true
+      coverage_evidence_json: ${{ needs.collect-coverage.outputs.evidence || '[]' }}

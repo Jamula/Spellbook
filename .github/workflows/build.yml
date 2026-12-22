@@ -245,6 +245,18 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Reject reserved trusted checkout path in proposed tree
+        run: |
+          if [ -e trusted ] || [ -L trusted ]; then
+            echo '::error::trusted is reserved for the default-branch verifier checkout' >&2
+            exit 1
+          fi
+      - name: Check out trusted coverage tooling separately
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+          persist-credentials: false
       - name: Set up Node.js 26.13.1
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -258,32 +270,13 @@ jobs:
           cache-dependency-path: |
             Spellbook/packages.lock.json
             Spellbook.Tests/packages.lock.json
+      - name: Install trusted .NET SDK when it differs from the proposed SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: trusted/global.json
+          cache: false
       - name: Restore tests and application
         run: dotnet restore Spellbook.Tests/Spellbook.Tests.csproj --locked-mode
-      - name: Verify privacy consent and no-network boundary
-        run: node --test scripts/privacy.test.cjs
-      - name: Test application bootstrap document
-        run: node --test tests/app-bootstrap.test.mjs
-      - name: Test Cloudflare feedback security boundary
-        run: node --test tests/feedback-worker.test.mjs
-      - name: Test Cloudflare deck import proxy security boundary
-        run: node --test tests/deck-import-proxy.test.mjs
-      - name: Test OIDC authorization and per-user isolation boundary
-        run: node --test tests/auth-boundary.test.mjs
-      - name: Test private deck storage security boundary
-        run: node --test tests/deck-storage-boundary.test.mjs
-      - name: Test live Auth0 and D1 Pages Function routes
-        run: node --test tests/live-account-routes.test.mjs
-      - name: Test browser storage helpers
-        run: node --test tests/storage.test.mjs
-      - name: Test Scryfall substring search
-        run: node --test tests/scryfall-search.test.mjs
-      - name: Test browser storage download and share boundary
-        run: node --test tests/storage-backup.test.mjs
-      - name: Test branded shortlinks contract
-        run: node --test tests/shortlinks.test.mjs
-      - name: Verify SoftwareFactory wiring contract
-        run: node --test tests/softwarefactory-wiring.test.mjs
       - name: Test with Cobertura coverage
         id: tests
         run: >-
@@ -293,13 +286,13 @@ jobs:
           --report-trx --report-trx-filename tests.trx
       - name: Summarize test results and verify tests executed
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
-        run: python3 .github/scripts/check-test-results.py coverage/tests.trx
+        run: python3 trusted/.github/scripts/check-test-results.py coverage/tests.trx
       - name: Verify coverage gate boundary cases
-        run: bash .github/scripts/test-coverage-checker.sh
+        run: cd trusted && bash .github/scripts/test-coverage-checker.sh
       - name: Check application coverage is at least 97% lines and 90% branches
         run: |
           cp coverage/coverage.cobertura.xml coverage.cobertura.xml
-          dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj --configuration Release -- coverage.cobertura.xml --require-branch
+          dotnet run --project trusted/.github/scripts/CoverageChecker/CoverageChecker.csproj --configuration Release -- coverage.cobertura.xml --require-branch
       - name: Report uncovered application decision paths
         if: ${{ !cancelled() && hashFiles('coverage.cobertura.xml') != '' }}
         run: |
@@ -342,6 +335,15 @@ jobs:
             coverage/**/coverage.cobertura.xml
           if-no-files-found: error
           retention-days: 14
+      - name: Verify proposed coverage gate boundary cases
+        if: ${{ !cancelled() }}
+        run: bash .github/scripts/test-coverage-checker.sh
+      - name: Verify proposed tools against real test and coverage outputs
+        if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
+        run: |
+          python3 .github/scripts/check-test-results.py coverage/tests.trx
+          cp coverage/coverage.cobertura.xml coverage/proposed.cobertura.xml
+          dotnet run --project .github/scripts/CoverageChecker/CoverageChecker.csproj --configuration Release -- coverage/proposed.cobertura.xml --require-branch
       - name: Upload coverage to GitHub
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/upload-code-coverage@2b21a77928be8d5168c2b9581a67f2adbebacc52 # v1
@@ -352,3 +354,27 @@ jobs:
           # Code Quality is intentionally disabled org-wide. A 403 from this upload must not fail the required job.
           # The CoverageChecker 97% line / 90% branch gate above remains fail-closed.
           fail-on-error: false
+      - name: Verify privacy consent and no-network boundary
+        run: node --test scripts/privacy.test.cjs
+      - name: Test application bootstrap document
+        run: node --test tests/app-bootstrap.test.mjs
+      - name: Test Cloudflare feedback security boundary
+        run: node --test tests/feedback-worker.test.mjs
+      - name: Test Cloudflare deck import proxy security boundary
+        run: node --test tests/deck-import-proxy.test.mjs
+      - name: Test OIDC authorization and per-user isolation boundary
+        run: node --test tests/auth-boundary.test.mjs
+      - name: Test private deck storage security boundary
+        run: node --test tests/deck-storage-boundary.test.mjs
+      - name: Test live Auth0 and D1 Pages Function routes
+        run: node --test tests/live-account-routes.test.mjs
+      - name: Test browser storage helpers
+        run: node --test tests/storage.test.mjs
+      - name: Test Scryfall substring search
+        run: node --test tests/scryfall-search.test.mjs
+      - name: Test browser storage download and share boundary
+        run: node --test tests/storage-backup.test.mjs
+      - name: Test branded shortlinks contract
+        run: node --test tests/shortlinks.test.mjs
+      - name: Verify SoftwareFactory wiring contract
+        run: node --test tests/softwarefactory-wiring.test.mjs
