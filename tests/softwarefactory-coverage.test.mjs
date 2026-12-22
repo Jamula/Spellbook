@@ -3,7 +3,7 @@ import {spawnSync} from 'node:child_process';
 import {crc32, deflateRawSync} from 'node:zlib';
 import {test} from 'node:test';
 import {collectCoverage, coverageReport, zipEntry} from '../.github/scripts/softwarefactory-coverage.mjs';
-import {candidate, checks, mainHealth, refresh, refreshAdmission} from '../.github/scripts/softwarefactory-refresh.mjs';
+import {candidate, checks, mainHealth, refreshAdmission} from '../.github/scripts/softwarefactory-refresh.mjs';
 
 const repo = 'Jamula/Spellbook';
 const head = 'a'.repeat(40);
